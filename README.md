@@ -1,8 +1,8 @@
-# Agent Worker
+# agent-ctxrun
 
-Agent Worker 是一个通用执行内核。调用方通过统一服务提交执行请求、传入上下文与资源，并接收进度和产物。即使没有 Skill 和外部工具，Worker 也可以对话、处理文件并交付结果。
+`agent-ctxrun` 是面向智能体执行的单仓库平台。当前只建设底层执行服务 **Agent Worker**；Gateway、Web、Memory、Knowledge 和 Skill Hub 在各自进入实施阶段前不创建空壳目录或占位服务。
 
-- [功能与职责设计](docs/superpowers/specs/2026-12-07-agent-worker-design.md)记录对外契约、执行生命周期和验收场景。
-- [分阶段实施路线图](docs/roadmap.md)记录各阶段的交付目标、先后关系和验证要求。
+- [平台架构](docs/design/platform-architecture.md)：仓库结构、服务职责边界与跨服务调用链。
+- [Agent Worker 项目](services/agent-worker/README.md)：Worker 当前设计与实现入口。
 
-当前处于设计阶段。行为约定以设计稿为准，阶段计划和实测结果以路线图为准。调整对外行为时，先更新设计稿及对应验收场景，再同步实施计划。
+平台目标目录不要求一次性建齐。每项跨服务契约、部署配置和运维脚本在首次被真实实现需要时再建立。
