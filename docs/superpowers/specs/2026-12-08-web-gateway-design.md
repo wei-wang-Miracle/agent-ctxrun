@@ -112,13 +112,14 @@ Gateway 必须同时兼容“当前已落地的 A1 `agent-worker`”与“即将
 
 ### 4.2 Gateway 独立数据库模型
 
-Gateway 使用独立数据库（默认本地 SQLite WAL 文件 `gateway.db`，支持通过配置切换为独立 PostgreSQL DSN），严禁与 `agent-worker` 共用表或建立跨库外键，严禁使用 `ON DELETE CASCADE`：
+Gateway 使用独立数据库（默认本地 SQLite WAL 文件 `gateway.db`，支持通过配置切换为独立 PostgreSQL DSN），严禁与 `agent-worker` 共用表或建立跨库外键，严禁使用 `ON DELETE CASCADE`。表名遵循 `AGENT.md` 4.1 规则，统一采用**职能归属前缀**（对话会话域 `chat_*` 与系统元数据域 `sys_*`，不使用项目名或模块名如 `ctxrun_*` / `gateway_*`）：
 
-1. **`sessions`**：`session_id` (PK), `user_id` (indexed), `title`, `created_at`, `updated_at`
-2. **`session_messages`**：`message_id` (PK), `session_id` (indexed), `user_id`, `role` (`user` / `assistant`), `content`, `execution_id` (nullable), `attachments_json`, `created_at`
-3. **`session_executions`**：`execution_id` (PK), `session_id` (indexed), `user_id`, `request_id`, `goal`, `state`, `outcome`, `used_model_steps`, `max_model_steps`, `final_answer`, `failure_reason`, `artifacts_json`, `verification_json`, `is_replayed`, `created_at`, `updated_at`
+1. **`chat_sessions`**：`session_id` (PK), `user_id` (indexed), `title`, `created_at`, `updated_at`
+2. **`chat_messages`**：`message_id` (PK), `session_id` (indexed), `user_id`, `role` (`user` / `assistant`), `content`, `execution_id` (nullable), `attachments_json`, `created_at`
+3. **`chat_executions`**：`execution_id` (PK), `session_id` (indexed), `user_id`, `request_id`, `goal`, `state`, `outcome`, `used_model_steps`, `max_model_steps`, `final_answer`, `failure_reason`, `artifacts_json`, `verification_json`, `is_replayed`, `created_at`, `updated_at`
+4. **`sys_schema_migrations`**：`version` (PK), `applied_at`
 
-**权威源规则**：`agent-worker` 永远是 `state`、`outcome`、`progress`、`final_answer`、`artifacts` 与 `verification` 的唯一权威源。当 Gateway 收到 `GET /api/executions/{execution_id}` 时，若本地投影仍为 `running`，必须向 `WorkerClientPort` 实时查询同步；一旦同步到 `ended`，同时将 `final_answer` 或失败提示回填到 `session_messages`（幂等去重，每个 `execution_id` 仅生成一条对应的助手结果消息）。
+**权威源规则**：`agent-worker` 永远是 `state`、`outcome`、`progress`、`final_answer`、`artifacts` 与 `verification` 的唯一权威源。当 Gateway 收到 `GET /api/executions/{execution_id}` 时，若本地投影仍为 `running`，必须向 `WorkerClientPort` 实时查询同步；一旦同步到 `ended`，同时将 `final_answer` 或失败提示回填到 `chat_messages`（幂等去重，每个 `execution_id` 仅生成一条对应的助手结果消息）。
 
 ### 4.3 对 Web 暴露的接口清单（`/api/*`）
 
