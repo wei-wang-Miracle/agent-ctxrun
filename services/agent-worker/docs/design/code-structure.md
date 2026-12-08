@@ -4,7 +4,7 @@
 
 ## 1. 设计决定
 
-采用单个 Python 包 `agent_worker` 和配置驱动的启动组装。统一服务入口进入应用层，应用层负责执行和监督，核心层负责根据事实裁决。LangGraph、LangChain、数据库、MinIO、沙箱和可选能力通过端口接入。服务入口与执行循环可以同进程运行，应用层控制通道独立于图节点。
+采用 `src/` 下直接包含 `core`、`application`、`adapters`、`bootstrap` 等顶层包的结构，并通过配置驱动启动组装。统一服务入口进入应用层，应用层负责执行和监督，核心层负责根据事实裁决。LangGraph、LangChain、数据库、MinIO、沙箱和可选能力通过端口接入。服务入口与执行循环可以同进程运行，应用层控制通道独立于图节点。
 
 部署者可以通过 YAML 选择已有实现和调整运行参数。调用方通过执行入口传入目标、系统提示词、上下文、可信归属和资源授权。两类输入的生命周期不同，分别校验。业务状态、派发条件和终态依据执行契约由内核判定。
 
@@ -18,7 +18,7 @@ agent-ctxrun/services/agent-worker/
 ├── config/
 │   ├── worker.example.yaml          # 默认 PostgreSQL 的示例配置
 │   └── worker.sqlite.example.yaml   # 单用户、单进程的示例配置
-├── src/agent_worker/
+├── src/
 │   ├── core/
 │   │   ├── execution.py            # 状态、指令、动作、证据与终态的规则
 │   │   ├── budget.py               # 预算出口、进展判定与窗口边界

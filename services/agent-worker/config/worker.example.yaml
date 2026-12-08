@@ -1,0 +1,13 @@
+version: 1
+worker:
+  max_concurrent_executions: 2
+database:
+  dsn_env: AGENT_WORKER_DATABASE_DSN
+model:
+  adapter: openai_compatible
+  provider: deepseek
+  name: deepseek-flash
+  api_key_env: DEEPSEEK_API_KEY
+budget:
+  max_model_steps: 8
+  max_output_tokens: 16000

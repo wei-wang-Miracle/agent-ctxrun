@@ -17,9 +17,9 @@ A0 纯内存内核规则（零框架、零数据库）
 - **学习目标**：看清洋葱最内层 `core/` 和 `application/ports/` 的边界——不连 PostgreSQL、不装 LangGraph、不接大模型，纯规则也能独立测试。
 - **新建文件**：
   - `services/agent-worker/pyproject.toml`（基础项目配置、`pytest` 与包结构声明）
-  - `services/agent-worker/src/agent_worker/core/execution.py`（A 阶段所需的状态 `running` / `ended`、终态 `complete` / `failed`、请求去重规则、`complete` 前必做检查门禁）
-  - `services/agent-worker/src/agent_worker/core/budget.py`（步数预算判定：包含“最后一步恰好用完额度且验收通过仍判 `complete`”）
-  - `services/agent-worker/src/agent_worker/application/ports/`（执行仓储、触发器、模型、对象存储、沙箱的抽象端口定义）
+  - `services/agent-worker/src/core/execution.py`（A 阶段所需的状态 `running` / `ended`、终态 `complete` / `failed`、请求去重规则、`complete` 前必做检查门禁）
+  - `services/agent-worker/src/core/budget.py`（步数预算判定：包含“最后一步恰好用完额度且验收通过仍判 `complete`”）
+  - `services/agent-worker/src/application/ports/`（执行仓储、触发器、模型、对象存储、沙箱的抽象端口定义）
   - `services/agent-worker/tests/core/`
 - **亲手见证与验收**：
   - [ ] 在 `services/agent-worker/` 下运行 `pytest tests/core/`，毫秒级验证：
@@ -33,12 +33,12 @@ A0 纯内存内核规则（零框架、零数据库）
 
 - **学习目标**：把 `bootstrap`、`inbound`、`persistence`、`runtime`、`models`、`graph` 串成一条最短端到端竖切，先不碰沙箱和文件处理。
 - **新建文件**：
-  - `services/agent-worker/config/worker.example.yaml`、`services/agent-worker/src/agent_worker/bootstrap/config.py`、`services/agent-worker/src/agent_worker/bootstrap/composition.py`（PyYAML 禁重复键、Pydantic `version` 校验、`*_env` 环境变量解析、缺失报错）
-  - `services/agent-worker/src/agent_worker/adapters/persistence/`（PostgreSQL 最小表结构与迁移：执行记录、指令去重回执、步骤记录）
-  - `services/agent-worker/src/agent_worker/adapters/runtime/`（实现 `ExecutionTriggerPort` 的最简进程内异步触发器）
-  - `services/agent-worker/src/agent_worker/adapters/models/`（LangChain 对接 OpenAI-compatible 模型，将流结束标记转换为结构化事实）
-  - `services/agent-worker/src/agent_worker/adapters/graph/`（最简 LangGraph 循环：加载意图 → 模型推理 → 核验 → 结束）
-  - `services/agent-worker/src/agent_worker/application/control.py`、`services/agent-worker/src/agent_worker/application/execution.py`、`services/agent-worker/src/agent_worker/adapters/inbound/`（HTTP REST + JSON：创建执行、查询状态与进度、获取文本答复）
+  - `services/agent-worker/config/worker.example.yaml`、`services/agent-worker/src/bootstrap/config.py`、`services/agent-worker/src/bootstrap/composition.py`（PyYAML 禁重复键、Pydantic `version` 校验、`*_env` 环境变量解析、缺失报错）
+  - `services/agent-worker/src/adapters/persistence/`（PostgreSQL 最小表结构与迁移：执行记录、指令去重回执、步骤记录）
+  - `services/agent-worker/src/adapters/runtime/`（实现 `ExecutionTriggerPort` 的最简进程内异步触发器）
+  - `services/agent-worker/src/adapters/models/`（LangChain 对接 OpenAI-compatible 模型，将流结束标记转换为结构化事实）
+  - `services/agent-worker/src/adapters/graph/`（最简 LangGraph 循环：加载意图 → 模型推理 → 核验 → 结束）
+  - `services/agent-worker/src/application/control.py`、`services/agent-worker/src/application/execution.py`、`services/agent-worker/src/adapters/inbound/`（HTTP REST + JSON：创建执行、查询状态与进度、获取文本答复）
 - **亲手见证与验收**：
   - [ ] 故意删除配置文件引用的环境变量启动服务，确认在受理请求前就明确报错（错误信息不打印密钥值）；
   - [ ] 用 `curl` 提交纯文本问题，立刻拿到 `execution_id`，轮询查到状态从 `running` 变为 `ended / complete` 并取回文本答复；
@@ -50,8 +50,8 @@ A0 纯内存内核规则（零框架、零数据库）
 
 - **学习目标**：在让模型跑脚本合并文件之前，先亲眼确认容器“笼子”真能关住 `bash` 和它的子进程。
 - **新建与扩展文件**：
-  - `services/agent-worker/src/agent_worker/adapters/sandbox/`（容器运行时适配、用户输入只读挂载、当前任务目录可读写、network namespace 禁网、服务凭据不注入容器；实现内置 `read`、`write`、`bash`）
-  - `services/agent-worker/src/agent_worker/application/execution.py`（接入派发前卡口：检查预算、工具可用性与隔离边界就绪状态）
+  - `services/agent-worker/src/adapters/sandbox/`（容器运行时适配、用户输入只读挂载、当前任务目录可读写、network namespace 禁网、服务凭据不注入容器；实现内置 `read`、`write`、`bash`）
+  - `services/agent-worker/src/application/execution.py`（接入派发前卡口：检查预算、工具可用性与隔离边界就绪状态）
   - `services/agent-worker/tests/adapters/test_sandbox_isolation.py`
 - **亲手见证与验收**：
   - [ ] 沙箱启动前若缺少隔离边界（如未禁网或挂载不可用），直接拒绝执行；
@@ -67,10 +67,10 @@ A0 纯内存内核规则（零框架、零数据库）
 
 - **学习目标**：打通文件进出全链路，理解为什么“沙箱吐出文件 != 任务完成”，以及为什么“验货后不能被沙箱偷换字节”。
 - **新建与扩展文件**：
-  - `services/agent-worker/src/agent_worker/adapters/objects/`（MinIO 客户端：上传对象并读回核对大小与摘要）
-  - 扩展 `services/agent-worker/src/agent_worker/adapters/inbound/`（multipart 上传小文件、流式下载最终产物接口）
-  - 扩展 `services/agent-worker/src/agent_worker/adapters/persistence/`（产物清单记录）
-  - 扩展 `services/agent-worker/src/agent_worker/application/execution.py`（固定服务侧字节副本 → 登记发布保护 → 上传并读回校验 MinIO → 业务事务转成有效引用）
+  - `services/agent-worker/src/adapters/objects/`（MinIO 客户端：上传对象并读回核对大小与摘要）
+  - 扩展 `services/agent-worker/src/adapters/inbound/`（multipart 上传小文件、流式下载最终产物接口）
+  - 扩展 `services/agent-worker/src/adapters/persistence/`（产物清单记录）
+  - 扩展 `services/agent-worker/src/application/execution.py`（固定服务侧字节副本 → 登记发布保护 → 上传并读回校验 MinIO → 业务事务转成有效引用）
 - **亲手见证与验收**：
   - [ ] 上传两张小 CSV，让模型调 `bash` 在任务目录合并并输出；
   - [ ] 验证中间过程：沙箱里生成临时文件时查询任务状态，仍显示未结束（`running`），不把临时产出当最终结果；
@@ -83,8 +83,8 @@ A0 纯内存内核规则（零框架、零数据库）
 
 - **学习目标**：补齐内核最核心的防作弊机制——干活前按输入和规则固定及格线，交付前由沙箱外代码独立复核，绝不轻信模型自述或沙箱脚本的退出码。
 - **新建与扩展文件**：
-  - `services/agent-worker/src/agent_worker/application/verification.py`（干活前计算预期条件；交付前在沙箱外重新解析待交付文件，核对格式、表头、顺序、记录数及内容，返回绑定输入/规则/成品版本的证据）
-  - 扩展 `services/agent-worker/src/agent_worker/application/execution.py`（区分清晰指令与歧义请求；可修复检查失败退回循环重修，不直接放行 `complete`）
+  - `services/agent-worker/src/application/verification.py`（干活前计算预期条件；交付前在沙箱外重新解析待交付文件，核对格式、表头、顺序、记录数及内容，返回绑定输入/规则/成品版本的证据）
+  - 扩展 `services/agent-worker/src/application/execution.py`（区分清晰指令与歧义请求；可修复检查失败退回循环重修，不直接放行 `complete`）
   - `services/agent-worker/tests/scenarios/test_phase_a.py`
 - **亲手见证与验收**：
   - [ ] **标准 CSV 合并**：两张分别含 3 条和 2 条记录（含字段内引号换行）的 CSV，无 Skill、无业务提示词，自动完成合并、独立核验 5 条记录通过、成品可下载；

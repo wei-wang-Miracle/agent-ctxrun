@@ -1,0 +1,140 @@
+"""
+模块定位：adapters.inbound 层 —— A1 REST/JSON 服务。
+核心职责：提供执行创建、状态/进度查询和纯文本答复读取入口。
+设计边界：用户身份由受信入口注入的请求头提供；生产反向代理必须认证并覆盖该头。
+"""
+
+from __future__ import annotations
+from contextlib import asynccontextmanager
+from typing import AsyncIterator
+
+from fastapi import FastAPI, Header, HTTPException
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from application.control import ExecutionControl
+from application.ports.trigger import ExecutionTriggerPort
+from core.execution import RequestConflictError
+
+
+class CreateExecutionBody(BaseModel):
+    """
+    功能：纯文本执行创建请求 DTO。
+    作用：校验入站字段类型、长度与非空白约束，拒绝未知扩展字段。
+    """
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    request_id: str = Field(min_length=1, max_length=255)
+    goal: str = Field(min_length=1)
+    system_prompt: str | None = None
+
+    @field_validator("request_id", "goal")
+    @classmethod
+    def reject_blank_text(cls, value: str) -> str:
+        """
+        功能：拒绝纯空白字符串作为 `request_id` 或 `goal`。
+        参数：
+            value: 原始请求字符串。
+        返回：
+            str：校验通过的原字符串（不静默篡改用户输入内容）。
+        """
+        if not value.strip():
+            raise ValueError("字段不能为空白字符串")
+        return value
+
+
+class CreateExecutionResponse(BaseModel):
+    """创建或重放请求的受理回执 DTO。"""
+    execution_id: str
+    state: str
+    replayed: bool
+
+
+class ExecutionResponse(BaseModel):
+    """执行状态、预算进度与可用纯文本答复 DTO。"""
+    execution_id: str
+    state: str
+    outcome: str | None
+    progress: dict[str, int]
+    final_answer: str | None
+    failure_reason: str | None
+
+
+def create_app(control: ExecutionControl, *, trigger: ExecutionTriggerPort) -> FastAPI:
+    """创建可注入控制用例的 FastAPI 应用，供生产组装和 HTTP 场景测试复用。"""
+
+    @asynccontextmanager
+    async def lifespan(application: FastAPI) -> AsyncIterator[None]:
+        """服务关闭时等待执行并释放运行组件。"""
+        yield
+        close = getattr(trigger, "close", None)
+        if close is not None:
+            await close()
+        close_model = getattr(getattr(application.state, "model_adapter", None), "close", None)
+        if close_model is not None:
+            await close_model()
+        repository = getattr(application.state, "repository", None)
+        if repository is not None:
+            repository.close()
+
+    app = FastAPI(title="Agent Worker", version="1", lifespan=lifespan)
+    app.state.control = control
+    app.state.trigger = trigger
+
+    def _require_user_id(raw_user_id: str) -> str:
+        """
+        功能：校验 `X-User-ID` 请求头非空白。
+        参数：
+            raw_user_id: 受信入口注入的用户标识请求头。
+        返回：
+            str：通过校验的用户标识。
+        """
+        if not raw_user_id.strip():
+            raise HTTPException(status_code=422, detail="X-User-ID 不能为空白字符串")
+        return raw_user_id
+
+    @app.post("/v1/executions", response_model=CreateExecutionResponse, status_code=202)
+    async def create_execution(
+        body: CreateExecutionBody,
+        x_user_id: str = Header(alias="X-User-ID", min_length=1),
+    ) -> CreateExecutionResponse:
+        """创建执行，冲突 request_id 映射为 HTTP 409。"""
+        user_id = _require_user_id(x_user_id)
+        try:
+            result = await control.create(
+                user_id=user_id,
+                request_id=body.request_id,
+                goal=body.goal,
+                system_prompt=body.system_prompt,
+            )
+        except RequestConflictError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from None
+        return CreateExecutionResponse(
+            execution_id=result.execution.execution_id,
+            state=result.execution.state.value,
+            replayed=result.is_replayed,
+        )
+
+    @app.get("/v1/executions/{execution_id}", response_model=ExecutionResponse)
+    async def get_execution(
+        execution_id: str,
+        x_user_id: str = Header(alias="X-User-ID", min_length=1),
+    ) -> ExecutionResponse:
+        """按用户归属查询状态，越权和不存在统一映射为 HTTP 404。"""
+        user_id = _require_user_id(x_user_id)
+        execution = await control.get(user_id=user_id, execution_id=execution_id)
+        if execution is None:
+            raise HTTPException(status_code=404, detail="执行不存在")
+        return ExecutionResponse(
+            execution_id=execution.execution_id,
+            state=execution.state.value,
+            outcome=execution.outcome.value if execution.outcome else None,
+            progress={
+                "used_model_steps": execution.used_model_steps,
+                "max_model_steps": execution.max_model_steps,
+            },
+            final_answer=execution.final_answer,
+            failure_reason=execution.failure_reason,
+        )
+
+    return app
