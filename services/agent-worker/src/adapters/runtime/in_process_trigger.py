@@ -1,7 +1,7 @@
 """
 模块定位：adapters.runtime 层 —— 进程内执行触发器。
 核心职责：接收已持久化执行标识并异步调度执行回调，支持关闭时等待在途任务。
-设计边界：仅保证当前进程内调度；进程崩溃恢复与多进程接管属于 B 阶段。
+设计边界：按业务账本补扫待领取执行，领取和续租由执行用例负责。
 """
 
 from __future__ import annotations
@@ -17,21 +17,55 @@ logger = logging.getLogger(__name__)
 class InProcessExecutionTrigger:
     """在同一进程中异步启动任务并跟踪其生命周期。"""
 
-    def __init__(self, handler: Callable[[str], Awaitable[None]], *, max_concurrent: int = 2) -> None:
+    def __init__(self, handler: Callable[[str], Awaitable[None]], *,
+        max_concurrent: int = 2,
+        list_claimable: Callable[[], Awaitable[list[str]]] | None = None,
+    ) -> None:
         """注入任务回调并配置当前进程的并发闸门。"""
         self._handler = handler
+        self._list_claimable = list_claimable
+        self._recovery: asyncio.Task[None] | None = None
+        self._closing = False
         self._semaphore = asyncio.Semaphore(max_concurrent)
         self._tasks: set[asyncio.Task[None]] = set()
         self._scheduled: set[str] = set()
+        # 记录任务仍在运行期间新到达的触发请求，待本轮结束后立即补派一次而不等轮询。
+        self._reschedule: set[str] = set()
+
+    async def start(self) -> None:
+        """启动后台待领取扫描协程，兜底接管租约过期或异常中断的任务。"""
+        if self._list_claimable is not None and self._recovery is None:
+            self._recovery = asyncio.create_task(self._recover(self._list_claimable))
+
+    async def _recover(self, list_claimable: Callable[[], Awaitable[list[str]]]) -> None:
+        """周期扫描账本中可领取的执行并重新投入进程内调度。"""
+        while True:
+            try:
+                for execution_id in await list_claimable():
+                    await self.trigger(execution_id)
+            except Exception as error:
+                logger.warning("扫描待领取执行失败（%s）", type(error).__name__)
+            await asyncio.sleep(2)
 
     async def trigger(self, execution_id: str) -> None:
         """把已受理执行放入当前进程的受限并发调度。"""
-        if execution_id in self._scheduled:
+        if self._closing:
             return
+        if execution_id in self._scheduled:
+            # 同一执行已在队列或运行中，记录重调度标记以便结束时立刻重查最新控制状态。
+            self._reschedule.add(execution_id)
+            return
+        self._schedule(execution_id)
+
+    def _schedule(self, execution_id: str) -> None:
+        """在当前事件循环创建受并发闸门约束的执行协程并登记完成回调。"""
         self._scheduled.add(execution_id)
+
         async def run() -> None:
             """在并发名额内运行回调并避免异常文本泄露到日志。"""
             async with self._semaphore:
+                # 即将读取最新账本前清除排队期间合并的重复触发标记。
+                self._reschedule.discard(execution_id)
                 try:
                     await self._handler(execution_id)
                 except Exception as error:
@@ -42,17 +76,32 @@ class InProcessExecutionTrigger:
         self._tasks.add(task)
 
         def forget_finished(completed: asyncio.Task[None]) -> None:
-            """任务结束后释放去重集合中的进程内临时记录。"""
+            """任务结束后释放去重集合，并在存在新唤醒标记时立即补派下一轮。"""
             self._tasks.discard(completed)
             self._scheduled.discard(execution_id)
+            if execution_id in self._reschedule and not self._closing:
+                self._reschedule.discard(execution_id)
+                self._schedule(execution_id)
 
         task.add_done_callback(forget_finished)
 
     async def wait_for_idle(self) -> None:
         """等待当前已调度任务全部结束，供测试和优雅关闭使用。"""
         while self._tasks:
-            await asyncio.gather(*tuple(self._tasks), return_exceptions=True)
+            pending = tuple(task for task in self._tasks if not task.done())
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            else:
+                # 若任务已结束但完成回调尚在就绪队列等待执行，则让出一次事件循环让回调完成清理或补派。
+                await asyncio.sleep(0)
 
     async def close(self) -> None:
-        """等待在途任务收尾，不在 A1 中引入重启恢复语义。"""
+        """停止扫描及派发，等待取消在途执行后释放资源。"""
+        self._closing = True
+        self._reschedule.clear()
+        if self._recovery is not None:
+            self._recovery.cancel()
+            await asyncio.gather(self._recovery, return_exceptions=True)
+        for task in self._tasks:
+            task.cancel()
         await self.wait_for_idle()

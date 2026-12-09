@@ -6,6 +6,8 @@
           所有配置在启动时静态注入，不支持运行期热更新（修改配置后须重启重新组装）。
 """
 
+from fastapi.responses import JSONResponse
+
 from adapters.graph.chat_graph import ChatExecutionGraph
 from adapters.inbound.api import create_app
 from adapters.models.factory import create_model_adapter
@@ -33,12 +35,11 @@ def create_application(
     返回：
         FastAPI：已完成路由挂载、状态绑定与生命周期钩子配置的 ASGI 应用实例。
     """
-    # 第一步：初始化业务数据库仓储并执行启动期 Schema 版本检查与建表。
+    # 第一步：组装业务数据库仓储，启动时建表并检查版本。
     # 原因：数据库是唯一权威账本，若连接失败或库版本高于当前 Worker，必须在接流量前立即失败退出。
     repository = SqlAlchemyExecutionRepository.from_dsn(
         settings.database.dsn.get_secret_value()
     )
-    repository.create_schema()
 
     # 第二步：初始化纯文本对话执行链（模型客户端 → LangGraph 单轮图 → 用例执行器）。
     model = model_adapter or create_model_adapter(settings.model)
@@ -58,7 +59,7 @@ def create_application(
         from adapters.sandbox.session import SandboxSession
 
         files = settings.files
-        store = MinioFiles(files)
+        store = MinioFiles(files, repository.protect_object_upload)
         file_graph = FileExecutionGraph(
             lambda inputs: SandboxSession(files.sandbox, inputs, files.image),
             model,
@@ -72,17 +73,17 @@ def create_application(
             if job is None:
                 await runner.run(execution_id)
             else:
-                from core.execution import ExecutionState
-
-                execution = await repository.get_execution_for_worker(execution_id)
-                if execution and execution.state is ExecutionState.RUNNING:
+                async def execute_file(execution):
                     await file_runner.run(execution, job[0], explicit_rule=job[2])
+
+                await runner.run_with_lease(execution_id, execute_file)
 
     # 第四步：装配进程内并发限制（max_concurrent_executions）与任务步数预算上限（max_model_steps）。
     # 注意：max_model_steps 在创建执行时写入数据库账本，因此调整预算重启后仅对新任务生效。
     trigger = InProcessExecutionTrigger(
         run,
         max_concurrent=settings.worker.max_concurrent_executions,
+        list_claimable=repository.list_claimable_executions,
     )
     control = ExecutionControl(
         repository,
@@ -92,8 +93,35 @@ def create_application(
 
     # 第五步：创建 FastAPI 应用，按需挂载文件路由，并把资源句柄挂到 app.state 供停机 lifespan 统一释放。
     app = create_app(control, trigger=trigger)
+    if settings.database.sqlite_user_id is not None:
+        owner = settings.database.sqlite_user_id
+
+        @app.middleware("http")
+        async def restrict_sqlite_user(request, call_next):
+            """同一 SQLite Worker 只受理配置中的用户。"""
+            user = request.headers.get("X-User-ID")
+            if user is not None and user != owner:
+                return JSONResponse({"detail": "资源不存在"}, status_code=404)
+            return await call_next(request)
+
     if settings.files:
         install_files(app, control, repository, store)
     app.state.repository = repository
     app.state.model_adapter = model
     return app
+
+
+def collect_objects_offline(settings) -> int:
+    """使用 Worker 的数据库和 Bucket，在维护停写窗口回收对象。"""
+    from adapters.objects.minio_store import MinioFiles
+
+    if settings.files is None:
+        raise ValueError("对象回收需要配置 files")
+    repository = SqlAlchemyExecutionRepository.from_dsn(
+        settings.database.dsn.get_secret_value()
+    )
+    try:
+        repository.start()
+        return repository.collect_unreferenced_objects(MinioFiles(settings.files))
+    finally:
+        repository.close()

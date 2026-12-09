@@ -14,6 +14,7 @@ from adapters.persistence.execution_repository import SqlAlchemyExecutionReposit
 from adapters.runtime.in_process_trigger import InProcessExecutionTrigger
 from application.control import ExecutionControl
 from application.execution import ExecutionRunner
+from application.ports.execution_repository import CreateExecutionCommand
 from adapters.graph.chat_graph import ChatExecutionGraph
 from application.ports.model import ModelFinishReason, ModelTurnResult
 
@@ -128,5 +129,108 @@ def test_last_step_completion_and_non_stop_finish_reason(tmp_path) -> None:
         assert "length" in (trunc_stored.failure_reason or "")
         await trigger_trunc.close()
         repo_trunc.close()
+
+    asyncio.run(scenario())
+
+
+def test_lost_lease_cancels_blocked_model(tmp_path, monkeypatch) -> None:
+    import application.execution as execution_module
+
+    monkeypatch.setattr(execution_module, "HEARTBEAT_SECONDS", 0.01)
+    monkeypatch.setattr(execution_module, "LEASE_SECONDS", 1)
+    repository = SqlAlchemyExecutionRepository(create_engine(f"sqlite:///{tmp_path / 'flow.db'}"))
+    repository.create_schema()
+
+    async def scenario() -> None:
+        cancelled = asyncio.Event()
+
+        class BlockedModel:
+            async def generate(self, messages, tools=(), max_output_tokens=None):
+                try:
+                    await asyncio.Future()
+                finally:
+                    cancelled.set()
+
+        async def reject_renewal(execution_id, holder, epoch, ttl):
+            return False
+
+        monkeypatch.setattr(repository, "renew_execution", reject_renewal)
+        runner = ExecutionRunner(repository, ChatExecutionGraph(BlockedModel()))
+        await repository.create_execution(
+            CreateExecutionCommand("blocked", "alice", "req", "digest", "question", 2)
+        )
+        await asyncio.wait_for(runner.run("blocked"), timeout=2)
+        assert cancelled.is_set()
+        stored = await repository.get_execution("blocked", "alice")
+        assert stored.outcome is None
+
+    asyncio.run(scenario())
+    repository.close()
+
+
+def test_start_recovers_expired_execution_without_notification(tmp_path) -> None:
+    repository = SqlAlchemyExecutionRepository.from_dsn(f"sqlite:///{tmp_path / 'restart.db'}")
+    repository.create_schema()
+
+    async def scenario() -> None:
+        await repository.create_execution(
+            CreateExecutionCommand("restart", "alice", "req", "digest", "question", 2)
+        )
+        expired = await repository.claim_execution("restart", "previous-worker", 0)
+        model = FixedModel()
+        runner = ExecutionRunner(repository, ChatExecutionGraph(model))
+        finished = asyncio.Event()
+
+        async def execute(execution_id: str) -> None:
+            await runner.run(execution_id)
+            finished.set()
+
+        trigger = InProcessExecutionTrigger(
+            execute, list_claimable=repository.list_claimable_executions
+        )
+        await trigger.start()
+        try:
+            await asyncio.wait_for(finished.wait(), timeout=2)
+            stored = await repository.get_execution("restart", "alice")
+            assert stored.epoch == expired.epoch + 1
+            assert stored.final_answer == "answer"
+            assert model.calls == 1
+        finally:
+            await trigger.close()
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        repository.close()
+
+
+def test_in_process_trigger_reschedules_immediately_when_triggered_during_run() -> None:
+    """验证执行仍在运行时收到新的 trigger 通知（如控制指令唤醒），本轮结束会立即补跑而非干等补扫。"""
+    async def scenario() -> None:
+        first_started = asyncio.Event()
+        allow_first_finish = asyncio.Event()
+        second_finished = asyncio.Event()
+        runs: list[str] = []
+
+        async def handler(execution_id: str) -> None:
+            runs.append(execution_id)
+            if len(runs) == 1:
+                first_started.set()
+                await allow_first_finish.wait()
+                return
+            second_finished.set()
+
+        trigger = InProcessExecutionTrigger(handler)
+        try:
+            await trigger.trigger("exec-reschedule")
+            await asyncio.wait_for(first_started.wait(), timeout=1.0)
+            # 在第一轮执行尚未退出（仍在 _scheduled 中）时模拟 accept_control 再次触发。
+            await trigger.trigger("exec-reschedule")
+            allow_first_finish.set()
+            await asyncio.wait_for(second_finished.wait(), timeout=0.5)
+            await trigger.wait_for_idle()
+            assert runs == ["exec-reschedule", "exec-reschedule"]
+        finally:
+            await trigger.close()
 
     asyncio.run(scenario())

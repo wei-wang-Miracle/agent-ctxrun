@@ -1,6 +1,6 @@
 """
-模块定位：adapters.inbound 层 —— A1 REST/JSON 服务。
-核心职责：提供执行创建、状态/进度查询和纯文本答复读取入口。
+模块定位：adapters.inbound 层 —— 执行服务 REST/JSON API。
+核心职责：提供执行创建、状态/进度查询、纯文本答复读取和运行中控制指令入口。
 设计边界：用户身份由受信入口注入的请求头提供；生产反向代理必须认证并覆盖该头。
 """
 
@@ -9,11 +9,12 @@ from contextlib import asynccontextmanager
 from typing import AsyncIterator
 
 from fastapi import FastAPI, Header, HTTPException
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from application.control import ExecutionControl
+from application.ports.execution_repository import ControlAction, ControlCommand, ControlReceipt
 from application.ports.trigger import ExecutionTriggerPort
-from core.execution import RequestConflictError
+from core.execution import ExecutionTerminalError, RequestConflictError
 
 
 class CreateExecutionBody(BaseModel):
@@ -44,6 +45,27 @@ class CreateExecutionBody(BaseModel):
         return value
 
 
+class ControlBody(BaseModel):
+    """
+    功能：运行中执行控制指令请求 DTO。
+    作用：校验控制动作、`request_id` 非空白以及补充/纠偏文本的存在性约束。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    request_id: str = Field(min_length=1, max_length=255, pattern=r"\S")
+    action: ControlAction
+    text: str | None = Field(default=None, max_length=65536, pattern=r"\S")
+
+    @model_validator(mode="after")
+    def validate_action_text(self):
+        """校验 `supplement`/`correct` 必须带文本且其余动作不得携带文本。"""
+        if self.action.requires_text != (self.text is not None):
+            raise ValueError("补充和纠偏必须提供 text，其他控制指令无需文本")
+        return self
+
+
+
 class CreateExecutionResponse(BaseModel):
     """创建或重放请求的受理回执 DTO。"""
     execution_id: str
@@ -69,16 +91,27 @@ def create_app(control: ExecutionControl, *, trigger: ExecutionTriggerPort) -> F
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         """服务关闭时等待执行并释放运行组件。"""
-        yield
-        close = getattr(trigger, "close", None)
-        if close is not None:
-            await close()
-        close_model = getattr(getattr(application.state, "model_adapter", None), "close", None)
-        if close_model is not None:
-            await close_model()
         repository = getattr(application.state, "repository", None)
-        if repository is not None:
-            repository.close()
+        close_model = getattr(getattr(application.state, "model_adapter", None), "close", None)
+        try:
+            if repository is not None:
+                repository.start()
+            start = getattr(trigger, "start", None)
+            if start is not None:
+                await start()
+            try:
+                yield
+            finally:
+                close = getattr(trigger, "close", None)
+                if close is not None:
+                    await close()
+        finally:
+            try:
+                if close_model is not None:
+                    await close_model()
+            finally:
+                if repository is not None:
+                    repository.close()
 
     app = FastAPI(title="Agent Worker", version="1", lifespan=lifespan)
     app.state.control = control
@@ -153,5 +186,35 @@ def create_app(control: ExecutionControl, *, trigger: ExecutionTriggerPort) -> F
             final_answer=execution.final_answer,
             failure_reason=execution.failure_reason,
         )
+
+    @app.post("/v1/executions/{execution_id}/controls", status_code=202)
+    async def submit_control(
+        execution_id: str,
+        body: ControlBody,
+        x_user_id: str = Header(alias="X-User-ID", min_length=1),
+    ) -> ControlReceipt:
+        """按用户归属受理控制指令（暂停、恢复、取消、补充或纠偏），冲突或终态映射为 HTTP 409。"""
+        user_id = _require_user_id(x_user_id)
+        try:
+            receipt = await control.accept_control(
+                ControlCommand(execution_id, user_id, body.request_id, body.action, body.text)
+            )
+        except (ExecutionTerminalError, RequestConflictError) as error:
+            raise HTTPException(409, str(error)) from None
+        if receipt is None:
+            raise HTTPException(404, "执行不存在")
+        return receipt
+
+    @app.get("/v1/executions/{execution_id}/controls/{request_id}")
+    async def get_control(
+        execution_id: str,
+        request_id: str,
+        x_user_id: str = Header(alias="X-User-ID", min_length=1),
+    ) -> ControlReceipt:
+        """按用户归属查询控制请求受理与生效状态，越权或不存在映射为 HTTP 404。"""
+        receipt = await control.get_control(execution_id, _require_user_id(x_user_id), request_id)
+        if receipt is None:
+            raise HTTPException(404, "控制指令不存在")
+        return receipt
 
     return app

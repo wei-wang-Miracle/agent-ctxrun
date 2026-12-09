@@ -111,3 +111,53 @@ def test_http_rejects_whitespace_only_inputs(tmp_path) -> None:
         repository.close()
 
     asyncio.run(scenario())
+
+
+def test_http_pause_interrupts_model_and_resume_reuses_execution(tmp_path) -> None:
+    async def scenario() -> None:
+        repository = SqlAlchemyExecutionRepository.from_dsn(f"sqlite:///{tmp_path / 'pause.db'}")
+        repository.create_schema()
+        started = asyncio.Event()
+        stopped = asyncio.Event()
+
+        class Model(FixedModel):
+            async def generate(self, messages, tools=(), max_output_tokens=None):
+                if not started.is_set():
+                    started.set()
+                    try:
+                        await asyncio.Future()
+                    finally:
+                        stopped.set()
+                return await super().generate(messages, tools, max_output_tokens)
+
+        trigger = InProcessExecutionTrigger(ExecutionRunner(repository, ChatExecutionGraph(Model())).run)
+        app = create_app(ExecutionControl(repository, trigger, max_model_steps=3), trigger=trigger)
+        try:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test",
+                headers={"X-User-ID": "alice"},
+            ) as client:
+                created = await client.post("/v1/executions", json={"request_id": "new", "goal": "hello"})
+                path = "/v1/executions/" + created.json()["execution_id"]
+                await asyncio.wait_for(started.wait(), timeout=2)
+                pause = await client.post(path + "/controls", json={"request_id": "pause", "action": "pause"})
+                assert pause.status_code == 202
+                assert pause.json()["applied"] is False
+                await asyncio.wait_for(trigger.wait_for_idle(), timeout=2)
+                assert stopped.is_set()
+                paused = (await client.get(path)).json()
+                assert paused["state"] == "paused"
+                assert paused["progress"]["used_model_steps"] == 1
+                assert (await client.get(path + "/controls/pause")).json()["applied"] is True
+                resumed = await client.post(path + "/controls", json={"request_id": "resume", "action": "resume"})
+                assert resumed.status_code == 202
+                assert resumed.json()["applied"] is True
+                await asyncio.wait_for(trigger.wait_for_idle(), timeout=2)
+                completed = (await client.get(path)).json()
+                assert completed["outcome"] == "complete"
+                assert completed["progress"]["used_model_steps"] == 2
+        finally:
+            await trigger.close()
+            repository.close()
+
+    asyncio.run(scenario())

@@ -30,6 +30,10 @@ def main() -> None:
     # 说明：使用 `or "worker.yaml"` 防止环境变量被设为空字符串时误解析成当前目录 `.`。
     parser = argparse.ArgumentParser(prog="agent-worker", description="启动 Agent Worker 服务")
     parser.add_argument("--config", type=Path, help="Worker YAML 配置文件路径（优先级最高）")
+    parser.add_argument(
+        "--collect-objects-offline", action="store_true",
+        help="确认所有 Worker 已停止且对象存储已停写后，回收满七天的无引用对象",
+    )
     args = parser.parse_args()
     config_path = args.config or Path(os.environ.get("AGENT_WORKER_CONFIG_PATH") or "worker.yaml")
 
@@ -37,13 +41,20 @@ def main() -> None:
     # 原因：如果在这里就因缺密钥或连不上库而失败，服务会直接退出，绝不会“半残状态”放行外部请求。
     try:
         settings = load_config(config_path)
+        if args.collect_objects_offline:
+            from bootstrap.composition import collect_objects_offline
+
+            count = collect_objects_offline(settings)
+            print(f"已回收 {count} 个无引用对象")
+            return
         app = create_application(settings)
     except ConfigError as error:
         print(f"Agent Worker 配置错误：{error}", file=sys.stderr)
         raise SystemExit(2) from None
     except Exception as error:
         # 驱动异常文本可能包含 DSN 或主机凭据；命令行只报告异常类型，不打印原始异常。
-        print(f"Agent Worker 启动失败（{type(error).__name__}）；请检查数据库、模型与对象存储配置。", file=sys.stderr)
+        action = "离线对象回收" if args.collect_objects_offline else "Agent Worker 启动"
+        print(f"{action}失败（{type(error).__name__}）；请检查数据库、模型与对象存储配置。", file=sys.stderr)
         raise SystemExit(1) from None
 
     # 第三步：全部环境与约束装配完毕后，再启动 ASGI 服务器对外受理 HTTP 请求。

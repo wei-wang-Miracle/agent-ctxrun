@@ -10,18 +10,22 @@
 from __future__ import annotations
 
 import mimetypes
-from collections.abc import Sequence
+from dataclasses import asdict
+from collections.abc import Awaitable, Callable, Sequence
 from typing import TypedDict
+from uuid import uuid4
 
 from application.ports.execution_graph import FileGraphResult
 from application.ports.model import (
     ModelFinishReason,
     ModelMessage,
     ModelRole,
+    ToolCallProposal,
     ToolDefinition,
 )
 from application.verification import FileTaskPlan
 from core.budget import BudgetUsage, StepBudgetPolicy, check_step_dispatch_budget
+from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 
 _MAX_ARTIFACT_BYTES = 2 * 1024 * 1024
@@ -89,6 +93,40 @@ def _pick_work_artifact(paths: list[str]) -> str | None:
     return pool[-1]
 
 
+def _decode_messages(messages):
+    """将检查点中的 JSON 消息字典反序列化为领域 `ModelMessage` 列表。"""
+    return [
+        ModelMessage(
+            role=ModelRole(message["role"]),
+            content=message["content"],
+            tool_calls=tuple(ToolCallProposal(**call) for call in message["tool_calls"]),
+            tool_call_id=message["tool_call_id"],
+            name=message["name"],
+        )
+        for message in messages
+    ]
+
+
+class FileGraphSaver(InMemorySaver):
+    """持久化 LangGraph 已生成的检查点，恢复时由账本校准输入。"""
+
+    def __init__(self, persist, intent_version):
+        """绑定异步持久回调与当前要求的意图版本，防止旧意图覆盖检查点。"""
+        super().__init__()
+        self.persist = persist
+        self.intent_version = intent_version
+
+    async def aput(self, config, checkpoint, metadata, new_versions):
+        """在内存检查点写入后同步把带版本标记的状态快照落库。"""
+        saved = await super().aput(config, checkpoint, metadata, new_versions)
+        await self.persist({
+            "version": 2,
+            "intent_version": self.intent_version,
+            "checkpoint": checkpoint,
+        })
+        return saved
+
+
 class FileExecutionGraph:
     """模型与沙箱工具循环适配器，兼容通用文件任务与 CSV 专项核验任务。"""
 
@@ -105,6 +143,12 @@ class FileExecutionGraph:
         execution,
         inputs: Sequence[tuple[str, bytes] | bytes],
         plan: FileTaskPlan,
+        record_dispatch: Callable[[int], Awaitable[bool]],
+        begin_tool: Callable[[str, str], Awaitable[bool]],
+        finish_tool: Callable[[str, int], Awaitable[None]],
+        resume: tuple[list[dict], bytes] | None = None,
+        save_step: Callable[[list[dict], bytes], Awaitable[bool]] | None = None,
+        persist_checkpoint: Callable[[dict], Awaitable[None]] | None = None,
     ) -> FileGraphResult:
         """
         功能：在沙箱生命周期内推进工具循环并返回文本答复、候选文件字节及实际模型步数。
@@ -125,17 +169,28 @@ class FileExecutionGraph:
         try:
             policy = StepBudgetPolicy(execution.max_model_steps)
             async with self.session(inputs) as sandbox:
+                if resume is not None:
+                    await sandbox.restore_workspace(resume[1])
                 mounted = getattr(sandbox, "named_inputs", None)
                 if mounted is None:
                     mounted = [(f"{i}.csv", item if isinstance(item, bytes) else item[1]) for i, item in enumerate(inputs)]
+
+                async def next_step(messages, done):
+                    """每一步图转换后按需保存消息与工作区快照，未保住租约则中止后续步。"""
+                    if not done and save_step is not None:
+                        archive = await sandbox.snapshot_workspace()
+                        done = not await save_step([asdict(message) for message in messages], archive)
+                    return {"messages": [asdict(message) for message in messages], "done": done}
 
                 async def step(state):
                     """消费一次模型预算，整批校验并执行工具，再按任务模式检查收尾条件。"""
                     nonlocal used, verified_candidate, candidate_filename, candidate_content_type, final_answer
                     if not check_step_dispatch_budget(policy, BudgetUsage(used)).is_allowed:
                         return {"done": True}
+                    if not await record_dispatch(used + 1):
+                        return {"done": True}
                     used += 1
-                    messages = list(state["messages"])
+                    messages = _decode_messages(state["messages"])
                     result = await self.model.generate(messages, TOOLS, self.max_tokens)
 
                     if result.finish_reason == ModelFinishReason.TOOL_CALLS:
@@ -145,20 +200,30 @@ class FileExecutionGraph:
                             ModelMessage(ModelRole.ASSISTANT, result.content, calls)
                         )
                         for c in calls:
+                            action_id = uuid4().hex
+                            async def authorize():
+                                """派发沙箱工具前先过仓储门禁，确保租约与无挂起控制约束有效。"""
+                                return await begin_tool(action_id, c.tool_name)
+
                             a = c.arguments
                             if c.tool_name == "bash":
-                                rc, out = await sandbox.run("/bin/bash", "-c", a["command"])
+                                reply = await sandbox.run("/bin/bash", "-c", a["command"], authorize=authorize)
                             elif c.tool_name == "read":
-                                rc, out = await sandbox.run("/bin/cat", "--", a["path"])
+                                reply = await sandbox.run("/bin/cat", "--", a["path"], authorize=authorize)
                             else:
-                                rc, out = await sandbox.run(
+                                reply = await sandbox.run(
                                     "/bin/bash",
                                     "-c",
                                     'mkdir -p "$(dirname "$1")" && cat > "$1"',
                                     "write",
                                     a["path"],
                                     data=a["content"].encode(),
+                                    authorize=authorize,
                                 )
+                            if reply is None:
+                                return {"done": True}
+                            rc, out = reply
+                            await finish_tool(action_id, rc)
                             messages.append(
                                 ModelMessage(
                                     ModelRole.TOOL,
@@ -188,10 +253,9 @@ class FileExecutionGraph:
                             messages.append(
                                 ModelMessage(ModelRole.USER, f"缺少 {plan.candidate_path}，请生成文件。")
                             )
-                        return {
-                            "messages": messages,
-                            "done": verified_candidate is not None or used >= policy.max_model_steps,
-                        }
+                        return await next_step(
+                            messages, verified_candidate is not None or used >= policy.max_model_steps
+                        )
 
                     # 分支 2：通用文件解析 / 分析 / 加工路径
                     if result.finish_reason == ModelFinishReason.STOP:
@@ -218,7 +282,7 @@ class FileExecutionGraph:
 
                         if text or verified_candidate is not None:
                             final_answer = text or None
-                            return {"messages": messages, "done": True}
+                            return {"messages": [asdict(message) for message in messages], "done": True}
 
                         messages.append(
                             ModelMessage(
@@ -227,10 +291,7 @@ class FileExecutionGraph:
                             )
                         )
 
-                    return {
-                        "messages": messages,
-                        "done": used >= policy.max_model_steps,
-                    }
+                    return await next_step(messages, used >= policy.max_model_steps)
 
                 graph = StateGraph(State)
                 graph.add_node("step", step)
@@ -259,10 +320,13 @@ class FileExecutionGraph:
                 if execution.system_prompt:
                     messages.append(ModelMessage(ModelRole.SYSTEM, execution.system_prompt))
                 messages.append(ModelMessage(ModelRole.USER, prompt))
-                await graph.compile().ainvoke(
-                    {"messages": messages},
-                    {"recursion_limit": policy.max_model_steps + 2},
-                )
+                initial = resume[0] if resume is not None else [asdict(message) for message in messages]
+                saver = None
+                config = {"recursion_limit": policy.max_model_steps + 2}
+                if persist_checkpoint is not None:
+                    saver = FileGraphSaver(persist_checkpoint, execution.intent_version)
+                    config["configurable"] = {"thread_id": execution.execution_id}
+                await graph.compile(checkpointer=saver).ainvoke({"messages": initial}, config)
         except Exception as error:
             return FileGraphResult(
                 used,

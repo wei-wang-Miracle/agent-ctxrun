@@ -1,6 +1,7 @@
 """服务侧内容寻址对象存储，上传后回读校验固定版本。"""
 
 import asyncio
+from contextlib import nullcontext
 import io
 
 from application.ports.object_store import StoredObjectRef
@@ -11,11 +12,12 @@ MAX_OBJECT_BYTES = 2 * 1024 * 1024
 
 class MinioFiles:
     """实现 ObjectStorePort 的受限小文件内容寻址读写。"""
-    def __init__(self, config):
+    def __init__(self, config, protect_upload=None):
         """在服务侧解包经配置解析器校验的凭据。"""
         from minio import Minio
 
         self.bucket = config.bucket
+        self.protect_upload = protect_upload or (lambda key: nullcontext())
         self.client = Minio(
             config.endpoint,
             access_key=config.access_key.get_secret_value(),
@@ -41,6 +43,10 @@ class MinioFiles:
 
         return await asyncio.to_thread(read)
 
+    def remove_object(self, object_key: str) -> None:
+        """由停写窗口中的维护命令删除无引用对象。"""
+        self.client.remove_object(self.bucket, object_key)
+
     async def put_bytes(
         self, object_key: str, payload: bytes, content_type="text/csv"
     ) -> StoredObjectRef:
@@ -48,14 +54,28 @@ class MinioFiles:
             payload
         ):
             raise ValueError("对象键必须绑定大小限制内的内容摘要")
-        await asyncio.to_thread(
-            self.client.put_object,
-            self.bucket,
-            object_key,
-            io.BytesIO(payload),
-            len(payload),
-            content_type=content_type,
-        )
+        def write():
+            with self.protect_upload(object_key):
+                self.client.put_object(
+                    self.bucket, object_key, io.BytesIO(payload), len(payload),
+                    content_type=content_type,
+                )
+
+        upload = asyncio.create_task(asyncio.to_thread(write))
+        try:
+            await asyncio.shield(upload)
+        except asyncio.CancelledError:
+            # 取消协程不能停止 SDK 线程。等写入结束后才能确认停写。
+            while not upload.done():
+                try:
+                    await asyncio.shield(upload)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:
+                    break
+            if not upload.cancelled():
+                upload.exception()
+            raise
         if await self.get_bytes(object_key) != payload:
             raise ValueError("对象回读核对失败")
         return StoredObjectRef(object_key, len(payload), digest(payload), content_type)

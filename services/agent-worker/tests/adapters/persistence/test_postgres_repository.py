@@ -13,7 +13,13 @@ from uuid import uuid4
 import pytest
 
 from adapters.persistence.execution_repository import SqlAlchemyExecutionRepository
-from application.ports.execution_repository import CommitStepCommand, CreateExecutionCommand
+from application.ports.execution_repository import (
+    CommitStatus,
+    CommitStepCommand,
+    ControlAction,
+    ControlCommand,
+    CreateExecutionCommand,
+)
 from core.execution import ExecutionOutcome, ExecutionState
 
 
@@ -37,10 +43,17 @@ def test_postgresql_schema_idempotency_and_terminal_commit() -> None:
             repository.create_execution(concurrent_command),
         )
         winner_id = first.execution.execution_id
+        expired = await repository.claim_execution(winner_id, "worker-a", 0)
+        old_commit = CommitStepCommand(winner_id, expired.epoch, 0, 1, ExecutionState.RUNNING)
+        assert (await repository.commit_execution_step(old_commit)).status is CommitStatus.STALE_EPOCH
+
+        lease = await repository.claim_execution(winner_id, "worker-b", 45)
+        assert lease.epoch == expired.epoch + 1
+        assert (await repository.commit_execution_step(old_commit)).status is CommitStatus.STALE_EPOCH
         committed = await repository.commit_execution_step(
             CommitStepCommand(
                 winner_id,
-                0,
+                lease.epoch,
                 0,
                 1,
                 ExecutionState.ENDED,
@@ -54,6 +67,38 @@ def test_postgresql_schema_idempotency_and_terminal_commit() -> None:
         assert first.execution.execution_id == replay.execution.execution_id
         assert committed.execution.final_answer == "world"
         assert stored.outcome is ExecutionOutcome.COMPLETE
+        cancel_id = f"cancel-{suffix}"
+        await repository.create_execution(
+            CreateExecutionCommand(cancel_id, user_id, "create-cancel", "digest", "hello", 2)
+        )
+        active = await repository.claim_execution(cancel_id, "worker-b", 45)
+        cancel = ControlCommand(cancel_id, user_id, "cancel", ControlAction.CANCEL)
+        accepted = await repository.accept_control(cancel)
+        assert not accepted.applied
+        late = await repository.commit_execution_step(
+            CommitStepCommand(
+                cancel_id, active.epoch, accepted.intent_version, 1,
+                ExecutionState.ENDED, ExecutionOutcome.COMPLETE, final_answer="late",
+            )
+        )
+        assert late.status is CommitStatus.INTENT_PREEMPTED
+        assert await repository.apply_control(cancel_id, active.epoch)
+        assert (await repository.accept_control(cancel)).applied
+        assert (await repository.get_execution(cancel_id, user_id)).outcome is ExecutionOutcome.CANCELED
+        action_id = f"action-{suffix}"
+        await repository.create_execution(
+            CreateExecutionCommand(action_id, user_id, "new-action", "digest", "hello", 2)
+        )
+        action_owner = await repository.claim_execution(action_id, "worker-a", 45)
+        assert await repository.begin_tool_action(action_owner, f"tool-{suffix}", "write")
+        corrected = await repository.accept_control(
+            ControlCommand(action_id, user_id, "correct", ControlAction.CORRECT, "revised")
+        )
+        assert not corrected.applied
+        assert not await repository.begin_tool_action(action_owner, f"late-{suffix}", "write")
+        assert await repository.apply_control(action_id, action_owner.epoch)
+        assert await repository.has_unknown_tool_actions(action_id)
+        assert (await repository.get_execution(action_id, user_id)).goal == "revised"
         repository.close()
 
     asyncio.run(scenario())

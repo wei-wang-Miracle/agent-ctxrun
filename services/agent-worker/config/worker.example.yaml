@@ -19,7 +19,8 @@ worker:
 database:
   # 指向数据库连接串（DSN）的环境变量名，不能为空。
   # 支持 PostgreSQL（如 postgresql+psycopg://user:pass@host:5432/db）；
-  # 本地测试场景也支持 sqlite:///path/to/worker.db。
+  # 本地测试场景也支持 sqlite:///path/to/worker.db，使用时须声明唯一用户。
+  # sqlite_user_id: local-user
   dsn_env: AGENT_WORKER_DATABASE_DSN
 
 # 【必填】大模型适配器配置

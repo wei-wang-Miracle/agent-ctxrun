@@ -21,6 +21,7 @@
     "state": {
       "enum": [
         "running",
+        "paused",
         "ended"
       ]
     },
@@ -28,7 +29,8 @@
       "enum": [
         null,
         "complete",
-        "failed"
+        "failed",
+        "canceled"
       ]
     },
     "progress": {

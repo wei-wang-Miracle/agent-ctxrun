@@ -63,6 +63,17 @@ class DatabaseConfig(_StrictModel):
     """以环境变量名声明数据库 DSN，并只在运行时保存 SecretStr。"""
     dsn_env: str
     dsn: SecretStr
+    sqlite_user_id: Annotated[str, Field(min_length=1, max_length=255)] | None = None
+
+    @model_validator(mode="after")
+    def require_sqlite_owner(self):
+        """SQLite 实例固定为一个受信入口用户。"""
+        if self.dsn.get_secret_value().startswith(("sqlite:", "sqlite+")):
+            if not self.sqlite_user_id or not self.sqlite_user_id.strip():
+                raise ValueError("SQLite 需要指定 database.sqlite_user_id")
+        elif self.sqlite_user_id is not None:
+            raise ValueError("database.sqlite_user_id 仅适用于 SQLite")
+        return self
 
 
 class ModelConfig(_StrictModel):

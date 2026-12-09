@@ -1,7 +1,7 @@
 """
 模块定位：洋葱架构 core 层 —— 执行状态、请求去重与终态门禁规则。
 核心职责：
-    1. 定义 A 阶段执行生命周期状态（`running` / `ended`）与终态结果（`complete` / `failed`）及不变量；
+    1. 定义执行生命周期状态（`running` / `paused` / `ended`）与终态结果（`complete` / `failed` / `canceled`）及不变量；
     2. 裁决 `complete` 前的必做核验门禁（缺失、失败或版本不一致均拒绝进入 `complete`）；
     3. 裁决控制与创建请求的 `(user_id, request_id)` 幂等重放、冲突拦截与终态门禁顺序。
 设计边界：
@@ -20,25 +20,19 @@ from typing import Any
 
 
 class ExecutionState(StrEnum):
-    """
-    功能：表示一次 Worker 执行在 A 阶段的存活状态枚举。
-    作用：统一领域模型、存储账本与对外回执中的 `state` 取值；
-          `paused` 将在 B 阶段引入挂起与恢复时启用，A 阶段仅使用 `running` 与 `ended`。
-    """
+    """执行账本与 API 共用的生命周期状态。"""
 
     RUNNING = "running"
+    PAUSED = "paused"
     ENDED = "ended"
 
 
 class ExecutionOutcome(StrEnum):
-    """
-    功能：表示执行进入不可逆终态 `ended` 后的具体结束结果枚举。
-    作用：区分正常完成交付（`complete`）与失败退出（`failed`）；
-          `incomplete` 与 `canceled` 将在后续 B/C1 阶段引入中断续跑与显式取消时补齐。
-    """
+    """执行结束后持久化的结果。"""
 
     COMPLETE = "complete"
     FAILED = "failed"
+    CANCELED = "canceled"
 
 
 class ExecutionRuleError(Exception):
@@ -172,8 +166,8 @@ def validate_state_outcome_invariant(
         outcome: 当前终态结果（未结束时应为 `None`）。
     返回：无返回值；不满足不变量时抛出 `ExecutionTerminalError`。
     """
-    if state is ExecutionState.RUNNING and outcome is not None:
-        raise ExecutionTerminalError("执行仍处于 running 状态时，outcome 必须为空")
+    if state is not ExecutionState.ENDED and outcome is not None:
+        raise ExecutionTerminalError("执行尚未结束时，outcome 必须为空")
     if state is ExecutionState.ENDED and outcome is None:
         raise ExecutionTerminalError("执行已进入 ended 状态时，必须提供明确的 outcome")
 
@@ -293,7 +287,7 @@ def apply_terminal_transition(
         2. 守住“无门禁不完成”底线，要求迁移至 `complete` 时必须持有放行的 `CompletionDecision`。
     参数：
         current_state: 执行当前所处的存活状态。
-        target_outcome: 期望提交的终态结果（`complete` 或 `failed`）。
+        target_outcome: 期望提交的终态结果（`complete`、`failed` 或 `canceled`）。
         completion_decision: 目标为 `complete` 时必须传入的门禁裁决结果。
     返回：
         ExecutionTransitionResult：校验通过后的新状态与终态结果。

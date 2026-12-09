@@ -11,9 +11,11 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import asdict, replace
 from typing import Any
 
-from application.ports.execution_graph import FileExecutionGraphPort
+from application.execution import record_model_dispatch
+from application.ports.execution_graph import FileExecutionGraphPort, FileGraphResult
 from application.ports.execution_repository import (
     CommitStepCommand,
     ExecutionRepositoryPort,
@@ -32,6 +34,10 @@ from core.execution import (
     apply_terminal_transition,
     evaluate_completion_gate,
 )
+
+
+class RecoveryError(Exception):
+    """账本引用的恢复材料缺失或损坏。"""
 
 
 class FileExecutionRunner:
@@ -62,6 +68,20 @@ class FileExecutionRunner:
             keys: 关联输入对象键（可含原始文件名元数据）。
             explicit_rule: 可选显式规则标识（如来自 `/v1/file-executions`）。
         """
+        if await self.repository.has_unknown_tool_actions(execution.execution_id):
+            transition = apply_terminal_transition(execution.state, ExecutionOutcome.FAILED)
+            await self.repository.commit_execution_step(
+                CommitStepCommand(
+                    execution_id=execution.execution_id,
+                    expected_epoch=execution.epoch,
+                    expected_intent_version=execution.intent_version,
+                    used_model_steps=execution.used_model_steps,
+                    next_state=transition.state,
+                    outcome=transition.outcome,
+                    failure_reason="上一次沙箱动作结果未知，无法安全重放",
+                )
+            )
+            return
         used = execution.used_model_steps
         artifact_record: dict[str, Any] | None = None
         final_answer: str | None = None
@@ -72,6 +92,9 @@ class FileExecutionRunner:
         required_checks: tuple[str, ...] = ("delivery_present",)
 
         try:
+            recovery = await self.repository.get_file_recovery(execution)
+            if await self.repository.requires_previous_workspace(execution):
+                raise RecoveryError("上一次沙箱写入已结束，但工作目录缺少恢复记录")
             # 第一步：从受信对象存储拉取不可变输入，并在干活前确定任务模式与期望条件。
             named_inputs = [
                 (item["filename"], await self.store.get_bytes(item["object_key"]))
@@ -82,8 +105,63 @@ class FileExecutionRunner:
             input_version = digest("".join(plan.input_versions).encode())
 
             # 第二步：进入沙箱图循环执行读取、脚本或文件生成（全程在数据库短事务外运行）。
-            result = await self.graph.invoke(execution, named_inputs, plan)
-            used = result.used_model_steps
+            async def record_dispatch(used_steps: int) -> bool:
+                return await record_model_dispatch(self.repository, execution, used_steps)
+
+            async def begin_tool(action_id: str, tool: str) -> bool:
+                return await self.repository.begin_tool_action(execution, action_id, tool)
+
+            async def finish_tool(action_id: str, exit_code: int) -> None:
+                await self.repository.finish_tool_action(execution, action_id, exit_code)
+
+            async def save_step(messages: list[dict], archive: bytes) -> bool:
+                checksum = digest(archive)
+                key = f"{execution.execution_id}/workspace/{checksum}"
+                await self.store.put_bytes(key, archive)
+                if digest(await self.store.get_bytes(key)) != checksum:
+                    raise RecoveryError("工作目录快照上传校验失败")
+                record = {
+                    "input_version": input_version,
+                    "messages": messages,
+                    "workspace": {"key": key, "sha256": checksum},
+                }
+                return await self.repository.save_file_recovery(execution, record)
+
+            async def persist_checkpoint(snapshot: dict) -> None:
+                await self.repository.save_file_graph_checkpoint(execution, snapshot)
+
+            if recovery is not None and "workspace" not in recovery:
+                used = execution.used_model_steps
+                result = await self._restore_result(recovery, input_version, used)
+            else:
+                resume = None
+                if recovery is not None:
+                    if recovery["input_version"] != input_version:
+                        raise RecoveryError("工作目录快照与当前输入不一致")
+                    reference = recovery["workspace"]
+                    try:
+                        archive = await self.store.get_bytes(reference["key"])
+                    except Exception as error:
+                        raise RecoveryError("无法读取账本引用的工作目录快照") from error
+                    if digest(archive) != reference["sha256"]:
+                        raise RecoveryError("工作目录快照哈希校验失败")
+                    checkpoint = await self.repository.get_file_graph_checkpoint(execution.execution_id)
+                    messages = recovery["messages"]
+                    if checkpoint and checkpoint.get("version") == 2 and checkpoint.get("intent_version") == execution.intent_version:
+                        channels = checkpoint["checkpoint"].get("channel_values", {})
+                        if channels.get("messages") == messages:
+                            messages = channels["messages"]
+                    resume = (messages, archive)
+                result = await self.graph.invoke(
+                    execution, named_inputs, plan, record_dispatch, begin_tool, finish_tool,
+                    resume=resume, save_step=save_step, persist_checkpoint=persist_checkpoint,
+                )
+                used = result.used_model_steps
+                if result.candidate is not None or result.final_answer:
+                    record = await self._store_result(execution, result, input_version, explicit_rule)
+                    recovery = record
+                    if not await self.repository.save_file_recovery(execution, record):
+                        return
             if result.failure:
                 failure = result.failure
 
@@ -93,12 +171,7 @@ class FileExecutionRunner:
                 assert plan.verify_candidate is not None
                 if result.candidate is not None:
                     evidence = plan.verify_candidate(result.candidate)
-                    object_key = execution.execution_id + "/" + evidence["sha256"]
-                    await self.store.put_bytes(
-                        object_key, result.candidate, content_type="text/csv"
-                    )
-                    if await self.store.get_bytes(object_key) != result.candidate:
-                        raise ValueError("产物回读与核验版本不一致")
+                    object_key = recovery["candidate_object"]["key"]
                     artifact_record = dict(
                         object_key=object_key,
                         filename="result.csv",
@@ -132,12 +205,7 @@ class FileExecutionRunner:
                     cand_ctype = (
                         result.candidate_content_type or "application/octet-stream"
                     )
-                    object_key = execution.execution_id + "/" + cand_sha
-                    await self.store.put_bytes(
-                        object_key, cand_bytes, content_type=cand_ctype
-                    )
-                    if await self.store.get_bytes(object_key) != cand_bytes:
-                        raise ValueError("产物回读与核验版本不一致")
+                    object_key = recovery["candidate_object"]["key"]
                     artifact_record = {
                         "rule": "general.file_execution.v1",
                         "object_key": object_key,
@@ -177,6 +245,10 @@ class FileExecutionRunner:
                 else:
                     evidences = [CheckEvidence("delivery_present", False)]
                     required_checks = ("delivery_present",)
+        except RecoveryError as error:
+            failure = str(error)
+            evidences = [CheckEvidence(required_checks[0], False)]
+            work_done = False
         except Exception as error:
             # 外部依赖或解析错误只记录异常类型，避免凭据或上传正文进入日志。
             failure = f"文件任务未交付（{type(error).__name__}）"
@@ -227,3 +299,41 @@ class FileExecutionRunner:
                 artifact=artifact_record if is_complete else None,
             )
         )
+
+
+    async def _store_result(
+        self, execution: ExecutionSnapshot, result: FileGraphResult, input_version: str,
+        explicit_rule: str | None,
+    ) -> dict:
+        """将文件图候选字节写入对象存储并构造与当前输入版本绑定的恢复记录。"""
+        record = asdict(replace(result, candidate=None))
+        record.pop("candidate")
+        record["input_version"] = input_version
+        if result.candidate is not None:
+            checksum = digest(result.candidate)
+            key = f"{execution.execution_id}/{checksum}"
+            content_type = (
+                "text/csv" if explicit_rule == RULE
+                else result.candidate_content_type or "application/octet-stream"
+            )
+            await self.store.put_bytes(key, result.candidate, content_type=content_type)
+            if digest(await self.store.get_bytes(key)) != checksum:
+                raise RecoveryError("恢复对象上传校验失败")
+            record["candidate_object"] = {"key": key, "sha256": checksum}
+        return record
+
+    async def _restore_result(self, record: dict, input_version: str, used: int) -> FileGraphResult:
+        """从阶段恢复记录与对象存储重建候选成果，并严格校验输入版本、步数和哈希。"""
+        fields = dict(record)
+        if fields.pop("input_version") != input_version or fields["used_model_steps"] != used:
+            raise RecoveryError("文件恢复记录与业务账本不一致")
+        reference = fields.pop("candidate_object", None)
+        if reference is None:
+            return FileGraphResult(**fields)
+        try:
+            candidate = await self.store.get_bytes(reference["key"])
+        except Exception as error:
+            raise RecoveryError("无法读取账本引用的文件恢复对象") from error
+        if digest(candidate) != reference["sha256"]:
+            raise RecoveryError("文件恢复对象哈希校验失败")
+        return FileGraphResult(candidate=candidate, **fields)

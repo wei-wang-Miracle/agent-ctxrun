@@ -8,7 +8,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -48,6 +48,12 @@ class FileExecutionGraphPort(Protocol):
         execution: ExecutionSnapshot,
         inputs: Sequence[tuple[str, bytes]],
         plan: FileTaskPlan,
+        record_dispatch: Callable[[int], Awaitable[bool]],
+        begin_tool: Callable[[str, str], Awaitable[bool]],
+        finish_tool: Callable[[str, int], Awaitable[None]],
+        resume: tuple[list[dict], bytes] | None = None,
+        save_step: Callable[[list[dict], bytes], Awaitable[bool]] | None = None,
+        persist_checkpoint: Callable[[dict], Awaitable[None]] | None = None,
     ) -> FileGraphResult:
         """
         功能：在隔离沙箱内推进通用工具循环，并返回模型答复或固定候选文件字节。

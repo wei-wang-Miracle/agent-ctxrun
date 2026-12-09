@@ -102,3 +102,37 @@ def test_live_minio_roundtrip():
             await asyncio.to_thread(store.client.remove_object, config.bucket, key)
 
     asyncio.run(scenario())
+
+
+def test_cancelled_upload_waits_for_writer_to_stop(monkeypatch):
+    from threading import Event
+
+    entered, release = Event(), Event()
+
+    class Client:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def put_object(self, *args, **kwargs):
+            entered.set()
+            release.wait(5)
+
+    monkeypatch.setattr("minio.Minio", Client)
+    store = MinioFiles(FileConfig(
+        endpoint="test", bucket="test", access_key_env="A", secret_key_env="B",
+        access_key="test", secret_key="test",
+    ))
+
+    async def scenario():
+        task = asyncio.create_task(store.put_bytes(digest(b"data"), b"data"))
+        assert await asyncio.to_thread(entered.wait, 2)
+        try:
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+        finally:
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    asyncio.run(scenario())

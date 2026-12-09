@@ -57,7 +57,7 @@ def test_full_a1_flow_over_tcp_with_openai_compatible_mock(tmp_path: Path) -> No
     config_path.write_text(
         """version: 1
 worker: {max_concurrent_executions: 2}
-database: {dsn_env: DB_DSN}
+database: {dsn_env: DB_DSN, sqlite_user_id: tcp-user}
 model:
   adapter: openai_compatible
   provider: openai_compatible

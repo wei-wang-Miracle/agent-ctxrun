@@ -26,6 +26,42 @@ class CommitStatus(StrEnum):
     ALREADY_ENDED = "already_ended"
 
 
+class ControlAction(StrEnum):
+    """运行中执行允许接收的控制动作枚举。"""
+
+    PAUSE = "pause"
+    RESUME = "resume"
+    CANCEL = "cancel"
+    CORRECT = "correct"
+    SUPPLEMENT = "supplement"
+
+    @property
+    def requires_text(self) -> bool:
+        """判断该控制动作是否必须附带补充或纠偏文本。"""
+        return self in (ControlAction.CORRECT, ControlAction.SUPPLEMENT)
+
+
+@dataclass(frozen=True, slots=True)
+class ControlCommand:
+    """向执行写入控制请求的不可变应用层命令。"""
+
+    execution_id: str
+    user_id: str
+    request_id: str
+    action: ControlAction
+    text: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ControlReceipt:
+    """控制请求的幂等受理回执与生效状态。"""
+
+    request_id: str
+    action: ControlAction
+    intent_version: int
+    applied: bool
+
+
 @dataclass(frozen=True, slots=True)
 class ExecutionSnapshot:
     """
@@ -45,6 +81,7 @@ class ExecutionSnapshot:
     system_prompt: str | None = None
     final_answer: str | None = None
     failure_reason: str | None = None
+    pending_control: ControlAction | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,6 +170,62 @@ class ExecutionRepositoryPort(Protocol):
         返回：
             ExecutionSnapshot | None：归属匹配的执行快照；不存在或无权访问时返回 None。
         """
+        ...
+
+    async def get_file_graph_checkpoint(self, execution_id: str) -> dict | None:
+        """读取文件执行图最新检查点快照；无记录时返回 None。"""
+        ...
+
+    async def save_file_graph_checkpoint(self, execution: ExecutionSnapshot, snapshot: dict) -> None:
+        """在持租约且未过期代次条件下持久化文件图检查点快照。"""
+        ...
+
+    async def get_file_recovery(self, execution: ExecutionSnapshot) -> dict | None:
+        """读取当前执行尚未进入终态的文件阶段恢复记录。"""
+        ...
+
+    async def save_file_recovery(self, execution: ExecutionSnapshot, record: dict) -> bool:
+        """在预期 `epoch` 与 `intent_version` 仍有效时持久化文件阶段恢复记录。"""
+        ...
+
+    async def has_unknown_tool_actions(self, execution_id: str) -> bool:
+        """判断该执行是否曾有已派发但未确认落盘结束的沙箱工具动作。"""
+        ...
+
+    async def requires_previous_workspace(self, execution: ExecutionSnapshot) -> bool:
+        """判断是否必须等待或恢复前序工作区后才能安全续跑。"""
+        ...
+
+    async def begin_tool_action(self, execution: ExecutionSnapshot, action_id: str, tool: str) -> bool:
+        """在执行工具前登记动作状态；仅当租约、代次和意图仍有效且无挂起控制时放行。"""
+        ...
+
+    async def finish_tool_action(self, execution: ExecutionSnapshot, action_id: str, exit_code: int) -> None:
+        """登记已完成工具动作的退出码，消除不确定窗口。"""
+        ...
+
+    async def accept_control(self, command: ControlCommand) -> ControlReceipt | None:
+        """按 `(execution_id, request_id)` 幂等受理控制请求，并校验终态门禁与状态约束。"""
+        ...
+
+    async def get_control(self, execution_id: str, user_id: str, request_id: str) -> ControlReceipt | None:
+        """按归属用户与请求标识查询已受理的控制回执。"""
+        ...
+
+    async def apply_control(self, execution_id: str, epoch: int) -> bool:
+        """在检查点消费挂起控制（暂停/取消/补充/纠偏）并推进意图或终态。"""
+        ...
+
+    async def claim_execution(self, execution_id: str, holder: str, ttl: int) -> ExecutionSnapshot | None:
+        """原子领取并返回对应代次的快照。"""
+        ...
+
+    async def release_execution(self, execution_id: str, holder: str, epoch: int) -> None:
+        """仅释放指定执行代次的租约。"""
+        ...
+
+    async def renew_execution(self, execution_id: str, holder: str, epoch: int, ttl: int) -> bool:
+        """仅为仍在有效期内的同一执行代次续租。"""
         ...
 
     async def get_execution_for_worker(self, execution_id: str) -> ExecutionSnapshot | None:

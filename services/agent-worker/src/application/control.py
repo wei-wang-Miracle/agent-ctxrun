@@ -11,6 +11,8 @@ from __future__ import annotations
 from uuid import uuid4
 
 from application.ports.execution_repository import (
+    ControlCommand,
+    ControlReceipt,
     CreateExecutionCommand,
     CreateExecutionResult,
     ExecutionRepositoryPort,
@@ -70,6 +72,17 @@ class ExecutionControl:
         if not result.is_replayed:
             await self._trigger.trigger(result.execution.execution_id)
         return result
+
+    async def accept_control(self, command: ControlCommand) -> ControlReceipt | None:
+        """持久化控制指令并在仍有待落地控制时唤醒后台执行器。"""
+        receipt = await self._repository.accept_control(command)
+        if receipt is not None:
+            await self._trigger.trigger(command.execution_id)
+        return receipt
+
+    async def get_control(self, execution_id: str, user_id: str, request_id: str) -> ControlReceipt | None:
+        """按用户归属读取指定控制请求的受理回执。"""
+        return await self._repository.get_control(execution_id, user_id, request_id)
 
     async def get(self, *, user_id: str, execution_id: str) -> ExecutionSnapshot | None:
         """按可信归属查询执行快照。"""

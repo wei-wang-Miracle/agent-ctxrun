@@ -42,11 +42,36 @@ def _sanitize_input_names(inputs) -> list[tuple[str, bytes]]:
     return normalized
 
 
-async def command(*argv, data=b"", timeout=30):
+async def command(*argv, data=b"", timeout=30, authorize=None):
     """以独立进程组运行基础设施命令，限制时长与合并输出大小。"""
-    proc = await asyncio.create_subprocess_exec(
-        *argv, stdin=-1, stdout=-1, stderr=-2, start_new_session=True
-    )
+    stopping = False
+
+    async def start():
+        """在启动协程内领取授权，随后直接启动进程。"""
+        if authorize is not None:
+            try:
+                async with asyncio.timeout(2):
+                    if not await authorize():
+                        return None
+            except TimeoutError:
+                return None
+        if stopping:
+            return None
+        return await asyncio.create_subprocess_exec(
+            *argv, stdin=-1, stdout=-1, stderr=-2, start_new_session=True
+        )
+
+    spawn = asyncio.create_task(start())
+    try:
+        proc = await asyncio.shield(spawn)
+    except asyncio.CancelledError:
+        stopping = True
+        proc = await spawn
+        if proc is not None:
+            await _stop_process_group(proc)
+        raise
+    if proc is None:
+        return None
 
     async def feed():
         """通过标准输入发送写入内容，避免内容参与 shell 解析。"""
@@ -67,18 +92,37 @@ async def command(*argv, data=b"", timeout=30):
                 raise ValueError("工具输出超限")
         return bytes(output)
 
+    io_tasks = [asyncio.create_task(feed()), asyncio.create_task(collect())]
     try:
         async with asyncio.timeout(timeout):
-            _, output = await asyncio.gather(feed(), collect())
+            _, output = await asyncio.gather(*io_tasks)
             return await proc.wait(), output
-    finally:
-        if proc.returncode is None:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            # 排空管道以便子进程传输关闭。
+    except BaseException:
+        for task in io_tasks:
+            task.cancel()
+        await asyncio.gather(*io_tasks, return_exceptions=True)
+        await _stop_process_group(proc)
+        raise
+
+
+async def _stop_process_group(proc: asyncio.subprocess.Process) -> None:
+    # 即使组长退出，子进程也可能继续持有管道或写入工作目录。
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        await proc.communicate()
+        return
+    try:
+        async with asyncio.timeout(0.2):
             await proc.communicate()
+    except TimeoutError:
+        pass
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    await proc.communicate()
 
 
 class SandboxSession:
@@ -200,9 +244,41 @@ class SandboxSession:
             await self.__aexit__(None, None, None)
             raise
 
-    async def run(self, *args, data=b""):
+    async def run(self, *args, data=b"", authorize=None):
         """所有工具和候选读取共享相同隔离入口。"""
-        return await command(*self.prefix, *args, data=data)
+        return await command(*self.prefix, *args, data=data, authorize=authorize)
+
+    async def snapshot_workspace(self) -> bytes:
+        code, archive = await self.run("/bin/tar", "-cf", "-", "-C", "/work", ".")
+        if code:
+            raise RuntimeError("无法保存沙箱工作目录")
+        self._validate_workspace(archive)
+        return archive
+
+    async def restore_workspace(self, archive: bytes) -> None:
+        self._validate_workspace(archive)
+        code, _ = await self.run(
+            "python3", "-c",
+            "import sys, tarfile\n"
+            "with tarfile.open(fileobj=sys.stdin.buffer, mode='r|') as bundle:\n"
+            "    bundle.extractall('/work', (item for item in bundle if item.name != '.'), filter='data')\n",
+            data=archive,
+        )
+        if code:
+            raise RuntimeError("无法恢复沙箱工作目录")
+
+    @staticmethod
+    def _validate_workspace(archive: bytes) -> None:
+        import io
+        import tarfile
+
+        if len(archive) > LIMIT:
+            raise ValueError("工作目录快照超限")
+        with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as bundle:
+            for entry in bundle:
+                parts = entry.name.split("/")
+                if entry.name.startswith("/") or ".." in parts or not (entry.isfile() or entry.isdir()):
+                    raise ValueError("工作目录快照包含不支持的文件类型或路径")
 
     async def __aexit__(self, *_):
         """先回收执行环境，再清理任务输入和工作目录。"""
