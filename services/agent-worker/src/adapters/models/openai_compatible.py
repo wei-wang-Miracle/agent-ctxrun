@@ -113,6 +113,8 @@ def _to_openai_tool(tool: ToolDefinition) -> dict[str, Any]:
 
 def _finish_reason(raw: Any, response: AIMessage) -> ModelFinishReason:
     """归一化供应商结束原因，未知枚举留待调用方安全处理。"""
+    if response.invalid_tool_calls or raw == "length" and response.tool_calls:
+        return ModelFinishReason.ERROR
     if response.tool_calls or raw == "tool_calls":
         return ModelFinishReason.TOOL_CALLS
     return {

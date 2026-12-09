@@ -26,7 +26,7 @@ def test_create_is_idempotent_and_scoped_by_user(tmp_path) -> None:
     repository = SqlAlchemyExecutionRepository(engine)
     repository.create_schema()
     with engine.connect() as connection:
-        assert connection.scalar(text("SELECT version FROM schema_migrations")) == 1
+        assert connection.scalar(text("SELECT version FROM sys_schema_migrations")) == 1
     command = CreateExecutionCommand(
         execution_id="exec-1",
         user_id="alice",
@@ -111,7 +111,7 @@ def test_refuses_database_schema_version_newer_than_worker(tmp_path) -> None:
     repository.create_schema()
     with engine.begin() as connection:
         connection.execute(
-            text("UPDATE schema_migrations SET version = 99 WHERE version = 1")
+            text("UPDATE sys_schema_migrations SET version = 99 WHERE version = 1")
         )
 
     with pytest.raises(RuntimeError, match="高于当前 Worker"):

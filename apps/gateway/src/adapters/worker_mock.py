@@ -1,0 +1,244 @@
+"""纯内存 A 阶段替身，CSV 产物和核验均处理真实字节。"""
+
+import csv
+import hashlib
+import io
+import json
+from uuid import uuid4
+
+from ports.worker import Download, WorkerError
+
+csv.field_size_limit(2 * 1024 * 1024)
+
+
+def parse_csv(data: bytes) -> list[list[str]]:
+    """以逻辑记录读取 CSV，拒绝空表头或列宽不一致。"""
+    try:
+        rows = list(
+            csv.reader(io.StringIO(data.decode("utf-8-sig"), newline=""), strict=True)
+        )
+    except (UnicodeError, csv.Error):
+        raise WorkerError(422, "invalid_csv") from None
+    if not rows or not rows[0] or any(len(row) != len(rows[0]) for row in rows):
+        raise WorkerError(422, "invalid_csv")
+    return rows
+
+
+class MockPhaseAWorkerClient:
+    """首轮查询保持运行，次轮独立验证后发布结果。"""
+
+    def __init__(self):
+        self.files = {}
+        self.executions = {}
+        self.requests = {}
+
+    async def status(self) -> dict:
+        """替身明确标注自身模式。"""
+        return {
+            "mode": "mock",
+            "connected": True,
+            "capabilities": {"chat": True, "files": True, "verification": True},
+        }
+
+    async def upload(self, user_id: str, filename: str, data: bytes) -> dict:
+        """固定上传快照并绑定用户（支持任意 <= 256 KiB 的通用文件）。"""
+        if len(data) > 256 * 1024:
+            raise WorkerError(413, "file_too_large")
+        digest = hashlib.sha256(data).hexdigest()
+        info = {
+            "file_id": digest,
+            "filename": filename,
+            "size_bytes": len(data),
+            "sha256": digest,
+            "object_key": f"mock/inputs/{hashlib.sha256(user_id.encode()).hexdigest()}/{digest}",
+        }
+        self.files[user_id, digest] = (data, info)
+        return info
+
+    async def create(self, user_id: str, body: dict) -> dict:
+        """同一用户请求号只绑定一种完整输入。"""
+        digest = hashlib.sha256(
+            json.dumps(body, sort_keys=True, ensure_ascii=False).encode()
+        ).hexdigest()
+        key = (user_id, body["request_id"])
+        if key in self.requests:
+            existing, execution_id = self.requests[key]
+            if existing != digest:
+                raise WorkerError(409, "request_conflict")
+            return {
+                "execution_id": execution_id,
+                "state": self.executions[execution_id]["result"]["state"],
+                "replayed": True,
+            }
+        inputs = []
+        for file_id in body.get("input_file_ids", []):
+            if (user_id, file_id) not in self.files:
+                raise WorkerError(404, "not_found")
+            inputs.append(self.files[user_id, file_id])
+        execution_id = str(uuid4())
+        result = {
+            "execution_id": execution_id,
+            "request_id": body["request_id"],
+            "state": "running",
+            "outcome": None,
+            "progress": {"used_model_steps": 0, "max_model_steps": 8},
+            "final_answer": None,
+            "failure_reason": None,
+            "artifacts": [],
+            "verification": None,
+        }
+        self.executions[execution_id] = {
+            "user_id": user_id,
+            "body": body,
+            "inputs": inputs,
+            "polls": 0,
+            "result": result,
+        }
+        self.requests[key] = (digest, execution_id)
+        return {"execution_id": execution_id, "state": "running", "replayed": False}
+
+    def owned(self, user_id: str, execution_id: str) -> dict:
+        """所有执行入口统一隐藏其他用户资源。"""
+        record = self.executions.get(execution_id)
+        if not record or record["user_id"] != user_id:
+            raise WorkerError(404, "not_found")
+        return record
+
+    async def get(self, user_id: str, execution_id: str) -> dict:
+        """每次运行中查询推进一轮，终态固定。"""
+        record = self.owned(user_id, execution_id)
+        result = record["result"]
+        if result["state"] == "ended":
+            return result
+        record["polls"] += 1
+        result["progress"]["used_model_steps"] = min(record["polls"], 2)
+        if record["polls"] == 1:
+            return result
+        result.update(
+            state="ended",
+            outcome="complete",
+            final_answer="Mock A-Stage 已完成。收到目标：" + record["body"]["goal"],
+        )
+        if record["inputs"]:
+            goal = record["body"]["goal"]
+            if any(k in goal for k in ("追加", "合并", "模拟假核验")) and not any(
+                k in goal for k in ("解析", "分析", "统计", "总结", "对比", "差异")
+            ):
+                self.finish_csv(record)
+            else:
+                self.finish_general_files(record)
+        return result
+
+    def finish_general_files(self, record: dict):
+        """模拟通用文件解析与总结问答（不强制要求合并成 CSV）。"""
+        result = record["result"]
+        summaries = []
+        for data, info in record["inputs"]:
+            name = info["filename"]
+            try:
+                text = data.decode("utf-8-sig")
+                line_count = len(text.splitlines())
+                summaries.append(f"`{name}`（{len(data)} B，共 {line_count} 行）")
+            except UnicodeError:
+                summaries.append(f"`{name}`（二进制文件，{len(data)} B）")
+        result["verification"] = {
+            "rule": "general.file_analysis.v1",
+            "inputs": [info for _, info in record["inputs"]],
+            "checks": [
+                {
+                    "name": "answer_present",
+                    "passed": True,
+                    "detail": f"已完成 {len(record['inputs'])} 个输入文件的解析与问答",
+                }
+            ],
+        }
+        result["final_answer"] = (
+            f"Mock A-Stage 已读取并解析上传文件：{'、'.join(summaries)}。"
+            f"针对目标「{record['body']['goal']}」已完成内容汇总。"
+        )
+
+    def finish_csv(self, record: dict):
+        """独立解析候选，假核验演练的 exit 0 无法替代逐记录比对。"""
+        result = record["result"]
+        goal = record["body"]["goal"]
+        rows = [parse_csv(data) for data, _ in record["inputs"]]
+        expected = [rows[0][0]] + [row for table in rows for row in table[1:]]
+        explicit = "追加" in goal and "保留重复" in goal
+        false_check = "模拟假核验" in goal
+        candidate = expected[:-1] if false_check and len(expected) > 1 else expected
+        output = io.StringIO(newline="")
+        csv.writer(output, lineterminator="\n").writerows(candidate)
+        data = output.getvalue().encode()
+        digest = hashlib.sha256(data).hexdigest()
+        checks = [
+            {
+                "name": "明确追加规则",
+                "passed": explicit,
+                "expected": "按输入顺序追加、保留重复",
+                "actual": goal,
+            },
+            {
+                "name": "表头一致",
+                "passed": all(table[0] == rows[0][0] for table in rows),
+                "expected": rows[0][0],
+                "actual": [table[0] for table in rows],
+            },
+            {
+                "name": "记录顺序与重复",
+                "passed": parse_csv(data) == expected and not false_check,
+                "expected": len(expected) - 1,
+                "actual": len(candidate) - 1,
+            },
+        ]
+        result["verification"] = {
+            "rule_version": "csv.append.ordered.keep_duplicates.v1",
+            "records": len(candidate) - 1,
+            "input_versions": [info["sha256"] for _, info in record["inputs"]],
+            "inputs": [info for _, info in record["inputs"]],
+            "checks": checks,
+        }
+        if not all(check["passed"] for check in checks):
+            result.update(
+                outcome="failed",
+                final_answer=None,
+                failure_reason="服务侧独立核验拦截："
+                + (
+                    "沙箱 exit 0，候选遗漏记录"
+                    if false_check
+                    else "缺少明确追加规则或输入表头不一致"
+                ),
+            )
+            return
+        result["verification"]["artifact_version"] = digest
+        result["artifacts"] = [
+            {
+                "artifact_id": "result",
+                "filename": "result.csv",
+                "size_bytes": len(data),
+                "sha256": digest,
+                "object_key": f"mock/artifacts/{digest}",
+            }
+        ]
+        result["final_answer"] = (
+            f"已按输入顺序追加 {len(rows)} 份 CSV，保留 {len(expected) - 1} 条记录和重复行。"
+        )
+        record["artifact"] = data
+
+    async def download(
+        self, user_id: str, execution_id: str, artifact_id: str
+    ) -> Download:
+        """只有已完成且核验通过的产物可下载。"""
+        record = self.owned(user_id, execution_id)
+        if artifact_id != "result" or "artifact" not in record:
+            raise WorkerError(404, "not_found")
+
+        async def chunks():
+            """分块发送已发布快照。"""
+            data = record["artifact"]
+            for offset in range(0, len(data), 65536):
+                yield data[offset : offset + 65536]
+
+        return Download(chunks())
+
+    async def close(self):
+        """替身没有外部连接。"""

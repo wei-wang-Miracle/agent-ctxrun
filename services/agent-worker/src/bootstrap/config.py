@@ -1,7 +1,9 @@
 """
-模块定位：bootstrap 层启动配置加载与校验。
-核心职责：安全解析 YAML、严格校验 A1 配置，并按变量名解析数据库和模型凭据。
-设计边界：不创建连接或服务组件；凭据仅以 SecretStr 传递，不进入诊断文本。
+模块定位：bootstrap 层 —— 配置加载器与强类型校验模型（启动安检门）。
+核心职责：把磁盘上的 `worker.yaml` 和进程环境变量解析、校验成只读的 `WorkerSettings` 配置对象，
+          拦截重复键、未知字段、错误版本、明文凭据以及缺失/非法的 `*_env` 变量名。
+设计边界：只负责“静态声明校验与凭据安全封装（SecretStr）”，刻意不创建任何数据库连接、网络客户端或沙箱容器；
+          真正按配置初始化外部环境和运行时限制由 `composition.py` 承担。
 """
 
 from __future__ import annotations
@@ -82,18 +84,40 @@ class ModelConfig(_StrictModel):
         return self
 
 
+class FileConfig(_StrictModel):
+    sandbox: Literal["local", "docker"] = "docker"
+    image: str = "python:3.12-slim"
+    endpoint: str
+    bucket: str
+    secure: bool = True
+    access_key_env: str
+    secret_key_env: str
+    access_key: SecretStr
+    secret_key: SecretStr
+
+
 class WorkerSettings(_StrictModel):
     """汇总通过严格校验并完成密钥引用解析的启动设置。"""
     version: Literal[1]
     worker: WorkerConfig
     database: DatabaseConfig
     model: ModelConfig
+    files: FileConfig | None = None
     budget: BudgetConfig = Field(default_factory=BudgetConfig)
 
 
 def load_config(path: str | Path, *, environ: dict[str, str] | None = None) -> WorkerSettings:
-    """读取配置文件并解析必需的环境变量引用。"""
+    """
+    功能：读取 `worker.yaml` 并从环境变量解析所有 `*_env` 凭据，生成不可变配置模型。
+    作用：在服务初始化任何外部连接前完成全部静态检查；支持在测试中通过 `environ` 注入隔离环境变量。
+    参数：
+        path: YAML 配置文件路径。
+        environ: 可选的环境变量字典，测试时可传入替身；为 None 时读取当前进程 `os.environ`。
+    返回：
+        WorkerSettings：已通过类型/约束校验并完成 `SecretStr` 凭据解析的配置对象。
+    """
     config_path = Path(path)
+    # 第一步：使用拒绝重复键的 SafeLoader 解析 YAML，防止同名键静默覆盖导致排障困难。
     try:
         raw = yaml.load(config_path.read_text(encoding="utf-8"), Loader=_UniqueKeyLoader)
     except FileNotFoundError:
@@ -101,6 +125,7 @@ def load_config(path: str | Path, *, environ: dict[str, str] | None = None) -> W
     except yaml.YAMLError as error:
         raise ConfigError(f"YAML 配置格式错误：{error.problem or '无法解析'}") from None
 
+    # 第二步：校验根节点、版本与核心段结构，拒绝将密码或 API Key 明文写进 YAML。
     if not isinstance(raw, dict):
         raise ConfigError("配置根节点必须是映射")
     if raw.get("version") != 1:
@@ -115,11 +140,21 @@ def load_config(path: str | Path, *, environ: dict[str, str] | None = None) -> W
     if model.get("provider") == "deepseek" and "base_url" not in model:
         model["base_url"] = "https://api.deepseek.com"
 
-    values = os.environ if environ is None else environ
-    for section, variable_field, secret_field in (
+    # 第三步：按 `*_env` 指定的环境变量名读取真实凭据并包装成 `SecretStr`；
+    # 若存在可选的 `files` 段，则一并校验对象存储所需的 `access_key_env` / `secret_key_env`。
+    files = raw.get("files")
+    credentials = [
         (database, "dsn_env", "dsn"),
         (model, "api_key_env", "api_key"),
-    ):
+    ]
+    if files is not None:
+        if not isinstance(files, dict):
+            raise ConfigError("files 必须是映射")
+        if "access_key" in files or "secret_key" in files:
+            raise ConfigError("对象存储凭据必须使用 *_env 引用")
+        credentials.extend([(files, "access_key_env", "access_key"), (files, "secret_key_env", "secret_key")])
+    values = os.environ if environ is None else environ
+    for section, variable_field, secret_field in credentials:
         variable_name = section.get(variable_field)
         if not isinstance(variable_name, str) or not variable_name:
             raise ConfigError(f"缺少有效的环境变量名称：{variable_field}")
@@ -131,6 +166,7 @@ def load_config(path: str | Path, *, environ: dict[str, str] | None = None) -> W
             raise ConfigError(f"缺少必需环境变量：{variable_name}")
         section[secret_field] = SecretStr(value)
 
+    # 第四步：交由 Pydantic 做最终严格类型与业务组合校验；
     # 校验错误仅保留字段路径和错误类型，绝不包含输入值或 SecretStr 内容。
     try:
         return WorkerSettings.model_validate(raw)

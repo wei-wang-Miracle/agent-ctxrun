@@ -1,0 +1,148 @@
+"""浏览器入口 DTO、签名身份与流式代理路由。"""
+
+import asyncio
+import re
+from typing import Annotated
+from urllib.parse import quote
+
+from fastapi import APIRouter, Depends, File, Request, Response, UploadFile
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, ConfigDict, Field
+from api.auth import COOKIE, LIFETIME, identity, sign
+from ports.worker import WorkerError
+
+router = APIRouter(prefix="/api")
+User = Annotated[str, Depends(identity)]
+
+
+class LoginBody(BaseModel):
+    """开发身份名称，不接受身份头作为替代入口。"""
+
+    model_config = ConfigDict(extra="forbid")
+    user_id: str = Field(min_length=1, max_length=64, pattern=r"^[a-zA-Z0-9_-]+$")
+
+
+class SessionBody(BaseModel):
+    """新会话标题。"""
+
+    model_config = ConfigDict(extra="forbid")
+    title: str = Field(default="新任务", min_length=1, max_length=200)
+
+
+class MessageBody(BaseModel):
+    """一次执行的稳定输入，附件有序参与幂等判定。"""
+
+    model_config = ConfigDict(extra="forbid")
+    request_id: str = Field(min_length=1, max_length=128)
+    goal: str = Field(min_length=1, max_length=32000)
+    system_prompt: str | None = Field(default=None, max_length=32000)
+    input_file_ids: list[str] = Field(default_factory=list, max_length=8)
+
+
+@router.get("/system/status")
+async def system_status(request: Request):
+    """公开联通状态与能力，响应不包含配置密钥。"""
+    return await request.app.state.worker.status()
+
+
+@router.post("/auth/dev-login")
+async def login(body: LoginBody, response: Response, request: Request):
+    """签发开发态用户 Cookie。"""
+    response.set_cookie(
+        COOKIE,
+        sign(body.user_id, request.app.state.cookie_secret),
+        httponly=True,
+        samesite="lax",
+        secure=request.app.state.cookie_secure,
+        max_age=LIFETIME,
+    )
+    return {"user_id": body.user_id}
+
+
+@router.get("/auth/me")
+async def me(user_id: User):
+    """返回验签后的当前用户。"""
+    return {"user_id": user_id}
+
+
+@router.post("/auth/logout")
+async def logout(response: Response):
+    """删除开发登录 Cookie。"""
+    response.delete_cookie(COOKIE)
+    return {"ok": True}
+
+
+@router.get("/sessions")
+async def list_sessions(request: Request, user_id: User):
+    """查询当前用户会话列表。"""
+    return await asyncio.to_thread(request.app.state.repository.list_sessions, user_id)
+
+
+@router.post("/sessions", status_code=201)
+async def create_session(body: SessionBody, request: Request, user_id: User):
+    """创建独立于 Worker 执行的会话。"""
+    return await asyncio.to_thread(
+        request.app.state.repository.create_session, user_id, body.title
+    )
+
+
+@router.get("/sessions/{session_id}")
+async def detail(session_id: str, request: Request, user_id: User):
+    """会话详情中的执行状态是最近一次同步投影。"""
+    return await asyncio.to_thread(
+        request.app.state.repository.detail, user_id, session_id
+    )
+
+
+@router.post("/sessions/{session_id}/messages", status_code=202)
+async def submit(session_id: str, body: MessageBody, request: Request, user_id: User):
+    """向 Worker 提交用户目标。"""
+    return await request.app.state.service.submit(
+        user_id, session_id, body.model_dump()
+    )
+
+
+@router.get("/executions/{execution_id}")
+async def execution(execution_id: str, request: Request, user_id: User):
+    """实时同步运行中执行，终态读取本地账本。"""
+    return await request.app.state.service.status(user_id, execution_id)
+
+
+@router.post("/files", status_code=201)
+async def upload(request: Request, user_id: User, file: UploadFile = File()):
+    """有界读取后将 CSV 原件代理给 Worker。"""
+    data = await file.read(256 * 1024 + 1)
+    await file.close()
+    if len(data) > 256 * 1024:
+        raise WorkerError(413, "file_too_large")
+    uploaded = await request.app.state.worker.upload(
+        user_id, file.filename or "input.csv", data
+    )
+    await asyncio.to_thread(request.app.state.repository.save_upload, user_id, uploaded)
+    return uploaded
+
+
+@router.get("/executions/{execution_id}/artifacts/{artifact_id}/download")
+async def download(
+    execution_id: str, artifact_id: str, request: Request, user_id: User
+):
+    """先检查本地归属与终态，随后逐块代理上游。"""
+    current = await asyncio.to_thread(
+        request.app.state.repository.get, user_id, execution_id
+    )
+    if current["state"] != "ended" or current["outcome"] != "complete":
+        raise WorkerError(404, "artifact_unavailable")
+    matched = next(
+        (item for item in current.get("artifacts", []) if item.get("artifact_id") == artifact_id),
+        None,
+    )
+    filename = (matched or {}).get("filename") or "result.csv"
+    ascii_fallback = re.sub(r"[^A-Za-z0-9._-]", "_", filename) or "artifact"
+    stream = await request.app.state.worker.download(user_id, execution_id, artifact_id)
+    return StreamingResponse(
+        stream.chunks,
+        media_type=stream.content_type,
+        headers={
+            "Content-Disposition": f"attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{quote(filename)}"
+        },
+    )

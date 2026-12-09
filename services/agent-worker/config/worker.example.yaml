@@ -1,13 +1,67 @@
+# ==============================================================================
+# Agent Worker 示例配置文件
+# 使用方式：复制为 services/agent-worker/worker.yaml 后按实际环境调整，并配合 .env 注入凭据。
+# 校验规则：
+#   1. 使用严格 YAML 解析（禁止重复键、禁止未知字段）；
+#   2. 所有敏感凭据（数据库密码、API Key、MinIO 密钥）必须通过 *_env 指定环境变量名，
+#      严禁直接把明文密码或 sk-... 密钥写入本文件。
+# ==============================================================================
+
+# 【必填】配置结构版本号，当前仅支持 1
 version: 1
+
+# 【必填】Worker 进程级运行参数
 worker:
+  # 单 Worker 进程允许同时并发推进的最大执行数（正整数 >= 1，默认 2）
   max_concurrent_executions: 2
+
+# 【必填】业务账本数据库配置（Worker 唯一权威状态源）
 database:
+  # 指向数据库连接串（DSN）的环境变量名，不能为空。
+  # 支持 PostgreSQL（如 postgresql+psycopg://user:pass@host:5432/db）；
+  # 本地测试场景也支持 sqlite:///path/to/worker.db。
   dsn_env: AGENT_WORKER_DATABASE_DSN
+
+# 【必填】大模型适配器配置
 model:
+  # 模型协议适配器标识，当前仅支持 openai_compatible
   adapter: openai_compatible
+  # 模型供应商类型：
+  #   - deepseek：公域官方 API，系统会强制锁定端点为 https://api.deepseek.com（不得自填其他 base_url）
+  #   - openai_compatible：兼容 /chat/completions 的私有部署或第三方网关，此时必须显式填写 base_url
   provider: deepseek
+  # 仅当 provider 为 openai_compatible 时取消注释并填写服务根地址：
+  # base_url: http://127.0.0.1:8001/v1
+  # 模型名称（DeepSeek 公域请按账号可用模型填写，如 deepseek-chat / deepseek-flash / deepseek-reasoner）
   name: deepseek-flash
+  # 指向模型 API Key 的环境变量名（禁止直接在此填写 sk-... 密钥原文）
   api_key_env: DEEPSEEK_API_KEY
+
+# 【可选】执行预算默认值（任务创建时固化到该次执行账本，不填则使用下方默认值）
 budget:
+  # 单次执行允许消耗的最大模型推理步数（正整数 >= 1，默认 8）
   max_model_steps: 8
+  # 单轮模型调用允许生成的最大输出 Token 数（正整数 >= 1，默认 16000）
   max_output_tokens: 16000
+
+# 【可选】文件处理、沙箱隔离与 MinIO 对象存储配置（A2–A4 文件能力）
+# 说明：
+#   - 保持注释状态时：Worker 仅提供纯文本对话能力（A1），Web 端文件上传按钮会显示禁用；
+#   - 取消下方注释并配置好 MINIO_* 环境变量后：开启 CSV 上传、隔离沙箱执行、服务侧独立核验与产物下载。
+#   - 注意：endpoint 中的 Bucket 须由部署方提前创建。
+# files:
+#   # 沙箱后端类型：
+#   #   - docker：跨平台推荐（macOS 必选），通过 --network=none、只读挂载 /inputs、隔离 tmpfs /work 硬隔离
+#   #   - local：仅限非 root Linux 且已安装 bubblewrap（bwrap），macOS 下会安全闭锁报错
+#   sandbox: docker
+#   # Docker 沙箱容器镜像（本地需可拉取或已缓存）
+#   image: python:3.12-slim
+#   # MinIO 服务地址（host:port，不带 http:// 前缀）
+#   endpoint: 127.0.0.1:9000
+#   # 用于存储输入原件与已核验交付产物的 Bucket 名称
+#   bucket: agent-worker
+#   # 是否启用 HTTPS 连接 MinIO（本地开发 HTTP 填 false，生产 TLS 填 true）
+#   secure: false
+#   # 指向 MinIO Access Key 与 Secret Key 的环境变量名
+#   access_key_env: MINIO_ACCESS_KEY
+#   secret_key_env: MINIO_SECRET_KEY

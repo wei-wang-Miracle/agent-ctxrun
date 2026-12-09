@@ -1,0 +1,833 @@
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { createRoot } from "react-dom/client";
+import {
+  ApiError,
+  api,
+  downloadUrl,
+  post,
+  type Detail,
+  type Execution,
+  type InputFile,
+  type Receipt,
+  type Session,
+  type SystemStatus,
+} from "./api/client";
+import {
+  mergePendingFile,
+  pollUntilEnded,
+  requestId,
+  workspaceKey,
+} from "./state/execution";
+import "./styles.css";
+
+function App() {
+  const [user, setUser] = useState("");
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState("");
+  const [status, setStatus] = useState<SystemStatus>();
+  useEffect(() => {
+    const controller = new AbortController();
+    api<{ user_id: string }>("/auth/me", { signal: controller.signal })
+      .then((value) => setUser(value.user_id))
+      .catch(() => {});
+    const refresh = () =>
+      api<SystemStatus>("/system/status", { signal: controller.signal })
+        .then(setStatus)
+        .catch(() => {});
+    void refresh();
+    const timer = setInterval(refresh, 5000);
+    return () => {
+      controller.abort();
+      clearInterval(timer);
+    };
+  }, []);
+  async function switchUser(next: string) {
+    setPending(true);
+    setError("");
+    try {
+      if (next) await post("/auth/dev-login", { user_id: next });
+      else await post("/auth/logout", {});
+      setUser(next);
+    } catch (reason) {
+      setError(message(reason));
+    } finally {
+      setPending(false);
+    }
+  }
+  if (pending) return <main className="login">正在切换会话…</main>;
+  if (user)
+    return (
+      <Workspace
+        key={workspaceKey(user)}
+        user={user}
+        switchUser={switchUser}
+        status={status}
+        loginError={error}
+      />
+    );
+  return (
+    <main className="login">
+      <div className="brand-mark">✳</div>
+      <h1>agent-ctxrun</h1>
+      <p className="muted">选择开发态用户进入工作台</p>
+      <div className="login-row">
+        {["alice", "bob", "accept-user"].map((id) => (
+          <button key={id} onClick={() => void switchUser(id)}>
+            {id} ↗
+          </button>
+        ))}
+      </div>
+      {error && <p role="alert">{error}</p>}
+    </main>
+  );
+}
+
+function Workspace({
+  user,
+  switchUser,
+  status,
+  loginError,
+}: {
+  user: string;
+  switchUser: (next: string) => Promise<void>;
+  status?: SystemStatus;
+  loginError: string;
+}) {
+  const [sessions, setSessions] = useState<Session[]>([]);
+  const [sessionId, setSessionId] = useState("");
+  const [detail, setDetail] = useState<Detail>();
+  const [goal, setGoal] = useState("");
+  const [files, setFiles] = useState<InputFile[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [inspector, setInspector] = useState(true);
+  const [focusedId, setFocusedId] = useState("");
+  const [advanced, setAdvanced] = useState(false);
+  const [systemPrompt, setSystemPrompt] = useState("");
+  const [customRequestId, setCustomRequestId] = useState("");
+  const [lastRequestId, setLastRequestId] = useState("");
+  const [replayedId, setReplayedId] = useState("");
+  const [revision, setRevision] = useState(0);
+  const action = useRef<AbortController | null>(null);
+  useEffect(() => {
+    const controller = new AbortController();
+    action.current = controller;
+    api<Session[]>("/sessions", { signal: controller.signal })
+      .then(setSessions)
+      .catch((reason) => {
+        if (!controller.signal.aborted) setError(message(reason));
+      });
+    return () => controller.abort();
+  }, []);
+  const reloadSessions = useCallback(async () => {
+    setSessions(
+      await api<Session[]>("/sessions", { signal: action.current?.signal }),
+    );
+  }, []);
+  function openSession(id: string) {
+    // 新建或切换会话时清空待发送草稿、附件与上一会话错误提示，防止跨会话串台
+    setDetail(undefined);
+    setFocusedId("");
+    setGoal("");
+    setFiles([]);
+    setError("");
+    setSessionId(id);
+  }
+  useEffect(() => {
+    if (!sessionId) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    let fresh: Detail | undefined;
+    void pollUntilEnded(
+      async () => {
+        if (fresh)
+          await Promise.all(
+            fresh.executions
+              .filter((row) => row.state === "running")
+              .map((row) =>
+                api<Execution>(`/executions/${row.execution_id}`, { signal }),
+              ),
+          );
+        fresh = await api<Detail>(`/sessions/${sessionId}`, { signal });
+        return fresh.executions;
+      },
+      () => setDetail(fresh),
+      signal,
+    )
+      .then(() => {
+        if (!signal.aborted) return reloadSessions();
+      })
+      .catch((reason) => {
+        if (!signal.aborted) setError(message(reason));
+      });
+    return () => controller.abort();
+  }, [sessionId, revision, reloadSessions]);
+
+  async function createSession() {
+    try {
+      const created = await post<Session>(
+        "/sessions",
+        { title: "新任务" },
+        action.current?.signal,
+      );
+      await reloadSessions();
+      await openSession(created.session_id);
+    } catch (reason) {
+      setError(message(reason));
+    }
+  }
+
+  async function upload(selected: FileList | File[] | null) {
+    const picked = selected ? Array.from(selected) : [];
+    if (!picked.length || !status?.capabilities.files) return;
+    setError("");
+    try {
+      for (const file of picked) {
+        const form = new FormData();
+        form.append("file", file);
+        const uploaded = await api<InputFile>("/files", {
+          method: "POST",
+          body: form,
+          signal: action.current?.signal,
+        });
+        setFiles((current) => mergePendingFile(current, uploaded));
+      }
+    } catch (reason) {
+      setError(message(reason));
+    }
+  }
+
+  async function send() {
+    if (!goal.trim() || busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      const activeSession =
+        sessionId ||
+        (
+          await post<Session>(
+            "/sessions",
+            { title: goal.trim().slice(0, 48) },
+            action.current?.signal,
+          )
+        ).session_id;
+      if (!sessionId) {
+        setSessionId(activeSession);
+        await reloadSessions();
+      }
+      const id = requestId(customRequestId);
+      setLastRequestId(id);
+      const receipt = await post<Receipt>(
+        `/sessions/${activeSession}/messages`,
+        {
+          request_id: id,
+          goal: goal.trim(),
+          ...(systemPrompt.trim()
+            ? { system_prompt: systemPrompt.trim() }
+            : {}),
+          ...(files.length
+            ? { input_file_ids: files.map((file) => file.file_id) }
+            : {}),
+        },
+        action.current?.signal,
+      );
+      setGoal("");
+      setFiles([]);
+      setFocusedId(receipt.execution_id);
+      setRevision((value) => value + 1);
+      if (receipt.replayed) setReplayedId(receipt.execution_id);
+      if (receipt.replayed)
+        setError("已重放既有 request_id，没有创建重复执行。");
+    } catch (reason) {
+      setError(message(reason));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const focused =
+    detail?.executions.find((row) => row.execution_id === focusedId) ??
+    detail?.executions.at(-1);
+  const currentError = error || loginError;
+  return (
+    <div className="app-shell" key={workspaceKey(user)}>
+      <header className="topbar">
+        <div className="brand">
+          <span className="brand-mark">✳</span>
+          <b>agent-ctxrun</b>
+          <span className="slash">/</span>
+          <span className="current-title">{detail?.title || "工作台"}</span>
+        </div>
+        <div className="top-actions">
+          <div className="worker-state">
+            <i className={status?.connected ? "led on" : "led"}></i>
+            <span>
+              {status?.mode === "mock" ? "Mock A-Stage" : "Real Worker"}
+            </span>
+            <small>
+              {status?.capabilities.files ? "CHAT · FILES · VERIFY" : "CHAT"}
+            </small>
+          </div>
+          <select
+            id="dev-user-select"
+            name="dev_user_id"
+            aria-label="开发态用户"
+            value={user}
+            onChange={(event) => void switchUser(event.target.value)}
+          >
+            <option>alice</option>
+            <option>bob</option>
+            <option>accept-user</option>
+          </select>
+          <button
+            className="icon-button"
+            onClick={() => setInspector((value) => !value)}
+            aria-label="切换内核检查台"
+          >
+            ◫
+          </button>
+        </div>
+      </header>
+      <div className="layout">
+        <aside className="sidebar">
+          <button className="new-task" onClick={createSession}>
+            <span>＋</span> 新建任务{" "}
+          </button>
+          <p className="section-label">
+            最近会话 <span>{sessions.length}</span>
+          </p>
+          <nav>
+            {sessions.map((item) => (
+              <button
+                key={item.session_id}
+                className={`session-link ${sessionId === item.session_id ? "selected" : ""}`}
+                onClick={() => void openSession(item.session_id)}
+              >
+                <span className="session-glyph">◦</span>
+                <span className="session-name">{item.title}</span>
+                <i
+                  className={
+                    item.latest_execution?.outcome === "failed"
+                      ? "mini-dot failed"
+                      : item.latest_execution?.outcome
+                        ? "mini-dot done"
+                        : ""
+                  }
+                />
+              </button>
+            ))}
+          </nav>
+          <div className="side-bottom">
+            <span className="avatar">{user[0].toUpperCase()}</span>
+            <span>
+              <b>{user}</b>
+              <small>开发态用户</small>
+            </span>
+            <button title="退出登录" onClick={() => void switchUser("")}>
+              ↪
+            </button>
+          </div>
+        </aside>
+        <main className="conversation">
+          <div className="conversation-inner">
+            {!detail?.messages.length && (
+              <section className="welcome">
+                <p className="eyebrow">一个目标，一次可信执行</p>
+                <h1>
+                  你好，{user}。<br />
+                  <em>今天想完成什么？</em>
+                </h1>
+                <p className="welcome-copy">
+                  描述你要完成的工作。每次执行的输入、预算与交付都会在检查台留有记录。
+                </p>
+                <div className="suggestions">
+                  <button
+                    onClick={() =>
+                      setGoal("请读取并解析上传文件的内容结构、行数和核心结论。")
+                    }
+                  >
+                    <span>↗</span>
+                    <b>解析上传文件</b>
+                    <small>支持 CSV、JSON、文本等通用分析</small>
+                  </button>
+                  <button
+                    onClick={() =>
+                      setGoal("按输入顺序追加 CSV，保留重复行和一个表头")
+                    }
+                  >
+                    <span>▤</span>
+                    <b>追加 CSV 文件</b>
+                    <small>保留顺序、原始记录与重复行</small>
+                  </button>
+                  <button onClick={() => setGoal("合并它们")}>
+                    <span>⌁</span>
+                    <b>检查规则歧义</b>
+                    <small>验证缺少规则时如何处理</small>
+                  </button>
+                </div>
+              </section>
+            )}
+            {detail?.messages.map((message) => (
+              <article
+                className={`message ${message.role}`}
+                key={message.message_id}
+              >
+                <div className="message-label">
+                  {message.role === "user" ? (
+                    <>
+                      <span className="avatar small">
+                        {user[0].toUpperCase()}
+                      </span>{" "}
+                      你
+                    </>
+                  ) : (
+                    <>
+                      <span className="assistant-icon">✳</span> Agent
+                    </>
+                  )}
+                </div>
+                <div className="message-content">
+                  {message.content}
+                  {message.attachments?.length > 0 && (
+                    <div className="attachment-list">
+                      {message.attachments.map((file, index) => (
+                        <span className="file-chip" key={`${file.file_id}-${index}`}>
+                          ▤ {file.filename} · {formatSize(file.size_bytes)}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                  {message.role === "assistant" && message.execution_id && (
+                    <ExecutionBar
+                      execution={detail.executions.find(
+                        (row) => row.execution_id === message.execution_id,
+                      )}
+                      onInspect={() => {
+                        setFocusedId(message.execution_id);
+                        setInspector(true);
+                      }}
+                    />
+                  )}
+                </div>
+              </article>
+            ))}
+            {focused?.state === "running" && (
+              <div className="live-status">
+                <span className="spinner" /> 正在执行{" "}
+                <code>{focused.execution_id.slice(0, 18)}…</code>
+                <span>·</span> 第 {focused.progress.used_model_steps} 步
+              </div>
+            )}
+            {currentError && (
+              <div
+                className={`notice ${currentError.startsWith("已重放") ? "info" : ""}`}
+                role="alert"
+              >
+                {currentError}
+                <button onClick={() => setError("")}>×</button>
+              </div>
+            )}
+            <div className="composer-wrap">
+              <div className="composer">
+                <textarea
+                  id="goal-input"
+                  name="goal"
+                  aria-label="描述你的目标"
+                  placeholder="描述你希望完成的工作…"
+                  value={goal}
+                  onChange={(event) => setGoal(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (
+                      event.key === "Enter" &&
+                      !event.shiftKey &&
+                      !event.nativeEvent.isComposing
+                    ) {
+                      event.preventDefault();
+                      void send();
+                    }
+                  }}
+                  onDragOver={(event) => event.preventDefault()}
+                  onDrop={(event) => {
+                    event.preventDefault();
+                    void upload(event.dataTransfer.files);
+                  }}
+                />
+                <div className="composer-footer">
+                  <div className="composer-tools">
+                    <label
+                      className={`tool-button ${status?.capabilities.files ? "" : "disabled"}`}
+                      title={
+                        status?.capabilities.files
+                          ? "添加文件（最大 256 KiB）"
+                          : "当前 Worker 模式不支持文件"
+                      }
+                    >
+                      ＋<span>添加文件</span>
+                      <input
+                        id="file-upload"
+                        name="file"
+                        type="file"
+                        multiple
+                        disabled={!status?.capabilities.files}
+                        onChange={(event) => {
+                          const selected = Array.from(event.currentTarget.files ?? []);
+                          event.currentTarget.value = "";
+                          void upload(selected);
+                        }}
+                      />
+                    </label>
+                    <button
+                      className="tool-button"
+                      onClick={() => setAdvanced((value) => !value)}
+                    >
+                      ⚙<span>联调参数</span>
+                    </button>
+                  </div>
+                  <span className="enter-hint">
+                    Enter 发送 · Shift + Enter 换行
+                  </span>
+                  <button
+                    className="send-button"
+                    aria-label="发送"
+                    disabled={busy || !goal.trim()}
+                    onClick={() => void send()}
+                  >
+                    {busy ? <span className="spinner" /> : "↑"}
+                  </button>
+                </div>
+                {files.length > 0 && (
+                  <div className="pending-files">
+                    {files.map((file) => (
+                      <span key={file.file_id} className="file-chip">
+                        ▤ {file.filename} · {formatSize(file.size_bytes)}{" "}
+                        <button
+                          onClick={() =>
+                            setFiles((current) =>
+                              current.filter(
+                                (item) => item.file_id !== file.file_id,
+                              ),
+                            )
+                          }
+                        >
+                          ×
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+                {advanced && (
+                  <div className="advanced-panel">
+                    <label>
+                      System prompt
+                      <textarea
+                        id="system-prompt-input"
+                        name="system_prompt"
+                        value={systemPrompt}
+                        onChange={(event) =>
+                          setSystemPrompt(event.target.value)
+                        }
+                        placeholder="可选的执行指引"
+                      />
+                    </label>
+                    <label>
+                      request_id
+                      <div className="request-input">
+                        <input
+                          id="request-id-input"
+                          name="request_id"
+                          value={customRequestId}
+                          onChange={(event) =>
+                            setCustomRequestId(event.target.value)
+                          }
+                          placeholder="自动生成唯一请求号"
+                        />
+                        <button
+                          onClick={() => setCustomRequestId(lastRequestId)}
+                          disabled={!lastRequestId}
+                        >
+                          复用上一条
+                        </button>
+                      </div>
+                    </label>
+                  </div>
+                )}
+              </div>
+              <p className="composer-note">
+                执行状态由 Worker 提供 · 独立核验后才发布交付产物
+              </p>
+            </div>
+          </div>
+        </main>
+        {inspector && (
+          <Inspector
+            execution={
+              focused && {
+                ...focused,
+                replayed:
+                  focused.replayed || focused.execution_id === replayedId,
+              }
+            }
+            onClose={() => setInspector(false)}
+          />
+        )}
+      </div>
+    </div>
+  );
+}
+
+function ExecutionBar({
+  execution,
+  onInspect,
+}: {
+  execution?: Execution;
+  onInspect: () => void;
+}) {
+  if (!execution) return null;
+  return (
+    <div className="execution-bar">
+      <button onClick={onInspect}>
+        <span
+          className={
+            execution.outcome === "failed"
+              ? "status-dot bad"
+              : execution.state === "running"
+                ? "status-dot running"
+                : "status-dot good"
+          }
+        />
+        <code>{execution.execution_id.slice(0, 16)}…</code>
+        <span>
+          {execution.state === "running"
+            ? "运行中"
+            : execution.outcome === "failed"
+              ? "已拦截"
+              : "已完成"}
+        </span>
+        <span className="bar-separator">·</span>
+        <code>
+          {execution.progress.used_model_steps}/
+          {execution.progress.max_model_steps || "—"} steps
+        </code>
+      </button>
+      {execution.artifacts.map((artifact) => (
+        <a
+          key={artifact.artifact_id}
+          href={downloadUrl(execution.execution_id, artifact.artifact_id)}
+        >
+          ↓ 下载 {artifact.filename}
+        </a>
+      ))}
+      <button className="inspect-link" onClick={onInspect}>
+        查看检查台 ↗
+      </button>
+    </div>
+  );
+}
+
+function Inspector({
+  execution,
+  onClose,
+}: {
+  execution?: Execution;
+  onClose: () => void;
+}) {
+  return (
+    <aside className="inspector">
+      <div className="inspector-head">
+        <div>
+          <p className="eyebrow">EXECUTION TRACE</p>
+          <h2>内核检查台</h2>
+        </div>
+        <button
+          className="icon-button light"
+          onClick={onClose}
+          aria-label="收起检查台"
+        >
+          ×
+        </button>
+      </div>
+      {!execution ? (
+        <div className="inspector-empty">
+          <span>◈</span>
+          <p>执行轨迹将在这里呈现</p>
+          <small>选择一条会话消息查看生命周期、预算与核验证据。</small>
+        </div>
+      ) : (
+        <div className="inspector-scroll">
+          <section className="trace-card">
+            <div className="card-heading">
+              <span>01 / LIFECYCLE</span>
+              <StateBadge execution={execution} />
+            </div>
+            <dl>
+              <dt>execution_id</dt>
+              <dd>{execution.execution_id}</dd>
+              <dt>request_id</dt>
+              <dd>{execution.request_id}</dd>
+              <dt>state</dt>
+              <dd>
+                {execution.state}
+                {execution.outcome ? ` / ${execution.outcome}` : ""}
+              </dd>
+              <dt>replayed</dt>
+              <dd>{execution.replayed ? "是 · 幂等重放" : "否 · 新执行"}</dd>
+            </dl>
+          </section>
+          <section className="trace-card">
+            <div className="card-heading">
+              <span>02 / MODEL BUDGET</span>
+              <span className="budget-value">
+                {execution.progress.used_model_steps} <i>/</i>{" "}
+                {execution.progress.max_model_steps || "—"}
+              </span>
+            </div>
+            <div className="budget-track">
+              <i
+                style={{
+                  width: `${Math.min(100, execution.progress.max_model_steps ? (execution.progress.used_model_steps / execution.progress.max_model_steps) * 100 : 0)}%`,
+                }}
+              />
+            </div>
+            <small>MAX_MODEL_STEPS · Worker 模型调用预算</small>
+          </section>
+          <section className="trace-card">
+            <div className="card-heading">
+              <span>03 / INPUTS & ARTIFACTS</span>
+            </div>
+            {execution.verification?.inputs?.map((file) => (
+              <Resource
+                key={file.sha256}
+                title={file.filename}
+                subtitle={`INPUT · ${formatSize(file.size_bytes)}`}
+                digest={file.sha256}
+                href="#"
+              />
+            ))}
+            {execution.artifacts.map((artifact) => (
+              <Resource
+                key={artifact.sha256}
+                title={artifact.filename}
+                subtitle={`VERIFIED · ${formatSize(artifact.size_bytes)}`}
+                digest={artifact.sha256}
+                href={downloadUrl(execution.execution_id, artifact.artifact_id)}
+              />
+            ))}
+            {!execution.artifacts.length &&
+              !execution.verification?.inputs?.length && (
+                <p className="empty-inline">暂无文件输入或交付产物</p>
+              )}
+          </section>
+          <section className="trace-card">
+            <div className="card-heading">
+              <span>04 / VERIFICATION GATE</span>
+              {execution.verification?.rule_version && (
+                <code>{execution.verification.rule_version}</code>
+              )}
+            </div>
+            {execution.verification?.checks.map((check, index) => (
+              <div className="check-row" key={`${check.name}-${index}`}>
+                <span
+                  className={
+                    check.passed ? "check-mark pass" : "check-mark fail"
+                  }
+                >
+                  {check.passed ? "✓" : "×"}
+                </span>
+                <div>
+                  <b>{check.name}</b>
+                  <small>
+                    {check.detail ||
+                      `期望 ${formatValue(check.expected)} · 实测 ${formatValue(check.actual)}`}
+                  </small>
+                </div>
+                <strong className={check.passed ? "pass-text" : "fail-text"}>
+                  {check.passed ? "PASS" : "FAIL"}
+                </strong>
+              </div>
+            ))}
+            {!execution.verification?.checks.length && (
+              <p className="empty-inline">当前执行没有文件核验项</p>
+            )}
+            {execution.verification?.artifact_version && (
+              <div className="evidence-digest">
+                <small>ARTIFACT SHA-256</small>
+                <code>{execution.verification.artifact_version}</code>
+              </div>
+            )}
+          </section>
+          {execution.failure_reason && (
+            <div className="failure-card">
+              <b>执行未通过</b>
+              <p>{execution.failure_reason}</p>
+            </div>
+          )}
+        </div>
+      )}
+    </aside>
+  );
+}
+
+function Resource({
+  title,
+  subtitle,
+  digest,
+  href,
+}: {
+  title: string;
+  subtitle: string;
+  digest: string;
+  href: string;
+}) {
+  return (
+    <div className="resource">
+      <span className="resource-glyph">▤</span>
+      <div>
+        <b>{title}</b>
+        <small>{subtitle}</small>
+        <code>SHA256 · {digest.slice(0, 24)}…</code>
+      </div>
+      {href !== "#" && (
+        <a href={href} aria-label={`下载${title}`}>
+          ↓
+        </a>
+      )}
+    </div>
+  );
+}
+function StateBadge({ execution }: { execution: Execution }) {
+  return (
+    <span
+      className={`state-badge ${execution.state === "running" ? "running" : execution.outcome === "failed" ? "failed" : "complete"}`}
+    >
+      <i />
+      {execution.state === "running"
+        ? "RUNNING"
+        : execution.outcome === "failed"
+          ? "FAILED"
+          : "COMPLETE"}
+    </span>
+  );
+}
+function formatValue(value: unknown) {
+  return typeof value === "string"
+    ? value
+    : value == null
+      ? "—"
+      : JSON.stringify(value);
+}
+function formatSize(size: number) {
+  return size < 1024 ? `${size} B` : `${(size / 1024).toFixed(1)} KB`;
+}
+function message(reason: unknown) {
+  return reason instanceof ApiError
+    ? reason.message
+    : reason instanceof Error
+      ? reason.message
+      : "请求未完成，请检查 Gateway 状态后重试。";
+}
+
+createRoot(document.getElementById("root")!).render(
+  <React.StrictMode>
+    <App />
+  </React.StrictMode>,
+);

@@ -1,0 +1,145 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "A 阶段执行状态",
+  "type": "object",
+  "required": [
+    "execution_id",
+    "state",
+    "outcome",
+    "progress"
+  ],
+  "properties": {
+    "execution_id": {
+      "type": "string"
+    },
+    "request_id": {
+      "type": "string"
+    },
+    "user_id": {
+      "type": "string"
+    },
+    "state": {
+      "enum": [
+        "running",
+        "ended"
+      ]
+    },
+    "outcome": {
+      "enum": [
+        null,
+        "complete",
+        "failed"
+      ]
+    },
+    "progress": {
+      "type": "object",
+      "required": [
+        "used_model_steps",
+        "max_model_steps"
+      ],
+      "properties": {
+        "used_model_steps": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "max_model_steps": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "final_answer": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "failure_reason": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "artifacts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "artifact_id",
+          "filename",
+          "object_key",
+          "sha256",
+          "size_bytes"
+        ],
+        "properties": {
+          "artifact_id": {
+            "type": "string"
+          },
+          "filename": {
+            "type": "string"
+          },
+          "object_key": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "size_bytes": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      }
+    },
+    "verification": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "required": [
+        "checks"
+      ],
+      "properties": {
+        "checks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "name",
+              "passed"
+            ],
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "passed": {
+                "type": "boolean"
+              },
+              "detail": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
+    },
+    "replayed": {
+      "type": "boolean"
+    }
+  },
+  "if": {
+    "properties": {
+      "state": {
+        "const": "running"
+      }
+    }
+  },
+  "then": {
+    "properties": {
+      "outcome": {
+        "const": null
+      }
+    }
+  }
+}

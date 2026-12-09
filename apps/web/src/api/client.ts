@@ -1,0 +1,109 @@
+/** 浏览器只通过同源 Gateway 交互，身份由 HttpOnly Cookie 携带。 */
+export interface Artifact {
+  artifact_id: string;
+  filename: string;
+  size_bytes: number;
+  sha256: string;
+  object_key: string;
+}
+export interface InputFile {
+  file_id: string;
+  filename: string;
+  size_bytes: number;
+  sha256: string;
+  object_key: string;
+}
+export interface Check {
+  name: string;
+  passed: boolean;
+  expected?: unknown;
+  actual?: unknown;
+  detail?: string;
+}
+export interface Verification {
+  rule_version?: string;
+  input_versions?: string[];
+  records?: number;
+  artifact_version?: string;
+  inputs?: InputFile[];
+  checks: Check[];
+}
+export interface Execution {
+  execution_id: string;
+  request_id: string;
+  state: "running" | "ended";
+  outcome: "complete" | "failed" | null;
+  progress: { used_model_steps: number; max_model_steps: number };
+  final_answer: string | null;
+  failure_reason: string | null;
+  artifacts: Artifact[];
+  verification: Verification | null;
+  replayed: boolean;
+}
+export interface Session {
+  session_id: string;
+  title: string;
+  latest_execution?: { state: string; outcome: string | null } | null;
+}
+export interface Message {
+  message_id: string;
+  role: "user" | "assistant";
+  content: string;
+  execution_id: string;
+  attachments: InputFile[];
+}
+export interface Detail extends Session {
+  messages: Message[];
+  executions: Execution[];
+}
+export interface SystemStatus {
+  mode: "real" | "mock";
+  connected: boolean;
+  capabilities: { chat: boolean; files: boolean; verification: boolean };
+}
+export interface Receipt {
+  execution_id: string;
+  state: string;
+  replayed: boolean;
+}
+
+export class ApiError extends Error {
+  constructor(
+    public status: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const response = await fetch("/api" + path, {
+    ...init,
+    credentials: "same-origin",
+    headers: {
+      ...(init.body instanceof FormData
+        ? {}
+        : { "Content-Type": "application/json" }),
+      ...init.headers,
+    },
+  });
+  if (!response.ok) {
+    const body = await response.json().catch(() => ({}));
+    const message =
+      response.status === 409
+        ? "request_id 已绑定另一份输入，请更换请求号后重试。"
+        : typeof body.detail === "string"
+          ? body.detail
+          : `请求失败（${response.status}）`;
+    throw new ApiError(response.status, message);
+  }
+  return response.json() as Promise<T>;
+}
+
+export function post<T>(path: string, body: unknown, signal?: AbortSignal) {
+  return api<T>(path, { method: "POST", body: JSON.stringify(body), signal });
+}
+
+export function downloadUrl(executionId: string, artifactId: string) {
+  return `/api/executions/${encodeURIComponent(executionId)}/artifacts/${encodeURIComponent(artifactId)}/download`;
+}

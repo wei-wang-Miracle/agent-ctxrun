@@ -1,7 +1,9 @@
 """
-模块定位：application 层控制用例。
-核心职责：按可信用户归属创建执行、绑定幂等回执、触发后台运行并读取执行状态。
-设计边界：不依赖 HTTP、ORM 或具体触发机制；接收端口和纯值对象。
+模块定位：application 层 —— 控制面受理用例。
+核心职责：按可信用户归属创建执行（纯对话或带输入文件作业）、绑定幂等回执、触发后台运行并读取执行状态。
+设计边界：不依赖 HTTP、ORM 或具体触发机制，也不直接执行模型推理或文件核验。
+协作关系：由 `adapters/inbound/{api,files}.py` 调用；创建时通过 `ExecutionRepositoryPort` 与 `core.execution`
+          完成幂等去重落库，仅在非重放时调用 `ExecutionTriggerPort.trigger` 唤醒 `composition.py` 装配的执行流。
 """
 
 from __future__ import annotations
@@ -19,7 +21,7 @@ from core.execution import canonical_request_digest
 
 
 class ExecutionControl:
-    """承接 A1 创建与查询请求的应用服务。"""
+    """承接执行创建（纯文本与文件任务）、幂等重放与按归属查询的控制面应用服务。"""
 
     def __init__(
         self,
@@ -40,9 +42,18 @@ class ExecutionControl:
         request_id: str,
         goal: str,
         system_prompt: str | None = None,
+        file_inputs: tuple[dict[str, str], ...] = (),
+        file_rule: str | None = None,
     ) -> CreateExecutionResult:
         """创建或幂等重放执行，并仅在首次受理时触发后台处理。"""
-        payload = {"goal": goal, "system_prompt": system_prompt}
+        payload: dict[str, object] = {"goal": goal, "system_prompt": system_prompt}
+        if file_inputs:
+            # 归一化输入键列表参与幂等摘要，兼容 `/v1/file-executions` 与 `/v1/executions` 两种入口的重放比对。
+            payload["input_object_keys"] = [
+                item["object_key"] for item in file_inputs
+            ]
+        if file_rule is not None:
+            payload["file_rule"] = file_rule
         result = await self._repository.create_execution(
             CreateExecutionCommand(
                 execution_id=f"exec_{uuid4().hex}",
@@ -50,6 +61,8 @@ class ExecutionControl:
                 request_id=request_id,
                 payload_digest=canonical_request_digest(payload),
                 goal=goal,
+                file_inputs=file_inputs,
+                file_rule=file_rule,
                 system_prompt=system_prompt,
                 max_model_steps=self._max_model_steps,
             )

@@ -1,0 +1,213 @@
+"""每次执行独占一个沙箱；所有工具（包括读取候选文件）均在隔离边界内部运行。"""
+
+import asyncio
+import os
+import posixpath
+import re
+import shutil
+import signal
+import sys
+import tempfile
+from pathlib import Path
+from uuid import uuid4
+
+LIMIT = 2 * 1024 * 1024
+
+
+def _sanitize_input_names(inputs) -> list[tuple[str, bytes]]:
+    """
+    功能：规范化挂载到沙箱 `/inputs/` 目录的只读文件名并处理重名冲突。
+    作用：支持传入纯字节序列（兼容旧测试）或 `(文件名, 字节)` 元组；
+          防止 `..` 或 `/` 等路径穿越字符进入沙箱路径，同时保留扩展名便于模型识别文件类型。
+    """
+    normalized: list[tuple[str, bytes]] = []
+    used_names: set[str] = set()
+    for index, item in enumerate(inputs):
+        if isinstance(item, tuple) and len(item) == 2:
+            raw_name, payload = str(item[0]), item[1]
+        else:
+            raw_name, payload = f"{index}.csv", item
+        base = posixpath.basename(raw_name.replace("\\", "/")).strip()
+        safe = re.sub(r"[^A-Za-z0-9._-]", "_", base)
+        if not safe or safe in {".", ".."}:
+            safe = f"input_{index}"
+        candidate = safe
+        suffix_num = 2
+        while candidate in used_names:
+            stem, dot, ext = safe.rpartition(".")
+            candidate = f"{stem}_{suffix_num}.{ext}" if dot and stem else f"{safe}_{suffix_num}"
+            suffix_num += 1
+        used_names.add(candidate)
+        normalized.append((candidate, payload))
+    return normalized
+
+
+async def command(*argv, data=b"", timeout=30):
+    """以独立进程组运行基础设施命令，限制时长与合并输出大小。"""
+    proc = await asyncio.create_subprocess_exec(
+        *argv, stdin=-1, stdout=-1, stderr=-2, start_new_session=True
+    )
+
+    async def feed():
+        """通过标准输入发送写入内容，避免内容参与 shell 解析。"""
+        try:
+            proc.stdin.write(data)
+            await proc.stdin.drain()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            proc.stdin.close()
+
+    async def collect():
+        """限制实际读取字节，防止工具输出耗尽服务内存。"""
+        output = bytearray()
+        while chunk := await proc.stdout.read(65536):
+            output.extend(chunk)
+            if len(output) > LIMIT:
+                raise ValueError("工具输出超限")
+        return bytes(output)
+
+    try:
+        async with asyncio.timeout(timeout):
+            _, output = await asyncio.gather(feed(), collect())
+            return await proc.wait(), output
+    finally:
+        if proc.returncode is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            # 排空管道以便子进程传输关闭。
+            await proc.communicate()
+
+
+class SandboxSession:
+    """独占的任务隔离上下文，异常和正常退出均释放资源。"""
+    def __init__(self, provider, inputs, image="python:3.12-slim"):
+        """保存已固定的输入字节与受信镜像配置。"""
+        self.provider, self.image = provider, image
+        self.named_inputs = _sanitize_input_names(inputs)
+        self.inputs = [payload for _, payload in self.named_inputs]
+        self.name = "ctxrun-" + uuid4().hex
+
+    async def __aenter__(self):
+        """建立硬隔离环境并验证只读挂载与网络边界。"""
+        self.temp = tempfile.TemporaryDirectory()
+        root = Path(self.temp.name)
+        source = root / "inputs"
+        source.mkdir(mode=0o755)
+        for filename, payload in self.named_inputs:
+            path = source / filename
+            path.write_bytes(payload)
+            path.chmod(0o444)
+        try:
+            if self.provider == "docker":
+                rc, _ = await command(
+                    "docker",
+                    "run",
+                    "-d",
+                    "--pull=never",
+                    "--name",
+                    self.name,
+                    "--network=none",
+                    "--read-only",
+                    "--cap-drop=ALL",
+                    "--security-opt=no-new-privileges",
+                    "--pids-limit=64",
+                    "--memory=256m",
+                    "--cpus=1",
+                    "--user=65534:65534",
+                    "--mount",
+                    f"type=bind,src={source},dst=/inputs,readonly",
+                    "--tmpfs",
+                    "/work:rw,nosuid,nodev,size=32m,mode=1777",
+                    "-w",
+                    "/work",
+                    "--entrypoint",
+                    "/bin/sleep",
+                    self.image,
+                    "infinity",
+                )
+                if rc:
+                    raise RuntimeError("Docker 沙箱无法启动")
+                self.prefix = [
+                    "docker",
+                    "exec",
+                    "-i",
+                    self.name,
+                    "/usr/bin/env",
+                    "-i",
+                    "PATH=/usr/local/bin:/usr/bin:/bin",
+                ]
+            elif self.provider == "local":
+                if (
+                    sys.platform != "linux"
+                    or not shutil.which("bwrap")
+                    or os.getuid() == 0
+                ):
+                    raise RuntimeError("Local 需要非 root Linux 用户及 bubblewrap")
+                work = root / "work"
+                work.mkdir()
+                self.prefix = [
+                    "bwrap",
+                    "--unshare-all",
+                    "--die-with-parent",
+                    "--new-session",
+                    "--clearenv",
+                    "--cap-drop",
+                    "ALL",
+                    "--proc",
+                    "/proc",
+                    "--dev",
+                    "/dev",
+                ]
+                for folder in ("/usr", "/bin", "/lib", "/lib64"):
+                    if Path(folder).exists():
+                        self.prefix.extend(["--ro-bind", folder, folder])
+                self.prefix.extend(
+                    [
+                        "--ro-bind",
+                        str(source),
+                        "/inputs",
+                        "--bind",
+                        str(work),
+                        "/work",
+                        "--chdir",
+                        "/work",
+                        "--setenv",
+                        "PATH",
+                        "/usr/local/bin:/usr/bin:/bin",
+                    ]
+                )
+            else:
+                raise ValueError("未知沙箱提供方")
+            probe_first = (
+                f"test -r /inputs/{self.named_inputs[0][0]}; "
+                if self.named_inputs
+                else ""
+            )
+            rc, output = await self.run(
+                "/bin/bash",
+                "-ec",
+                f"{probe_first}test -d /inputs; ! touch /inputs/.probe || exit 1; test -w /work; test \"$(wc -l < /proc/net/route)\" -eq 1",
+            )
+            if rc:
+                raise RuntimeError(
+                    "沙箱隔离预检失败：" + output[:512].decode(errors="replace")
+                )
+            return self
+        except BaseException:
+            await self.__aexit__(None, None, None)
+            raise
+
+    async def run(self, *args, data=b""):
+        """所有工具和候选读取共享相同隔离入口。"""
+        return await command(*self.prefix, *args, data=data)
+
+    async def __aexit__(self, *_):
+        """先回收执行环境，再清理任务输入和工作目录。"""
+        try:
+            if self.provider == "docker":
+                await command("docker", "rm", "-f", self.name)
+        finally:
+            self.temp.cleanup()

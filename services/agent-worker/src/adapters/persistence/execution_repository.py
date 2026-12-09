@@ -37,10 +37,36 @@ class _Base(DeclarativeBase):
     """SQLAlchemy 元数据基类，仅用于登记适配器内部的数据库表结构。"""
 
 
+class _FileJob(_Base):
+    """保存执行任务引用的输入文件与已提交产物清单。"""
+
+    __tablename__ = "exec_file_jobs"
+    __table_args__ = {"comment": "执行文件任务：保存输入文件标识和通过条件提交的产物清单。"}
+
+    execution_id: Mapped[str] = mapped_column(String(64), primary_key=True, comment="所属执行的稳定唯一标识。")
+    input_file_ids: Mapped[dict] = mapped_column(JSON, nullable=False, comment="本次执行的有序输入引用及核验规则。")
+    artifact_manifest: Mapped[dict | None] = mapped_column(JSON, nullable=True, comment="执行成功后正式提交的产物清单。")
+
+
+class _UploadedFileRow(_Base):
+    """保存已上传输入文件的归属用户、内容标识与原始文件名元信息。"""
+
+    __tablename__ = "exec_file_uploads"
+    __table_args__ = {"comment": "执行输入文件元数据：关联用户与 SHA-256 内容标识的原始文件名和类型。"}
+
+    user_id: Mapped[str] = mapped_column(String(255), primary_key=True, comment="上传归属用户标识。")
+    file_id: Mapped[str] = mapped_column(String(64), primary_key=True, comment="文件内容 SHA-256 标识。")
+    filename: Mapped[str] = mapped_column(String(255), nullable=False, comment="调用方上传时的原始文件名。")
+    content_type: Mapped[str] = mapped_column(String(128), nullable=False, comment="文件 MIME 类型。")
+    size_bytes: Mapped[int] = mapped_column(Integer, nullable=False, comment="文件字节大小。")
+    object_key: Mapped[str] = mapped_column(String(512), nullable=False, comment="MinIO 不可变输入对象键。")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, comment="上传时间。")
+
+
 class _ExecutionRow(_Base):
     """保存一次执行的当前权威状态与纯文本交付结果。"""
 
-    __tablename__ = "executions"
+    __tablename__ = "exec_executions"
     __table_args__ = {"comment": "执行主账本：保存状态、预算、当前要求及最终文本答复。"}
 
     execution_id: Mapped[str] = mapped_column(String(64), primary_key=True, comment="执行任务稳定唯一标识。")
@@ -62,7 +88,7 @@ class _ExecutionRow(_Base):
 class _SchemaMigrationRow(_Base):
     """记录已应用的 A1 账本结构版本。"""
 
-    __tablename__ = "schema_migrations"
+    __tablename__ = "sys_schema_migrations"
     __table_args__ = {"comment": "数据库结构迁移版本账本。"}
 
     version: Mapped[int] = mapped_column(Integer, primary_key=True, comment="最后已成功应用的迁移版本。")
@@ -72,13 +98,13 @@ class _SchemaMigrationRow(_Base):
 class _RequestReceiptRow(_Base):
     """保存创建请求的幂等回执与内容摘要。"""
 
-    __tablename__ = "request_receipts"
+    __tablename__ = "exec_request_receipts"
     __table_args__ = (
         UniqueConstraint("user_id", "request_id", name="uq_receipt_user_request"),
         {"comment": "请求回执账本：唯一约束保证同一用户请求只受理一次。"},
     )
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True, comment="适配器内部回执行标识。")
+    receipt_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True, comment="请求去重回执的内部唯一标识。")
     user_id: Mapped[str] = mapped_column(String(255), nullable=False, comment="请求归属用户。")
     request_id: Mapped[str] = mapped_column(String(255), nullable=False, comment="调用方提供的幂等请求标识。")
     execution_id: Mapped[str] = mapped_column(String(64), nullable=False, comment="首次受理时绑定的执行标识。")
@@ -114,7 +140,7 @@ class SqlAlchemyExecutionRepository:
                 version = connection.scalar(
                     select(_SchemaMigrationRow.version).order_by(_SchemaMigrationRow.version.desc()).limit(1)
                 )
-                if version is not None and version > 1:
+                if version is not None and version > 3:
                     raise RuntimeError("数据库结构版本高于当前 Worker 支持版本")
                 if version is None:
                     _Base.metadata.create_all(connection, checkfirst=True)
@@ -124,15 +150,29 @@ class SqlAlchemyExecutionRepository:
                             applied_at=datetime.now(timezone.utc),
                         )
                     )
+                if version is None or version < 2:
+                    _FileJob.__table__.create(connection, checkfirst=True)
+                    connection.execute(
+                        _SchemaMigrationRow.__table__.insert().values(
+                            version=2, applied_at=datetime.now(timezone.utc),
+                        )
+                    )
+                if version is None or version < 3:
+                    _UploadedFileRow.__table__.create(connection, checkfirst=True)
+                    connection.execute(
+                        _SchemaMigrationRow.__table__.insert().values(
+                            version=3, applied_at=datetime.now(timezone.utc),
+                        )
+                    )
         except IntegrityError:
-            # 并发启动初始化空库时，可能被另一实例抢先写入 version=1；回读确认版本兼容即可。
+            # 并发启动初始化空库时，可能被另一实例抢先写入版本号；回读确认版本兼容即可。
             with self._engine.connect() as connection:
                 version = connection.scalar(
                     select(_SchemaMigrationRow.version).order_by(_SchemaMigrationRow.version.desc()).limit(1)
                 )
                 if version is None:
                     raise
-                if version > 1:
+                if version > 3:
                     raise RuntimeError("数据库结构版本高于当前 Worker 支持版本") from None
 
     async def create_execution(self, command: CreateExecutionCommand) -> CreateExecutionResult:
@@ -154,6 +194,81 @@ class SqlAlchemyExecutionRepository:
     async def commit_execution_step(self, command: CommitStepCommand) -> CommitOutcome:
         """在短事务中按执行代次和要求版本原子提交进度或终态。"""
         return await asyncio.to_thread(self._commit_execution_step, command)
+
+    async def file_job(self, execution_id):
+        def read():
+            with self._sessions() as session:
+                job = session.get(_FileJob, execution_id)
+                if job is None:
+                    return None
+                stored = job.input_file_ids
+                return stored["inputs"], job.artifact_manifest, stored["rule"]
+        return await asyncio.to_thread(read)
+
+    async def save_uploaded_file(
+        self,
+        user_id: str,
+        file_id: str,
+        filename: str,
+        content_type: str,
+        size_bytes: int,
+        object_key: str,
+    ) -> None:
+        """
+        功能：保存或更新用户已上传输入文件的原始文件名与类型元信息。
+        """
+        def write() -> None:
+            now = datetime.now(timezone.utc)
+            with self._sessions.begin() as session:
+                existing = session.get(_UploadedFileRow, (user_id, file_id))
+                if existing is None:
+                    session.add(
+                        _UploadedFileRow(
+                            user_id=user_id,
+                            file_id=file_id,
+                            filename=filename,
+                            content_type=content_type,
+                            size_bytes=size_bytes,
+                            object_key=object_key,
+                            created_at=now,
+                        )
+                    )
+                else:
+                    existing.filename = filename
+                    existing.content_type = content_type
+                    existing.size_bytes = size_bytes
+                    existing.object_key = object_key
+
+        await asyncio.to_thread(write)
+
+    async def get_uploaded_files(
+        self, user_id: str, file_ids: list[str]
+    ) -> dict[str, dict[str, Any]]:
+        """
+        功能：按归属用户批量查询已上传输入文件元信息。
+        """
+        def read() -> dict[str, dict[str, Any]]:
+            if not file_ids:
+                return {}
+            with self._sessions() as session:
+                rows = session.scalars(
+                    select(_UploadedFileRow).where(
+                        _UploadedFileRow.user_id == user_id,
+                        _UploadedFileRow.file_id.in_(file_ids),
+                    )
+                ).all()
+                return {
+                    row.file_id: {
+                        "file_id": row.file_id,
+                        "filename": row.filename,
+                        "content_type": row.content_type,
+                        "size_bytes": row.size_bytes,
+                        "object_key": row.object_key,
+                    }
+                    for row in rows
+                }
+
+        return await asyncio.to_thread(read)
 
     def close(self) -> None:
         """释放数据库引擎连接池。"""
@@ -184,6 +299,8 @@ class SqlAlchemyExecutionRepository:
                     updated_at=now,
                 )
                 session.add(row)
+                if command.file_inputs:
+                    session.add(_FileJob(execution_id=command.execution_id, input_file_ids={"inputs": list(command.file_inputs), "rule": command.file_rule}))
                 session.add(
                     _RequestReceiptRow(
                         user_id=command.user_id,
@@ -285,6 +402,8 @@ class SqlAlchemyExecutionRepository:
             )
             row = session.get(_ExecutionRow, command.execution_id)
             if result.rowcount == 1:
+                if command.artifact is not None:
+                    session.get(_FileJob, command.execution_id).artifact_manifest = command.artifact
                 return CommitOutcome(CommitStatus.COMMITTED, _snapshot(row))
             if row is None:
                 return CommitOutcome(CommitStatus.STALE_EPOCH)

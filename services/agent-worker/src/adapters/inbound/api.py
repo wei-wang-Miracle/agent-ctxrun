@@ -27,6 +27,7 @@ class CreateExecutionBody(BaseModel):
     request_id: str = Field(min_length=1, max_length=255)
     goal: str = Field(min_length=1)
     system_prompt: str | None = None
+    input_file_ids: list[str] = Field(default_factory=list, max_length=8)
 
     @field_validator("request_id", "goal")
     @classmethod
@@ -58,6 +59,8 @@ class ExecutionResponse(BaseModel):
     progress: dict[str, int]
     final_answer: str | None
     failure_reason: str | None
+    artifacts: list[dict] = Field(default_factory=list)
+    verification: dict | None = None
 
 
 def create_app(control: ExecutionControl, *, trigger: ExecutionTriggerPort) -> FastAPI:
@@ -100,12 +103,21 @@ def create_app(control: ExecutionControl, *, trigger: ExecutionTriggerPort) -> F
     ) -> CreateExecutionResponse:
         """创建执行，冲突 request_id 映射为 HTTP 409。"""
         user_id = _require_user_id(x_user_id)
+        file_inputs = ()
+        file_rule = None
+        if body.input_file_ids:
+            resolver = getattr(app.state, "resolve_files", None)
+            if resolver is None:
+                raise HTTPException(501, "当前 Worker 未启用文件能力")
+            file_inputs, file_rule = await resolver(user_id, body.input_file_ids, body.goal)
         try:
             result = await control.create(
                 user_id=user_id,
                 request_id=body.request_id,
                 goal=body.goal,
                 system_prompt=body.system_prompt,
+                file_inputs=file_inputs,
+                file_rule=file_rule,
             )
         except RequestConflictError as error:
             raise HTTPException(status_code=409, detail=str(error)) from None
@@ -125,7 +137,12 @@ def create_app(control: ExecutionControl, *, trigger: ExecutionTriggerPort) -> F
         execution = await control.get(user_id=user_id, execution_id=execution_id)
         if execution is None:
             raise HTTPException(status_code=404, detail="执行不存在")
+        artifacts, verification = [], None
+        describe_files = getattr(app.state, "describe_files", None)
+        if describe_files is not None:
+            artifacts, verification = await describe_files(execution)
         return ExecutionResponse(
+            artifacts=artifacts, verification=verification,
             execution_id=execution.execution_id,
             state=execution.state.value,
             outcome=execution.outcome.value if execution.outcome else None,

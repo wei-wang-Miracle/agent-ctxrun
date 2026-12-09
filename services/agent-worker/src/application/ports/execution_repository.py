@@ -61,6 +61,8 @@ class CreateExecutionCommand:
     goal: str
     max_model_steps: int
     system_prompt: str | None = None
+    file_inputs: tuple[dict[str, str], ...] = ()
+    file_rule: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,6 +94,7 @@ class CommitStepCommand:
     outcome: ExecutionOutcome | None = None
     final_answer: str | None = None
     failure_reason: str | None = None
+    artifact: dict | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -127,3 +127,14 @@ model: {adapter: openai_compatible, provider: deepseek, name: deepseek-flash, ap
 
     assert adapter._chat_model.model_name == "deepseek-flash"
     assert str(adapter._chat_model.openai_api_base).rstrip("/") == "https://api.deepseek.com"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("response", [
+    AIMessage(content="", tool_calls=[{"name": "bash", "args": {"command": "exit 0"}, "id": "call"}], response_metadata={"finish_reason": "length"}),
+    AIMessage(content="", invalid_tool_calls=[{"name": "bash", "args": "{", "id": "call", "error": "incomplete"}]),
+])
+async def test_incomplete_tool_responses_are_never_dispatchable(response):
+    """截断响应与不完整 JSON 均返回错误事实，避免执行半截参数。"""
+    result = await LangChainOpenAICompatibleModel(RecordingChatModel(response)).generate([])
+    assert result.finish_reason is ModelFinishReason.ERROR

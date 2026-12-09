@@ -250,6 +250,5 @@ def test_core_layer_has_no_external_framework_imports_and_ports_are_importable()
         "ExecutionTriggerPort",
         "ModelPort",
         "ObjectStorePort",
-        "SandboxPort",
     ):
         assert hasattr(ports, symbol)

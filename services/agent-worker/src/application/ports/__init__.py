@@ -24,11 +24,6 @@ from application.ports.model import (
     ToolDefinition,
 )
 from application.ports.object_store import ObjectStorePort, StoredObjectRef
-from application.ports.sandbox import (
-    SandboxCommandResult,
-    SandboxIsolationStatus,
-    SandboxPort,
-)
 from application.ports.trigger import ExecutionTriggerPort
 
 __all__ = [
@@ -47,9 +42,6 @@ __all__ = [
     "ModelRole",
     "ModelTurnResult",
     "ObjectStorePort",
-    "SandboxCommandResult",
-    "SandboxIsolationStatus",
-    "SandboxPort",
     "StoredObjectRef",
     "ToolCallProposal",
     "ToolDefinition",

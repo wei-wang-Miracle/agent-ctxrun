@@ -13,6 +13,8 @@ dependencies = [
   "pyyaml>=6.0",
   "sqlalchemy>=2.0",
   "uvicorn>=0.34",
+  "minio>=7.2.20",
+  "python-multipart>=0.0.34",
 ]
 
 [dependency-groups]
