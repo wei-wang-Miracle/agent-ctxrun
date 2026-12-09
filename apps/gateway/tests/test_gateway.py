@@ -173,3 +173,61 @@ def test_file_ownership_and_limits(tmp_path):
             ).status_code
             == 404
         )
+
+
+def test_skill_and_group_proxy_forwards_query_headers_and_identity(tmp_path, monkeypatch):
+    """验证技能与群组代理严格取 Cookie 身份、透传 Query/校验和/下载头并绕过代理变量。"""
+    import httpx
+    from api import skills
+
+    captured = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["url"] = str(request.url)
+        captured["x_user_id"] = request.headers.get("x-user-id")
+        captured["authorization"] = request.headers.get("authorization")
+        captured["checksum"] = request.headers.get("x-checksum-sha256")
+        if request.url.path == "/groups/my":
+            return httpx.Response(200, json=[{"group_id": "g1", "name": "核心组"}])
+        return httpx.Response(
+            200,
+            content=b"zip-bytes",
+            headers={
+                "Content-Type": "application/zip",
+                "Content-Disposition": 'attachment; filename="demo-1.0.0.zip"',
+                "X-Skill-Sha256": "abc123",
+            },
+        )
+
+    real_client = httpx.AsyncClient
+
+    def mock_client(**kwargs):
+        assert kwargs["trust_env"] is False
+        return real_client(transport=httpx.MockTransport(handler), **kwargs)
+
+    monkeypatch.setenv("ALL_PROXY", "socks5://127.0.0.1:1")
+    monkeypatch.setenv("SKILL_HUB_URL", "http://skill-hub.local:8012")
+    monkeypatch.setenv("SKILL_HUB_TOKEN", "hub-secret")
+    monkeypatch.setattr(skills.httpx, "AsyncClient", mock_client)
+
+    with TestClient(create_app(settings(tmp_path))) as client:
+        assert client.get("/api/skills").status_code == 401
+        login(client, "alice")
+
+        # 伪造的 X-User-Id 请求头会被忽略，始终透传 Cookie 中的 alice，并完整保留 Query 参数
+        dl = client.get(
+            "/api/skills/s1/versions/1.0.0/download?source=web",
+            headers={"X-User-Id": "evil-bob", "X-Checksum-SHA256": "deadbeef"},
+        )
+        assert dl.status_code == 200
+        assert dl.content == b"zip-bytes"
+        assert dl.headers["x-skill-sha256"] == "abc123"
+        assert captured["x_user_id"] == "alice"
+        assert captured["authorization"] == "Bearer hub-secret"
+        assert captured["checksum"] == "deadbeef"
+        assert captured["url"] == "http://skill-hub.local:8012/skills/s1/versions/1.0.0/download?source=web"
+
+        grp = client.get("/api/groups/my?keyword=ai")
+        assert grp.status_code == 200
+        assert grp.json() == [{"group_id": "g1", "name": "核心组"}]
+        assert captured["url"] == "http://skill-hub.local:8012/groups/my?keyword=ai"

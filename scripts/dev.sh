@@ -13,10 +13,12 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RUN_DIR="$ROOT_DIR/.run"
 WORKER_DIR="$ROOT_DIR/services/agent-worker"
+SKILL_HUB_DIR="$ROOT_DIR/services/skill-hub"
 GATEWAY_DIR="$ROOT_DIR/apps/gateway"
 WEB_DIR="$ROOT_DIR/apps/web"
 
 WORKER_PORT="${WORKER_PORT:-8101}"
+SKILL_HUB_PORT="${SKILL_HUB_PORT:-8012}"
 GATEWAY_PORT="${GATEWAY_PORT:-8100}"
 WEB_PORT="${WEB_PORT:-5178}"
 MODE="${MODE:-auto}"
@@ -32,13 +34,14 @@ usage() {
   restart            强制终止本仓库既有服务进程并重新启动
   stop               停止本仓库正在运行的 Worker / Gateway / Web 进程
   status             查看三端进程、监听端口及 Docker 依赖容器状态
-  logs [服务名]      查看日志（可选: worker | gateway | web）
+  logs [服务名]      查看日志（可选: worker | skill-hub | gateway | web）
 
 选项:
   --mode <real|mock> 指定网关运行模式（auto: 若存在 worker.yaml 与 .env 则用 real，否则用 mock）
-  --worker-port <端口>   指定 Agent Worker 监听端口（默认 8101）
-  --gateway-port <端口>  指定 Gateway 监听端口（默认 8100）
-  --web-port <端口>      指定 Web Vite 监听端口（默认 5178）
+  --worker-port <端口>    指定 Agent Worker 监听端口（默认 8101）
+  --skill-hub-port <端口> 指定 Skill Hub 监听端口（默认 8012）
+  --gateway-port <端口>   指定 Gateway 监听端口（默认 8100）
+  --web-port <端口>       指定 Web Vite 监听端口（默认 5178）
   -h, --help         显示帮助信息
 EOF
 }
@@ -63,6 +66,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --worker-port)
       WORKER_PORT="${2:-}"
+      shift 2
+      ;;
+    --skill-hub-port)
+      SKILL_HUB_PORT="${2:-}"
       shift 2
       ;;
     --gateway-port)
@@ -135,11 +142,11 @@ is_repo_service_pid() {
   [[ -z "$cmd" ]] && return 1
 
   # 仅匹配本项目的服务进程特征，避免误杀在仓库目录下运行的其他无关工具
-  if [[ "$cmd" != *"uvicorn"* && "$cmd" != *"ctxrun-gateway"* && "$cmd" != *"agent-worker"* && "$cmd" != *"bootstrap.cli"* && "$cmd" != *"bootstrap.gateway"* && "$cmd" != *"bootstrap.composition"* && "$cmd" != *"vite"* ]]; then
+  if [[ "$cmd" != *"uvicorn"* && "$cmd" != *"ctxrun-gateway"* && "$cmd" != *"ctxrun-skill-hub"* && "$cmd" != *"agent-worker"* && "$cmd" != *"skill_hub.bootstrap"* && "$cmd" != *"bootstrap.cli"* && "$cmd" != *"bootstrap.gateway"* && "$cmd" != *"bootstrap.composition"* && "$cmd" != *"vite"* ]]; then
     return 1
   fi
 
-  if [[ "$cmd" == *"$ROOT_DIR/"* || "$cmd" == *"ctxrun-gateway"* ]]; then
+  if [[ "$cmd" == *"$ROOT_DIR/"* || "$cmd" == *"ctxrun-gateway"* || "$cmd" == *"ctxrun-skill-hub"* ]]; then
     return 0
   fi
 
@@ -159,7 +166,7 @@ find_existing_service_pids() {
   ancestors="$(collect_ancestor_pids)"
 
   # 1. 来自 .run/*.pid 的记录
-  for pid_file in "$RUN_DIR"/worker.pid "$RUN_DIR"/gateway.pid "$RUN_DIR"/web.pid; do
+  for pid_file in "$RUN_DIR"/worker.pid "$RUN_DIR"/skill-hub.pid "$RUN_DIR"/gateway.pid "$RUN_DIR"/web.pid; do
     if [[ -f "$pid_file" ]]; then
       pid="$(tr -d ' \n\r' < "$pid_file" || true)"
       if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
@@ -175,10 +182,10 @@ find_existing_service_pids() {
     if is_repo_service_pid "$pid"; then
       raw_pids+=("$pid")
     fi
-  done < <(ps -ax -o pid= -o command= | awk '/uvicorn|ctxrun-gateway|agent-worker|bootstrap\.(cli|gateway|composition)|vite/ {print $1}')
+  done < <(ps -ax -o pid= -o command= | awk '/uvicorn|ctxrun-gateway|ctxrun-skill-hub|agent-worker|skill_hub\.bootstrap|bootstrap\.(cli|gateway|composition)|vite/ {print $1}')
 
   # 3. 检查目标端口监听者；若属于本仓库则纳入清理，若属于外部项目则明确拦截报警
-  for port in "$WORKER_PORT" "$GATEWAY_PORT" "$WEB_PORT"; do
+  for port in "$WORKER_PORT" "$SKILL_HUB_PORT" "$GATEWAY_PORT" "$WEB_PORT"; do
     while IFS= read -r pid; do
       [[ "$pid" =~ ^[0-9]+$ ]] || continue
       is_ancestor_pid "$pid" "$ancestors" && continue
@@ -249,7 +256,7 @@ stop_services() {
     done
   fi
 
-  rm -f "$RUN_DIR/worker.pid" "$RUN_DIR/gateway.pid" "$RUN_DIR/web.pid"
+  rm -f "$RUN_DIR/worker.pid" "$RUN_DIR/skill-hub.pid" "$RUN_DIR/gateway.pid" "$RUN_DIR/web.pid"
 }
 
 # 确认目标端口在启动前空闲（若仍被外部非本仓库进程占用则报错退出）
@@ -318,6 +325,8 @@ ensure_docker_infra() {
   done
   docker exec agent-worker-postgres psql -U ctxrun -d agent_worker -tc "SELECT 1 FROM pg_database WHERE datname = 'agent_gateway'" | grep -q 1 \
     || docker exec agent-worker-postgres psql -U ctxrun -d agent_worker -c "CREATE DATABASE agent_gateway;" >/dev/null
+  docker exec agent-worker-postgres psql -U ctxrun -d agent_worker -tc "SELECT 1 FROM pg_database WHERE datname = 'ctxrun'" | grep -q 1 \
+    || docker exec agent-worker-postgres psql -U ctxrun -d agent_worker -c "CREATE DATABASE ctxrun;" >/dev/null
 
   # 若 worker.yaml 启用了 files 段，确保 MinIO 容器与默认 bucket 就绪
   if grep -Eq '^[[:space:]]*files:[[:space:]]*$' "$WORKER_DIR/worker.yaml"; then
@@ -342,6 +351,7 @@ start_services() {
 
   assert_port_free "$GATEWAY_PORT" "gateway"
   assert_port_free "$WEB_PORT" "web"
+  local resolved_skill_hub_token=""
   if [[ "$MODE" == "real" ]]; then
     assert_port_free "$WORKER_PORT" "worker"
     if [[ ! -f "$WORKER_DIR/worker.yaml" || ! -f "$WORKER_DIR/.env" ]]; then
@@ -367,6 +377,49 @@ uvicorn.run(create_application(load_config('worker.yaml')), host='127.0.0.1', po
     )
     wait_for_http "http://127.0.0.1:$WORKER_PORT/openapi.json" "Agent Worker" "$(cat "$RUN_DIR/worker.pid")" "$RUN_DIR/worker.log"
     echo "[就绪] Agent Worker 已启动 (PID=$(cat "$RUN_DIR/worker.pid"))"
+
+    if [[ -d "$SKILL_HUB_DIR/.venv" ]]; then
+      assert_port_free "$SKILL_HUB_PORT" "skill-hub"
+      local skill_hub_token_file="$RUN_DIR/skill_hub.token"
+      if [[ ! -s "$skill_hub_token_file" ]]; then
+        openssl rand -hex 32 >"$skill_hub_token_file"
+        chmod 600 "$skill_hub_token_file"
+      fi
+      resolved_skill_hub_token="$(cat "$skill_hub_token_file")"
+      if [[ -f "$SKILL_HUB_DIR/.env" ]]; then
+        resolved_skill_hub_token="$(
+          set -a
+          # shellcheck disable=SC1091
+          source "$SKILL_HUB_DIR/.env"
+          set +a
+          printf '%s' "${SKILL_HUB_TOKEN:-$resolved_skill_hub_token}"
+        )"
+      fi
+      echo "[启动] 正在启动 Skill Hub (127.0.0.1:$SKILL_HUB_PORT)..."
+      (
+        cd "$SKILL_HUB_DIR"
+        set -a
+        if [[ -f "$SKILL_HUB_DIR/.env" ]]; then
+          # shellcheck disable=SC1091
+          source "$SKILL_HUB_DIR/.env"
+        fi
+        set +a
+        export SKILL_HUB_HOST="127.0.0.1"
+        export SKILL_HUB_PORT="$SKILL_HUB_PORT"
+        export SKILL_HUB_TOKEN="${SKILL_HUB_TOKEN:-$resolved_skill_hub_token}"
+        export SKILL_HUB_DATABASE_DSN="${SKILL_HUB_DATABASE_DSN:-postgresql+psycopg://ctxrun:123456@127.0.0.1:5432/ctxrun}"
+        export SKILL_HUB_MINIO_ENDPOINT="${SKILL_HUB_MINIO_ENDPOINT:-127.0.0.1:9000}"
+        export SKILL_HUB_MINIO_BUCKET="${SKILL_HUB_MINIO_BUCKET:-agent-worker}"
+        export SKILL_HUB_MINIO_PREFIX="${SKILL_HUB_MINIO_PREFIX:-skill-hub/}"
+        export SKILL_HUB_MINIO_ACCESS_KEY="${SKILL_HUB_MINIO_ACCESS_KEY:-minioadmin}"
+        export SKILL_HUB_MINIO_SECRET_KEY="${SKILL_HUB_MINIO_SECRET_KEY:-minioadmin}"
+        export SKILL_HUB_MINIO_SECURE="${SKILL_HUB_MINIO_SECURE:-false}"
+        PYTHONPATH=src nohup "$SKILL_HUB_DIR/.venv/bin/python" -m skill_hub.bootstrap.cli --config "$SKILL_HUB_DIR/config/skill-hub.example.yaml" >"$RUN_DIR/skill-hub.log" 2>&1 &
+        echo $! >"$RUN_DIR/skill-hub.pid"
+      )
+      wait_for_http "http://127.0.0.1:$SKILL_HUB_PORT/health" "Skill Hub" "$(cat "$RUN_DIR/skill-hub.pid")" "$RUN_DIR/skill-hub.log"
+      echo "[就绪] Skill Hub 已启动 (PID=$(cat "$RUN_DIR/skill-hub.pid"))"
+    fi
   fi
 
   # 准备 Gateway 运行时非敏感配置与 Cookie 签名密钥
@@ -394,6 +447,10 @@ EOF
   (
     cd "$GATEWAY_DIR"
     export GATEWAY_COOKIE_SECRET="${GATEWAY_COOKIE_SECRET:-$(cat "$cookie_secret_file")}"
+    if [[ -n "$resolved_skill_hub_token" ]]; then
+      export SKILL_HUB_URL="http://127.0.0.1:$SKILL_HUB_PORT"
+      export SKILL_HUB_TOKEN="$resolved_skill_hub_token"
+    fi
     if [[ "$MODE" == "real" ]]; then
       export GATEWAY_DATABASE_DSN="${GATEWAY_DATABASE_DSN:-postgresql+psycopg://ctxrun:123456@127.0.0.1:5432/agent_gateway}"
     else
@@ -421,6 +478,9 @@ EOF
   echo " Gateway API:  http://127.0.0.1:$GATEWAY_PORT/api/system/status"
   if [[ "$MODE" == "real" ]]; then
     echo " Worker API:   http://127.0.0.1:$WORKER_PORT/openapi.json"
+    if [[ -f "$RUN_DIR/skill-hub.pid" ]]; then
+      echo " Skill Hub:    http://127.0.0.1:$SKILL_HUB_PORT/health"
+    fi
   fi
   echo " 日志目录:     $RUN_DIR/"
   echo "=========================================="
@@ -445,6 +505,7 @@ show_status() {
   echo ""
   echo "=== 端口健康探测 ==="
   for entry in "Worker|$WORKER_PORT|http://127.0.0.1:$WORKER_PORT/openapi.json" \
+               "SkillHub|$SKILL_HUB_PORT|http://127.0.0.1:$SKILL_HUB_PORT/health" \
                "Gateway|$GATEWAY_PORT|http://127.0.0.1:$GATEWAY_PORT/api/system/status" \
                "Web|$WEB_PORT|http://127.0.0.1:$WEB_PORT/"; do
     IFS='|' read -r name port full_url <<<"$entry"
@@ -464,14 +525,14 @@ show_status() {
 
 show_logs() {
   case "$LOG_TARGET" in
-    worker|gateway|web)
+    worker|skill-hub|gateway|web)
       tail -n 60 -f "$RUN_DIR/$LOG_TARGET.log"
       ;;
     all)
       tail -n 30 "$RUN_DIR"/*.log 2>/dev/null || echo "暂无日志文件。"
       ;;
     *)
-      echo "未知日志目标: $LOG_TARGET（可选 worker / gateway / web）" >&2
+      echo "未知日志目标: $LOG_TARGET（可选 worker / skill-hub / gateway / web）" >&2
       exit 2
       ;;
   esac

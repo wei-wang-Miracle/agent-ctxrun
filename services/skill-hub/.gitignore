@@ -1,0 +1,7 @@
+# 本地配置与密钥文件（严禁提交到版本库）
+.env
+config/skill-hub.yaml
+*.db
+__pycache__/
+.pytest_cache/
+.venv/

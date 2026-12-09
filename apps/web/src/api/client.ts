@@ -90,7 +90,7 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   if (!response.ok) {
     const body = await response.json().catch(() => ({}));
     const message =
-      response.status === 409
+      response.status === 409 && !path.startsWith("/skills") && !path.startsWith("/groups")
         ? "request_id 已绑定另一份输入，请更换请求号后重试。"
         : typeof body.detail === "string"
           ? body.detail

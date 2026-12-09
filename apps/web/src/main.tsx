@@ -19,6 +19,7 @@ import {
   workspaceKey,
 } from "./state/execution";
 import "./styles.css";
+import { SkillHub } from "./SkillHub";
 
 function App() {
   const [user, setUser] = useState("");
@@ -68,8 +69,11 @@ function App() {
   return (
     <main className="login">
       <div className="brand-mark">✳</div>
-      <h1>agent-ctxrun</h1>
-      <p className="muted">选择开发态用户进入工作台</p>
+      <h1>
+        <span className="statement-sans">agent-ctxrun</span>{" "}
+        <span className="statement-serif">在硬隔离与独立核验下交付可信任务。</span>
+      </h1>
+      <p className="muted">选择开发态账号进入工作台或 Skill Hub</p>
       <div className="login-row">
         {["alice", "bob", "accept-user"].map((id) => (
           <button key={id} onClick={() => void switchUser(id)}>
@@ -78,6 +82,7 @@ function App() {
         ))}
       </div>
       {error && <p role="alert">{error}</p>}
+      <footer>AGENT-CTXRUN · VERIFIABLE RUNTIME · SKILL HUB</footer>
     </main>
   );
 }
@@ -93,6 +98,7 @@ function Workspace({
   status?: SystemStatus;
   loginError: string;
 }) {
+  const [showSkills, setShowSkills] = useState(false);
   const [sessions, setSessions] = useState<Session[]>([]);
   const [sessionId, setSessionId] = useState("");
   const [detail, setDetail] = useState<Detail>();
@@ -259,6 +265,14 @@ function Workspace({
           <span className="current-title">{detail?.title || "工作台"}</span>
         </div>
         <div className="top-actions">
+          <button
+            type="button"
+            className="hub-switch-button"
+            aria-pressed={showSkills}
+            onClick={() => setShowSkills((value) => !value)}
+          >
+            {showSkills ? "返回对话工作台" : "Skill Hub"}
+          </button>
           <div className="worker-state">
             <i className={status?.connected ? "led on" : "led"}></i>
             <span>
@@ -288,7 +302,8 @@ function Workspace({
           </button>
         </div>
       </header>
-      <div className="layout">
+      {showSkills && <SkillHub />}
+      <div className="layout" hidden={showSkills}>
         <aside className="sidebar">
           <button className="new-task" onClick={createSession}>
             <span>＋</span> 新建任务{" "}
@@ -332,13 +347,13 @@ function Workspace({
           <div className="conversation-inner">
             {!detail?.messages.length && (
               <section className="welcome">
-                <p className="eyebrow">一个目标，一次可信执行</p>
+                <p className="eyebrow">AGENT-CTXRUN · VERIFIABLE RUNTIME</p>
                 <h1>
-                  你好，{user}。<br />
-                  <em>今天想完成什么？</em>
+                  <span className="statement-sans">你好，{user}。</span>
+                  <span className="statement-serif">今天想交付哪项可信任务？</span>
                 </h1>
                 <p className="welcome-copy">
-                  描述你要完成的工作。每次执行的输入、预算与交付都会在检查台留有记录。
+                  描述你要完成的工作。每次执行的输入摘要、步骤预算与服务侧核验证据都会在右侧检查台留档。
                 </p>
                 <div className="suggestions">
                   <button

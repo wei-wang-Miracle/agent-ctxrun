@@ -10,6 +10,7 @@
 
 - **项目总览**：[README.md](README.md)
 - **平台规划（agent-ctxrun）**：[平台包结构、职能划分与调用链](docs/design/platform-architecture.md)
+- **前端设计标准（必须遵循）**：[Web 视觉与设计规范（DESIGN.md）](apps/web/DESIGN.md)
 - **对外行为契约（不可违背的判据）**：[职责契约](services/agent-worker/docs/superpowers/specs/2026-12-07-agent-worker-design.md)
 - **原理与工程取舍**：[技术总设计](services/agent-worker/docs/design/architecture.md)
 - **分层边界与时序**：[系统架构设计](services/agent-worker/docs/design/system-architecture.md)
@@ -204,3 +205,19 @@ def commit_artifact_manifest(
 - 旧数据、旧摘要和废弃字段通过独立迁移、回填或离线清理处理。禁止为旧数据在主流程加入双读、字段别名、签名反射或静默兜底。迁移是否执行由数据处置任务决定。
 - 必须维持旧调用方协议时，在入口边界显式转换并测试，再将统一结构交给应用层。专项业务规则集中在对应规则实现里，通用流程只消费所需的输入、约束和结果。
 - 只有当前调用方需要的扩展点才进入代码。发现契约靠旁路或例外才能成立时，先修正契约及调用方，再交付。
+
+---
+
+## 8. 前端视觉与设计标准（`apps/web/DESIGN.md`）
+
+所有 `apps/web` 页面、组件、弹窗与状态样式重构及后续新界面开发，**一律以 [apps/web/DESIGN.md](apps/web/DESIGN.md) 为最高设计基准**：
+
+1. **核心色彩与零阴影层级**：
+   - 画布使用象牙纸底 `#faf9f5`（`--canvas`），浅色卡片与控件底色使用燕麦色 `#f5f4ed`（`--surface-card`）与 `#e8e6dc`（`--surface-strong`），主文字与主按钮填充使用柔黑 `#141413`（`--primary` / `--ink`），深色检查台与收尾页脚区使用 `#141413`（`--surface-dark`）+ `#262624`（`--control-dark`）+ `#3d3d3a`（`--hairline-dark`）。
+   - **禁止使用投影（`box-shadow`）和额外彩色品牌主色装饰按钮/链接**：层级完全通过底色台阶（Ivory → Oat Card → Oat Strong → Dark Ink）和 `1px` 细线（`#dedcd1` / `#c2c0b6`）表达。
+2. **排版与字体系**：
+   - 界面、标题、按钮与筛选控件使用 Sans（`Inter` / 中文无衬线兜底）；声明句后半段、长文答复、Markdown 正文与引导语使用 Serif（`Source Serif 4` / 中文衬线兜底）；数量统计、表头、版本号与摘要校验使用全大写 Mono（`JetBrains Mono`）。
+   - 保留签名级 **Sans 粗体起手句 + 同字号 Serif 延续句（`-0.41px` 字距）** 排版风格；按钮、胶囊、标签和元信息一律不用衬线体。
+3. **控件几何尺度（不得随意放大或套框）**：
+   - 顶栏导航胶囊（`nav-pill`）、筛选标签页与小号按钮/下拉框保持 `28px` 高度（搜索输入 `30px`）；主次动作按钮保持 `36px` 高度、`10px` 圆角（`--rounded-md`）。
+   - 列表项之间通过 `1px` 顶/底分割线区分，禁止给列表里的每一条子项再套带边框的独立小盒。

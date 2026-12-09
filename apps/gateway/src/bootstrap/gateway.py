@@ -15,6 +15,7 @@ from adapters.persistence.repository import SessionRepository
 from adapters.worker_http import HttpWorkerClient
 from adapters.worker_mock import MockPhaseAWorkerClient
 from api.routes import router
+from api.skills import router as skills_router
 from application.chat import ChatService
 from bootstrap.config import Settings, load_settings
 from ports.worker import WorkerError
@@ -65,6 +66,7 @@ def create_app(settings: Settings, worker=None) -> FastAPI:
         return JSONResponse({"detail": error.code}, status_code=error.status)
 
     app.include_router(router)
+    app.include_router(skills_router)
     return app
 
 
