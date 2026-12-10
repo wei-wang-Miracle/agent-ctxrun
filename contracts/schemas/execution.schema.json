@@ -29,6 +29,7 @@
       "enum": [
         null,
         "complete",
+        "incomplete",
         "failed",
         "canceled"
       ]
@@ -122,6 +123,42 @@
                 "type": "string"
               }
             }
+          }
+        }
+      }
+    },
+    "pause_reason": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "authorized_tools": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "skills": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "skill_id",
+          "version"
+        ],
+        "properties": {
+          "skill_id": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "display_name": {
+            "type": "string"
           }
         }
       }

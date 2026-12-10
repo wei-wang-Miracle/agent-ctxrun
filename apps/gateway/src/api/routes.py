@@ -2,6 +2,7 @@
 
 import asyncio
 import re
+import tempfile
 from typing import Annotated
 from urllib.parse import quote
 
@@ -29,14 +30,25 @@ class SessionBody(BaseModel):
     title: str = Field(default="新任务", min_length=1, max_length=200)
 
 
+class SkillRefBody(BaseModel):
+    """创建执行时开放并请求锁定的 Skill 引用。"""
+
+    model_config = ConfigDict(extra="forbid")
+    skill_id: str = Field(min_length=1, max_length=128)
+    version: str | None = Field(default=None, min_length=1, max_length=32)
+
+
 class MessageBody(BaseModel):
-    """一次执行的稳定输入，附件有序参与幂等判定。"""
+    """一次执行的稳定输入，附件及阶段 C 授权参数共同参与幂等判定。"""
 
     model_config = ConfigDict(extra="forbid")
     request_id: str = Field(min_length=1, max_length=128)
     goal: str = Field(min_length=1, max_length=32000)
     system_prompt: str | None = Field(default=None, max_length=32000)
     input_file_ids: list[str] = Field(default_factory=list, max_length=8)
+    dependencies: list[str] = Field(default_factory=list, max_length=16)
+    authorized_tools: list[str] = Field(default_factory=list, max_length=16)
+    skills: list[SkillRefBody] = Field(default_factory=list, max_length=8)
 
 
 @router.get("/system/status")
@@ -108,16 +120,29 @@ async def execution(execution_id: str, request: Request, user_id: User):
     return await request.app.state.service.status(user_id, execution_id)
 
 
+_MAX_UPLOAD_BYTES = 64 * 1024 * 1024
+_UPLOAD_CHUNK_BYTES = 256 * 1024
+
+
 @router.post("/files", status_code=201)
 async def upload(request: Request, user_id: User, file: UploadFile = File()):
-    """有界读取后将 CSV 原件代理给 Worker。"""
-    data = await file.read(256 * 1024 + 1)
-    await file.close()
-    if len(data) > 256 * 1024:
-        raise WorkerError(413, "file_too_large")
-    uploaded = await request.app.state.worker.upload(
-        user_id, file.filename or "input.csv", data
-    )
+    """分块读取并流式转发给 Worker（默认单文件上限 64 MiB）。"""
+    max_bytes = getattr(request.app.state, "max_upload_bytes", _MAX_UPLOAD_BYTES)
+    total = 0
+    spool = tempfile.SpooledTemporaryFile(max_size=1024 * 1024)
+    try:
+        while chunk := await file.read(_UPLOAD_CHUNK_BYTES):
+            total += len(chunk)
+            if total > max_bytes:
+                raise WorkerError(413, "file_too_large")
+            spool.write(chunk)
+        spool.seek(0)
+        uploaded = await request.app.state.worker.upload(
+            user_id, file.filename or "input.csv", spool
+        )
+    finally:
+        spool.close()
+        await file.close()
     await asyncio.to_thread(request.app.state.repository.save_upload, user_id, uploaded)
     return uploaded
 

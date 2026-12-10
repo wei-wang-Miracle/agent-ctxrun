@@ -5,6 +5,7 @@ import {
   api,
   downloadUrl,
   post,
+  type Artifact,
   type Detail,
   type Execution,
   type InputFile,
@@ -12,10 +13,14 @@ import {
   type Session,
   type SystemStatus,
 } from "./api/client";
+import { ArtifactPreviewDrawer } from "./components/ArtifactPreviewDrawer";
+import { MarkdownView } from "./components/MarkdownView";
 import {
+  executionDisplay,
   mergePendingFile,
   pollUntilEnded,
   requestId,
+  sessionDotClass,
   workspaceKey,
 } from "./state/execution";
 import "./styles.css";
@@ -114,6 +119,10 @@ function Workspace({
   const [lastRequestId, setLastRequestId] = useState("");
   const [replayedId, setReplayedId] = useState("");
   const [revision, setRevision] = useState(0);
+  const [previewTarget, setPreviewTarget] = useState<{
+    executionId: string;
+    artifact: Artifact;
+  } | null>(null);
   const action = useRef<AbortController | null>(null);
   useEffect(() => {
     const controller = new AbortController();
@@ -131,9 +140,10 @@ function Workspace({
     );
   }, []);
   function openSession(id: string) {
-    // 新建或切换会话时清空待发送草稿、附件与上一会话错误提示，防止跨会话串台
+    // 新建或切换会话时清空待发送草稿、附件、预览弹窗与上一会话错误提示，防止跨会话串台
     setDetail(undefined);
     setFocusedId("");
+    setPreviewTarget(null);
     setGoal("");
     setFiles([]);
     setError("");
@@ -320,15 +330,7 @@ function Workspace({
               >
                 <span className="session-glyph">◦</span>
                 <span className="session-name">{item.title}</span>
-                <i
-                  className={
-                    item.latest_execution?.outcome === "failed"
-                      ? "mini-dot failed"
-                      : item.latest_execution?.outcome
-                        ? "mini-dot done"
-                        : ""
-                  }
-                />
+                <i className={sessionDotClass(item.latest_execution)} />
               </button>
             ))}
           </nav>
@@ -382,55 +384,125 @@ function Workspace({
                 </div>
               </section>
             )}
-            {detail?.messages.map((message) => (
-              <article
-                className={`message ${message.role}`}
-                key={message.message_id}
-              >
-                <div className="message-label">
-                  {message.role === "user" ? (
-                    <>
-                      <span className="avatar small">
-                        {user[0].toUpperCase()}
-                      </span>{" "}
-                      你
-                    </>
-                  ) : (
-                    <>
-                      <span className="assistant-icon">✳</span> Agent
-                    </>
-                  )}
-                </div>
-                <div className="message-content">
-                  {message.content}
-                  {message.attachments?.length > 0 && (
-                    <div className="attachment-list">
-                      {message.attachments.map((file, index) => (
-                        <span className="file-chip" key={`${file.file_id}-${index}`}>
-                          ▤ {file.filename} · {formatSize(file.size_bytes)}
-                        </span>
-                      ))}
-                    </div>
-                  )}
-                  {message.role === "assistant" && message.execution_id && (
-                    <ExecutionBar
-                      execution={detail.executions.find(
-                        (row) => row.execution_id === message.execution_id,
+            {detail?.messages.map((message) => {
+              const linkedExecution = message.execution_id
+                ? detail.executions.find(
+                    (row) => row.execution_id === message.execution_id,
+                  )
+                : undefined;
+              return (
+                <article
+                  className={`message ${message.role}`}
+                  key={message.message_id}
+                >
+                  <div className="message-label">
+                    {message.role === "user" ? (
+                      <>
+                        <span className="avatar small">
+                          {user[0].toUpperCase()}
+                        </span>{" "}
+                        你
+                      </>
+                    ) : (
+                      <>
+                        <span className="assistant-icon">✳</span> Agent
+                      </>
+                    )}
+                  </div>
+                  <div className="message-content">
+                    {message.role === "assistant" ? (
+                      <MarkdownView
+                        markdown={message.content}
+                        className="chat-markdown"
+                        stripFrontmatter={false}
+                        emptyText="（暂无文本结论，请查看下方交付产物）"
+                      />
+                    ) : (
+                      message.content
+                    )}
+                    {message.attachments?.length > 0 && (
+                      <div className="attachment-list">
+                        {message.attachments.map((file, index) => (
+                          <span
+                            className="file-chip"
+                            key={`${file.file_id}-${index}`}
+                          >
+                            ▤ {file.filename} · {formatSize(file.size_bytes)}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    {message.role === "assistant" &&
+                      linkedExecution &&
+                      linkedExecution.artifacts.length > 0 && (
+                        <div className="artifact-delivery-list">
+                          {linkedExecution.artifacts.map((artifact) => (
+                            <div
+                              className="artifact-delivery-card"
+                              key={artifact.artifact_id}
+                            >
+                              <span className="artifact-delivery-glyph">▤</span>
+                              <div className="artifact-delivery-meta">
+                                <b>{artifact.filename}</b>
+                                <small>
+                                  VERIFIED ARTIFACT ·{" "}
+                                  {formatSize(artifact.size_bytes)} · SHA256{" "}
+                                  {artifact.sha256.slice(0, 12)}…
+                                </small>
+                              </div>
+                              <div className="artifact-delivery-actions">
+                                <button
+                                  type="button"
+                                  className="artifact-action-btn"
+                                  onClick={() =>
+                                    setPreviewTarget({
+                                      executionId: linkedExecution.execution_id,
+                                      artifact,
+                                    })
+                                  }
+                                >
+                                  预览
+                                </button>
+                                <a
+                                  className="artifact-action-btn primary"
+                                  href={downloadUrl(
+                                    linkedExecution.execution_id,
+                                    artifact.artifact_id,
+                                  )}
+                                >
+                                  ↓ 下载
+                                </a>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
                       )}
-                      onInspect={() => {
-                        setFocusedId(message.execution_id);
-                        setInspector(true);
-                      }}
-                    />
-                  )}
-                </div>
-              </article>
-            ))}
+                    {message.role === "assistant" && message.execution_id && (
+                      <ExecutionBar
+                        execution={linkedExecution}
+                        onInspect={() => {
+                          setFocusedId(message.execution_id);
+                          setInspector(true);
+                        }}
+                      />
+                    )}
+                  </div>
+                </article>
+              );
+            })}
             {focused?.state === "running" && (
               <div className="live-status">
                 <span className="spinner" /> 正在执行{" "}
                 <code>{focused.execution_id.slice(0, 18)}…</code>
                 <span>·</span> 第 {focused.progress.used_model_steps} 步
+              </div>
+            )}
+            {focused?.state === "paused" && (
+              <div className="live-status paused">
+                <span className="status-dot paused" /> 已暂停{" "}
+                <code>{focused.execution_id.slice(0, 18)}…</code>
+                <span>·</span>{" "}
+                {focused.pause_reason || "等待控制指令恢复执行"}
               </div>
             )}
             {currentError && (
@@ -473,7 +545,7 @@ function Workspace({
                       className={`tool-button ${status?.capabilities.files ? "" : "disabled"}`}
                       title={
                         status?.capabilities.files
-                          ? "添加文件（最大 256 KiB）"
+                          ? "添加文件（最大 64 MiB）"
                           : "当前 Worker 模式不支持文件"
                       }
                     >
@@ -583,9 +655,21 @@ function Workspace({
               }
             }
             onClose={() => setInspector(false)}
+            onPreview={(artifact) =>
+              focused &&
+              setPreviewTarget({
+                executionId: focused.execution_id,
+                artifact,
+              })
+            }
           />
         )}
       </div>
+      <ArtifactPreviewDrawer
+        executionId={previewTarget?.executionId ?? ""}
+        artifact={previewTarget?.artifact ?? null}
+        onClose={() => setPreviewTarget(null)}
+      />
     </div>
   );
 }
@@ -598,40 +682,27 @@ function ExecutionBar({
   onInspect: () => void;
 }) {
   if (!execution) return null;
+  const status = executionDisplay(execution);
+  const dotClass =
+    status.tone === "failed"
+      ? "status-dot bad"
+      : status.tone === "running"
+        ? "status-dot running"
+        : status.tone === "paused"
+          ? "status-dot paused"
+          : "status-dot good";
   return (
     <div className="execution-bar">
       <button onClick={onInspect}>
-        <span
-          className={
-            execution.outcome === "failed"
-              ? "status-dot bad"
-              : execution.state === "running"
-                ? "status-dot running"
-                : "status-dot good"
-          }
-        />
+        <span className={dotClass} />
         <code>{execution.execution_id.slice(0, 16)}…</code>
-        <span>
-          {execution.state === "running"
-            ? "运行中"
-            : execution.outcome === "failed"
-              ? "已拦截"
-              : "已完成"}
-        </span>
+        <span>{status.label}</span>
         <span className="bar-separator">·</span>
         <code>
           {execution.progress.used_model_steps}/
           {execution.progress.max_model_steps || "—"} steps
         </code>
       </button>
-      {execution.artifacts.map((artifact) => (
-        <a
-          key={artifact.artifact_id}
-          href={downloadUrl(execution.execution_id, artifact.artifact_id)}
-        >
-          ↓ 下载 {artifact.filename}
-        </a>
-      ))}
       <button className="inspect-link" onClick={onInspect}>
         查看检查台 ↗
       </button>
@@ -642,9 +713,11 @@ function ExecutionBar({
 function Inspector({
   execution,
   onClose,
+  onPreview,
 }: {
   execution?: Execution;
   onClose: () => void;
+  onPreview: (artifact: Artifact) => void;
 }) {
   return (
     <aside className="inspector">
@@ -725,6 +798,7 @@ function Inspector({
                 subtitle={`VERIFIED · ${formatSize(artifact.size_bytes)}`}
                 digest={artifact.sha256}
                 href={downloadUrl(execution.execution_id, artifact.artifact_id)}
+                onPreview={() => onPreview(artifact)}
               />
             ))}
             {!execution.artifacts.length &&
@@ -770,6 +844,12 @@ function Inspector({
               </div>
             )}
           </section>
+          {execution.pause_reason && execution.state === "paused" && (
+            <div className="pause-card">
+              <b>执行已暂停</b>
+              <p>{execution.pause_reason}</p>
+            </div>
+          )}
           {execution.failure_reason && (
             <div className="failure-card">
               <b>执行未通过</b>
@@ -787,11 +867,13 @@ function Resource({
   subtitle,
   digest,
   href,
+  onPreview,
 }: {
   title: string;
   subtitle: string;
   digest: string;
   href: string;
+  onPreview?: () => void;
 }) {
   return (
     <div className="resource">
@@ -802,24 +884,31 @@ function Resource({
         <code>SHA256 · {digest.slice(0, 24)}…</code>
       </div>
       {href !== "#" && (
-        <a href={href} aria-label={`下载${title}`}>
-          ↓
-        </a>
+        <div className="resource-actions">
+          {onPreview && (
+            <button
+              type="button"
+              onClick={onPreview}
+              aria-label={`预览${title}`}
+              title="在线预览"
+            >
+              预览
+            </button>
+          )}
+          <a href={href} aria-label={`下载${title}`} title="下载文件">
+            ↓
+          </a>
+        </div>
       )}
     </div>
   );
 }
 function StateBadge({ execution }: { execution: Execution }) {
+  const status = executionDisplay(execution);
   return (
-    <span
-      className={`state-badge ${execution.state === "running" ? "running" : execution.outcome === "failed" ? "failed" : "complete"}`}
-    >
+    <span className={`state-badge ${status.tone}`}>
       <i />
-      {execution.state === "running"
-        ? "RUNNING"
-        : execution.outcome === "failed"
-          ? "FAILED"
-          : "COMPLETE"}
+      {status.badge}
     </span>
   );
 }

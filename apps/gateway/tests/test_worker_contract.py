@@ -128,3 +128,46 @@ def test_preserves_upstream_422_detail_message():
         await worker.close()
 
     asyncio.run(scenario())
+
+
+def test_forwards_phase_c_fields_when_present():
+    """传入 dependencies、authorized_tools 与 skills 时完整透传给 Worker `/v1/executions`。"""
+    seen_payloads = []
+
+    def handle(request):
+        if request.method == "POST":
+            seen_payloads.append(json.loads(request.content))
+            return httpx.Response(
+                202, json={"execution_id": "e-c", "state": "running", "replayed": False}
+            )
+        return httpx.Response(200, json={"execution_id": "e-c", "state": "ended", "outcome": "complete"})
+
+    async def scenario():
+        worker = HttpWorkerClient(
+            "http://worker", "tok", httpx.MockTransport(handle)
+        )
+        await worker.create(
+            "alice",
+            {
+                "request_id": "req-c",
+                "goal": "接力对账",
+                "system_prompt": None,
+                "input_file_ids": [],
+                "dependencies": ["exec-prev"],
+                "authorized_tools": ["web_search"],
+                "skills": [{"skill_id": "verify", "version": "1.0.0"}],
+            },
+        )
+        await worker.close()
+
+    asyncio.run(scenario())
+    assert seen_payloads == [
+        {
+            "request_id": "req-c",
+            "goal": "接力对账",
+            "system_prompt": None,
+            "dependencies": ["exec-prev"],
+            "authorized_tools": ["web_search"],
+            "skills": [{"skill_id": "verify", "version": "1.0.0"}],
+        }
+    ]

@@ -136,3 +136,82 @@ def test_cancelled_upload_waits_for_writer_to_stop(monkeypatch):
                 await task
 
     asyncio.run(scenario())
+
+
+@pytest.mark.skipif(not os.getenv("TEST_MINIO_ENDPOINT"), reason="需要本地 MinIO")
+def test_live_minio_batched_csv_shards_upload_and_assembly(tmp_path):
+    """验证真实 MinioFiles 下分批 CSV 分片键符合末段纯 SHA-256 约束并可完整上传拼装。"""
+    from adapters.persistence.execution_repository import SqlAlchemyExecutionRepository
+    from application.agent_execution import AgentExecutionRunner
+    from application.ports.execution_repository import CreateExecutionCommand
+    from application.verification import RULE
+
+    config = FileConfig(
+        endpoint=os.environ["TEST_MINIO_ENDPOINT"],
+        secure=os.getenv("TEST_MINIO_SECURE") == "1",
+        bucket=os.environ["TEST_MINIO_BUCKET"],
+        access_key_env="TEST_MINIO_ACCESS_KEY",
+        secret_key_env="TEST_MINIO_SECRET_KEY",
+        access_key=os.environ["TEST_MINIO_ACCESS_KEY"],
+        secret_key=os.environ["TEST_MINIO_SECRET_KEY"],
+    )
+    repo = SqlAlchemyExecutionRepository.from_dsn(f"sqlite:///{tmp_path / 'minio_batch.db'}")
+    repo.create_schema()
+    execution_id = f"minio-batch-{uuid4().hex[:12]}"
+    created_keys: list[str] = []
+
+    async def scenario():
+        store = MinioFiles(config)
+        csv_a = b"id,val\n1,alpha\n2,beta\n"
+        csv_b = b"id,val\n3,gamma\n4,delta\n"
+        key_a = f"{execution_id}/inputs/{digest(csv_a)}"
+        key_b = f"{execution_id}/inputs/{digest(csv_b)}"
+        created_keys.extend([key_a, key_b])
+        try:
+            await store.put_bytes(key_a, csv_a, content_type="text/csv")
+            await store.put_bytes(key_b, csv_b, content_type="text/csv")
+
+            inputs = (
+                {"file_id": digest(csv_a), "object_key": key_a, "filename": "a.csv"},
+                {"file_id": digest(csv_b), "object_key": key_b, "filename": "b.csv"},
+            )
+            await repo.create_execution(
+                CreateExecutionCommand(
+                    execution_id,
+                    "alice",
+                    f"req-{execution_id}",
+                    "digest",
+                    "按输入顺序追加并保留重复行",
+                    4,
+                    file_inputs=inputs,
+                    file_rule=RULE,
+                )
+            )
+            claimed = await repo.claim_execution(execution_id, "w-minio", 45)
+            runner = AgentExecutionRunner(
+                repo,
+                graph=None,  # type: ignore[arg-type]
+                store=store,
+                batch_threshold_bytes=16,
+                batch_chunk_bytes=12,
+            )
+            await runner.run(claimed, inputs, explicit_rule=RULE)
+            snap = await repo.get_execution(execution_id, "alice")
+            assert snap.state.value == "ended"
+            assert snap.outcome.value == "complete", snap.failure_reason
+            shards = await repo.list_batch_shards(execution_id)
+            assert len(shards) >= 2
+            created_keys.extend(s["object_key"] for s in shards)
+            job = await repo.file_job(execution_id)
+            assert job is not None and job[1] is not None
+            created_keys.append(job[1]["object_key"])
+            assert await store.get_bytes(job[1]["object_key"]) == csv_a + b"3,gamma\n4,delta\n"
+        finally:
+            for obj_key in set(created_keys):
+                try:
+                    await asyncio.to_thread(store.client.remove_object, config.bucket, obj_key)
+                except Exception:
+                    pass
+            repo.close()
+
+    asyncio.run(scenario())

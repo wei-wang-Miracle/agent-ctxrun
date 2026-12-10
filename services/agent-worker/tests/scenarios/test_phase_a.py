@@ -187,8 +187,8 @@ def test_file_budget_and_fixed_snapshot(
     valid, last_budget, expected_outcome, expected_calls
 ):
     from types import SimpleNamespace
-    from adapters.graph.file_graph import FileExecutionGraph
-    from application.file_execution import FileExecutionRunner
+    from adapters.graph.unified_graph import UnifiedExecutionGraph
+    from application.agent_execution import AgentExecutionRunner
     from application.ports.execution_repository import CommitOutcome, CommitStatus
     from core.execution import ExecutionState
 
@@ -273,8 +273,8 @@ def test_file_budget_and_fixed_snapshot(
         max_model_steps=last_budget,
     )
     asyncio.run(
-        FileExecutionRunner(
-            repository, store, FileExecutionGraph(lambda inputs: sandbox, model, 1000)
+        AgentExecutionRunner(
+            repository, UnifiedExecutionGraph(lambda inputs: sandbox, model, 1000), store=store
         ).run(execution, [{"object_key": key, "filename": f"{key}.csv"} for key in ("0", "1")], explicit_rule=RULE)
     )
     assert repository.committed.outcome.value == expected_outcome
@@ -296,7 +296,7 @@ def test_file_budget_and_fixed_snapshot(
     ],
 )
 def test_invalid_batch_rejected_before_dispatch(calls):
-    from adapters.graph.file_graph import validate_calls
+    from adapters.graph.unified_graph import validate_calls
 
     with pytest.raises(ValueError):
         validate_calls(calls)
@@ -321,7 +321,7 @@ def test_create_schema_builds_current_execution_tables_in_empty_database(tmp_pat
             "sys_schema_migrations",
         } <= table_names
         assert not {"executions", "file_jobs", "request_receipts", "schema_migrations"} & table_names
-        assert connection.scalar(text("SELECT MAX(version) FROM sys_schema_migrations")) == 11
+        assert connection.scalar(text("SELECT MAX(version) FROM sys_schema_migrations")) == 12
     repository.close()
 
 
@@ -475,8 +475,8 @@ def test_general_file_analysis_and_custom_artifact_via_http(tmp_path, monkeypatc
 @pytest.mark.parametrize("cancel_at_executor", [False, True])
 def test_model_tool_proposal_is_discarded_after_cancel_is_persisted(tmp_path, cancel_at_executor):
     from adapters.persistence.execution_repository import SqlAlchemyExecutionRepository
-    from adapters.graph.file_graph import FileExecutionGraph
-    from application.file_execution import FileExecutionRunner
+    from adapters.graph.unified_graph import UnifiedExecutionGraph
+    from application.agent_execution import AgentExecutionRunner
     from application.ports.execution_repository import ControlAction, ControlCommand, CreateExecutionCommand
 
     repository = SqlAlchemyExecutionRepository.from_dsn(f"sqlite:///{tmp_path / 'dispatch.db'}")
@@ -518,7 +518,7 @@ def test_model_tool_proposal_is_discarded_after_cancel_is_persisted(tmp_path, ca
     async def scenario():
         await repository.create_execution(CreateExecutionCommand("job", "alice", "new", "d", "process", 1))
         execution = await repository.claim_execution("job", "worker", 45)
-        runner = FileExecutionRunner(repository, Store(), FileExecutionGraph(lambda _: Sandbox(), Model(), 1000))
+        runner = AgentExecutionRunner(repository, UnifiedExecutionGraph(lambda _: Sandbox(), Model(), 1000), store=Store())
         await runner.run(execution, [{"object_key": "input", "filename": "input.csv"}])
         assert dispatched == []
 
@@ -561,8 +561,8 @@ def test_cancel_stops_process_group_after_its_leader_exits(tmp_path):
 @pytest.mark.parametrize("damaged", [False, True])
 def test_takeover_restores_confirmed_file_candidate(tmp_path, monkeypatch, damaged):
     from adapters.persistence.execution_repository import SqlAlchemyExecutionRepository
-    from application.file_execution import FileExecutionRunner
-    from application.ports.execution_graph import FileGraphResult
+    from application.agent_execution import AgentExecutionRunner
+    from application.ports.execution_graph import ExecutionGraphResult
     from application.ports.execution_repository import CreateExecutionCommand
     from core.execution import ExecutionState
 
@@ -590,11 +590,11 @@ def test_takeover_restores_confirmed_file_candidate(tmp_path, monkeypatch, damag
             begin_tool, finish_tool = callbacks
             assert await begin_tool("write-result", "write")
             await finish_tool("write-result", 0)
-            return FileGraphResult(1, candidate=b"verified bytes", candidate_filename="result.txt")
+            return ExecutionGraphResult(1, candidate=b"verified bytes", candidate_filename="result.txt")
 
     async def scenario():
         store, graph = Store(), Graph()
-        runner = FileExecutionRunner(repository, store, graph)
+        runner = AgentExecutionRunner(repository, graph, store=store)
         inputs = ({"object_key": "input", "filename": "input.csv"},)
         await repository.create_execution(CreateExecutionCommand(
             "job", "alice", "create", "digest", "process", 1, file_inputs=inputs,
@@ -636,7 +636,7 @@ def test_takeover_restores_confirmed_file_candidate(tmp_path, monkeypatch, damag
 
 def test_csv_stop_without_candidate_requests_another_turn():
     from types import SimpleNamespace
-    from adapters.graph.file_graph import FileExecutionGraph
+    from adapters.graph.unified_graph import UnifiedExecutionGraph
     from application.verification import prepare_file_task
 
     class Sandbox:
@@ -663,7 +663,7 @@ def test_csv_stop_without_candidate_requests_another_turn():
         pytest.fail("核验读取不应提交模型工具回执")
 
     model = Model()
-    graph = FileExecutionGraph(lambda _: Sandbox(), model, 1000)
+    graph = UnifiedExecutionGraph(lambda _: Sandbox(), model, 1000)
     result = asyncio.run(graph.invoke(
         SimpleNamespace(used_model_steps=0, max_model_steps=2, goal="append", system_prompt=None),
         INPUTS, prepare_file_task(INPUTS, RULE), record_dispatch, unexpected_tool, unexpected_tool,
@@ -676,9 +676,9 @@ def test_csv_stop_without_candidate_requests_another_turn():
 @pytest.mark.parametrize("snapshot", ["missing", "ahead", "behind", "old-intent"])
 @pytest.mark.parametrize("backend", ["sqlite", "postgresql"])
 def test_takeover_restores_workspace_and_messages_after_tool_turn(tmp_path, monkeypatch, snapshot, backend):
-    from adapters.graph.file_graph import FileExecutionGraph
+    from adapters.graph.unified_graph import UnifiedExecutionGraph
     from adapters.persistence.execution_repository import SqlAlchemyExecutionRepository
-    from application.file_execution import FileExecutionRunner
+    from application.agent_execution import AgentExecutionRunner
     from application.ports.execution_repository import CreateExecutionCommand
 
     from uuid import uuid4
@@ -732,10 +732,10 @@ def test_takeover_restores_workspace_and_messages_after_tool_turn(tmp_path, monk
             ))
             input_key = f"{execution_id}/input/{digest(INPUTS[0])}"
             await store.put_bytes(input_key, INPUTS[0])
-        graph = FileExecutionGraph(
+        graph = UnifiedExecutionGraph(
             lambda inputs: SandboxSession(os.getenv("TEST_SANDBOX", "docker"), inputs), model, 1000
         )
-        runner = FileExecutionRunner(repository, store, graph)
+        runner = AgentExecutionRunner(repository, graph, store=store)
         inputs = ({"object_key": input_key, "filename": "input.csv"},)
         await repository.create_execution(CreateExecutionCommand(
             execution_id, "alice", execution_id, "d", "process", 2, file_inputs=inputs,
@@ -802,13 +802,13 @@ def test_http_cancel_stops_blocked_sandbox(tmp_path, backend):
 
     import httpx
 
-    from adapters.graph.file_graph import FileExecutionGraph
+    from adapters.graph.unified_graph import UnifiedExecutionGraph
     from adapters.inbound.api import create_app
     from adapters.persistence.execution_repository import SqlAlchemyExecutionRepository
     from adapters.runtime.in_process_trigger import InProcessExecutionTrigger
+    from application.agent_execution import AgentExecutionRunner
     from application.control import ExecutionControl
-    from application.execution import ExecutionRunner
-    from application.file_execution import FileExecutionRunner
+    from application.execution import run_with_lease
     from application.ports.execution_repository import (
         CreateExecutionCommand,
     )
@@ -836,9 +836,8 @@ def test_http_cancel_stops_blocked_sandbox(tmp_path, backend):
             ))
 
     sandbox = SandboxSession("docker", [("input.csv", INPUTS[0])])
-    graph = FileExecutionGraph(lambda _: sandbox, Model(), 1000)
-    files = FileExecutionRunner(repository, Store(), graph)
-    supervisor = ExecutionRunner(repository, None)
+    graph = UnifiedExecutionGraph(lambda _: sandbox, Model(), 1000)
+    files = AgentExecutionRunner(repository, graph, store=Store())
 
     async def scenario():
         old = None
@@ -848,12 +847,12 @@ def test_http_cancel_stops_blocked_sandbox(tmp_path, backend):
             old = execution
             await files.run(execution, inputs)
 
-        trigger = InProcessExecutionTrigger(lambda _: supervisor.run_with_lease(execution_id, run))
+        trigger = InProcessExecutionTrigger(lambda _: run_with_lease(repository, "supervisor", execution_id, run))
         app = create_app(ExecutionControl(repository, trigger, max_model_steps=2), trigger=trigger)
         await repository.create_execution(CreateExecutionCommand(
             execution_id, "alice", execution_id, "d", "process", 2, file_inputs=inputs,
         ))
-        work = asyncio.create_task(supervisor.run_with_lease(execution_id, run))
+        work = asyncio.create_task(run_with_lease(repository, "supervisor", execution_id, run))
         try:
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app), base_url="http://test",

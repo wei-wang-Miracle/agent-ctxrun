@@ -1,7 +1,7 @@
 """
 模块定位：洋葱架构 core 层 —— 执行状态、请求去重与终态门禁规则。
 核心职责：
-    1. 定义执行生命周期状态（`running` / `paused` / `ended`）与终态结果（`complete` / `failed` / `canceled`）及不变量；
+    1. 定义执行生命周期状态（`running` / `paused` / `ended`）与终态结果（`complete` / `incomplete` / `failed` / `canceled`）及不变量；
     2. 裁决 `complete` 前的必做核验门禁（缺失、失败或版本不一致均拒绝进入 `complete`）；
     3. 裁决控制与创建请求的 `(user_id, request_id)` 幂等重放、冲突拦截与终态门禁顺序。
 设计边界：
@@ -31,6 +31,7 @@ class ExecutionOutcome(StrEnum):
     """执行结束后持久化的结果。"""
 
     COMPLETE = "complete"
+    INCOMPLETE = "incomplete"
     FAILED = "failed"
     CANCELED = "canceled"
 
@@ -287,7 +288,7 @@ def apply_terminal_transition(
         2. 守住“无门禁不完成”底线，要求迁移至 `complete` 时必须持有放行的 `CompletionDecision`。
     参数：
         current_state: 执行当前所处的存活状态。
-        target_outcome: 期望提交的终态结果（`complete`、`failed` 或 `canceled`）。
+        target_outcome: 期望提交的终态结果（`complete`、`incomplete`、`failed` 或 `canceled`）。
         completion_decision: 目标为 `complete` 时必须传入的门禁裁决结果。
     返回：
         ExecutionTransitionResult：校验通过后的新状态与终态结果。

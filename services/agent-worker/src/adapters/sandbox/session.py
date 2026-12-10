@@ -127,11 +127,12 @@ async def _stop_process_group(proc: asyncio.subprocess.Process) -> None:
 
 class SandboxSession:
     """独占的任务隔离上下文，异常和正常退出均释放资源。"""
-    def __init__(self, provider, inputs, image="python:3.12-slim"):
-        """保存已固定的输入字节与受信镜像配置。"""
+    def __init__(self, provider, inputs, image="python:3.12-slim", *, skill_files: dict[str, bytes] | None = None):
+        """保存已固定的输入字节、可选只读 Skill 文件映射与受信镜像配置。"""
         self.provider, self.image = provider, image
         self.named_inputs = _sanitize_input_names(inputs)
         self.inputs = [payload for _, payload in self.named_inputs]
+        self.skill_files = dict(skill_files or {})
         self.name = "ctxrun-" + uuid4().hex
 
     async def __aenter__(self):
@@ -144,6 +145,16 @@ class SandboxSession:
             path = source / filename
             path.write_bytes(payload)
             path.chmod(0o444)
+        skills_dir = root / "skills"
+        skills_dir.mkdir(mode=0o755)
+        for rel_path, payload in self.skill_files.items():
+            normalized = posixpath.normpath(rel_path.replace("\\", "/")).lstrip("/")
+            if not normalized or normalized.startswith("../") or normalized == "..":
+                continue
+            target = skills_dir / normalized
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(payload)
+            target.chmod(0o444)
         try:
             if self.provider == "docker":
                 rc, _ = await command(
@@ -163,6 +174,8 @@ class SandboxSession:
                     "--user=65534:65534",
                     "--mount",
                     f"type=bind,src={source},dst=/inputs,readonly",
+                    "--mount",
+                    f"type=bind,src={skills_dir},dst=/skills,readonly",
                     "--tmpfs",
                     "/work:rw,nosuid,nodev,size=32m,mode=1777",
                     "-w",
@@ -213,6 +226,9 @@ class SandboxSession:
                         "--ro-bind",
                         str(source),
                         "/inputs",
+                        "--ro-bind",
+                        str(skills_dir),
+                        "/skills",
                         "--bind",
                         str(work),
                         "/work",

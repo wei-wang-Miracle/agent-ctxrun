@@ -44,11 +44,27 @@ budget:
   max_model_steps: 8
   # 单轮模型调用允许生成的最大输出 Token 数（正整数 >= 1，默认 16000）
   max_output_tokens: 16000
+  # 单轮送入模型的输入字符预算（>= 256，默认 120000；超出时按重要性裁剪普通历史或暂停缩小范围）
+  max_input_chars: 120000
 
-# 【可选】文件处理、沙箱隔离与 MinIO 对象存储配置（A2–A4 文件能力）
+# 【可选】隔离沙箱运行时配置（sandbox，可与 MinIO files 解耦单独开启）
 # 说明：
-#   - 保持注释状态时：Worker 仅提供纯文本对话能力（A1），Web 端文件上传按钮会显示禁用；
-#   - 取消下方注释并配置好 MINIO_* 环境变量后：开启 CSV 上传、隔离沙箱执行、服务侧独立核验与产物下载。
+#   - 保持注释状态时：若未配置 files 但启用了 skill_hub，系统仍会自动启用默认隔离沙箱保证授权 Skill 完整可执行；
+#     若同时未配置 skill_hub 与 files，则仅启用纯文本对话与外置工具（不暴露本地沙箱工具）。
+#   - 取消下方注释后：即使不配置 MinIO 对象存储（files），也可独立开启隔离沙箱执行内置工具与 Skill 脚本。
+#   - 若只需纯文本/外置工具且显式禁止沙箱（未配 files 时），可将 enabled 设为 false。
+# sandbox:
+#   # 是否启用隔离沙箱（默认 true；若同时配置了 files 则不得设为 false）
+#   enabled: true
+#   # 沙箱后端类型：docker（macOS 必选）或 local（仅限非 root Linux + bubblewrap）
+#   provider: docker
+#   # 沙箱容器镜像（默认 python:3.12-slim）
+#   image: python:3.12-slim
+
+# 【可选】文件处理、沙箱隔离与 MinIO 对象存储配置（A2–A4 持久文件能力）
+# 说明：
+#   - 保持注释状态时：不开启 `/v1/files` 上传下载接口与 MinIO 持久化存储，Web 端文件上传按钮会显示禁用；
+#   - 取消下方注释并配置好 MINIO_* 环境变量后：开启附件上传、产物持久化下载与工作区跨进程断点快照。
 #   - 注意：endpoint 中的 Bucket 须由部署方提前创建。
 # files:
 #   # 沙箱后端类型：
@@ -63,6 +79,34 @@ budget:
 #   bucket: agent-worker
 #   # 是否启用 HTTPS 连接 MinIO（本地开发 HTTP 填 false，生产 TLS 填 true）
 #   secure: false
+#   # 单文件上传大小上限（字节，默认 64 MiB = 67108864）
+#   max_input_bytes: 67108864
 #   # 指向 MinIO Access Key 与 Secret Key 的环境变量名
 #   access_key_env: MINIO_ACCESS_KEY
 #   secret_key_env: MINIO_SECRET_KEY
+
+# -----------------------------------------------------------------------------
+# 6. 可选 · Skill Hub 技能注册表配置（skill_hub，阶段 C2）
+# -----------------------------------------------------------------------------
+#   - 保持注释状态时：不启用远程 Skill Hub 授权加载，仅保留基础能力；
+#   - 取消下方注释并设置好服务间令牌环境变量后：支持按调用方身份加载、锁定 Skill 版本并在恢复期重核权限。
+# skill_hub:
+#   # Skill Hub HTTP 服务地址
+#   base_url: http://127.0.0.1:8012
+#   # 指向服务间共享 Bearer Token 的环境变量名（须与 Skill Hub 的 SKILL_HUB_TOKEN 一致）
+#   token_env: SKILL_HUB_TOKEN
+#   # 单次向 Skill Hub 查询/下载包的请求超时秒数（默认 10 秒）
+#   timeout_seconds: 10.0
+#
+# -----------------------------------------------------------------------------
+# 7. 可选 · 外部工具网络传输配置（external_tools，阶段 C2）
+# -----------------------------------------------------------------------------
+#   - 保持注释或 enabled: false 时：不向模型开放 web_search / web_read / file_download / api_request；
+#   - 设为 enabled: true 后：Worker 默认挂载 HTTP 外部工具传输适配器（仍受每次请求逐项权限与不可信边界约束）。
+# external_tools:
+#   enabled: true
+#   timeout_seconds: 10.0
+#   max_transient_retries: 2
+#   # 可选：自定义搜索引擎网关与异步写入操作状态查证地址
+#   # search_endpoint: http://127.0.0.1:8090/search
+#   # status_endpoint: http://127.0.0.1:8090/operations

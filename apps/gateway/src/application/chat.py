@@ -62,6 +62,14 @@ class ChatService:
         if current["state"] == "ended":
             return current
         result = await self.worker.get(user_id, execution_id)
-        return await asyncio.to_thread(
+        synced = await asyncio.to_thread(
             self.repository.synchronize, user_id, execution_id, result
         )
+        if synced["state"] != "ended":
+            return {
+                **synced,
+                "pause_reason": result.get("pause_reason"),
+                "authorized_tools": result.get("authorized_tools") or [],
+                "skills": result.get("skills") or [],
+            }
+        return synced

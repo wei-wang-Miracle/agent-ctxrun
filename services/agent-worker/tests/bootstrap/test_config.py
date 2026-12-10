@@ -140,3 +140,41 @@ model: {adapter: openai_compatible, provider: deepseek, name: deepseek-chat, api
         load_config(path, environ={"DB_DSN": "postgres://db"})
 
     assert "sk-secret-value-123" not in str(error.value)
+
+
+def test_sandbox_config_loads_independently_without_files_and_rejects_disable_with_files(tmp_path) -> None:
+    """验证 `sandbox` 可不依赖 MinIO `files` 独立开启；同时启用 `files` 时不得显式禁用沙箱。"""
+    standalone = tmp_path / "standalone.yaml"
+    standalone.write_text(
+        """version: 1
+worker: {max_concurrent_executions: 1}
+database: {dsn_env: DB_DSN, sqlite_user_id: local-u}
+model: {adapter: openai_compatible, provider: deepseek, name: deepseek-chat, api_key_env: KEY}
+sandbox: {enabled: true, provider: docker, image: python:3.12-slim}
+""",
+        encoding="utf-8",
+    )
+    cfg = load_config(standalone, environ={"DB_DSN": "sqlite:///a.db", "KEY": "secret"})
+    assert cfg.files is None
+    assert cfg.sandbox is not None and cfg.sandbox.enabled is True and cfg.sandbox.provider == "docker"
+
+    conflict = tmp_path / "conflict.yaml"
+    conflict.write_text(
+        """version: 1
+worker: {max_concurrent_executions: 1}
+database: {dsn_env: DB_DSN, sqlite_user_id: local-u}
+model: {adapter: openai_compatible, provider: deepseek, name: deepseek-chat, api_key_env: KEY}
+sandbox: {enabled: false}
+files:
+  sandbox: docker
+  endpoint: 127.0.0.1:9000
+  bucket: agent-worker
+  secure: false
+  access_key_env: AK
+  secret_key_env: SK
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="配置校验失败"):
+        load_config(conflict, environ={"DB_DSN": "sqlite:///b.db", "KEY": "secret", "AK": "ak", "SK": "sk"})
+

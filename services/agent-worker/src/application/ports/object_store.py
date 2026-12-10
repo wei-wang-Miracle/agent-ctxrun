@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
-from typing import Protocol
+from typing import BinaryIO, Protocol
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,6 +44,20 @@ class ObjectStorePort(Protocol):
             content_type: 对象 MIME 类型。
         返回：
             StoredObjectRef：包含写入后对象键、字节大小与 SHA-256 摘要的引用。
+        """
+        ...
+
+    async def put_stream(
+        self,
+        object_key: str,
+        stream: BinaryIO,
+        size_bytes: int,
+        expected_sha256: str,
+        content_type: str = "application/octet-stream",
+    ) -> StoredObjectRef:
+        """
+        功能：以定长可重读流的方式写入大对象（最高支持 64 MiB）并流式回读校验摘要。
+        作用：避免将数十兆上传载荷一次性复制成内存字节对象，降低 OOM 风险。
         """
         ...
 

@@ -126,7 +126,9 @@ budget: {max_model_steps: 3, max_output_tokens: 256}
         assert len(captured) == 1
         assert captured[0].url.path == "/v1/chat/completions"
         assert captured[0].headers["authorization"] == "Bearer local-test-key"
-        assert json.loads(captured[0].content)["messages"][-1] == {"role": "user", "content": "hello"}
+        last_user = json.loads(captured[0].content)["messages"][-1]
+        assert last_user["role"] == "user"
+        assert last_user["content"].startswith("hello")
     finally:
         server.should_exit = True
         worker_thread.join(timeout=10)

@@ -11,11 +11,11 @@ import asyncio
 import httpx
 from sqlalchemy import create_engine
 
-from adapters.graph.chat_graph import ChatExecutionGraph
+from adapters.graph.unified_graph import UnifiedExecutionGraph
 from adapters.persistence.execution_repository import SqlAlchemyExecutionRepository
 from adapters.runtime.in_process_trigger import InProcessExecutionTrigger
+from application.agent_execution import AgentExecutionRunner
 from application.control import ExecutionControl
-from application.execution import ExecutionRunner
 from application.ports.model import ModelFinishReason, ModelTurnResult
 from adapters.inbound.api import create_app
 
@@ -39,7 +39,9 @@ def test_http_create_poll_answer_and_idempotent_replay(tmp_path) -> None:
         repository = SqlAlchemyExecutionRepository(create_engine(f"sqlite:///{tmp_path / 'api.db'}"))
         repository.create_schema()
         model = FixedModel()
-        trigger = InProcessExecutionTrigger(ExecutionRunner(repository, ChatExecutionGraph(model)).run)
+        trigger = InProcessExecutionTrigger(
+            AgentExecutionRunner(repository, UnifiedExecutionGraph(None, model, 500)).run_execution
+        )
         app = create_app(ExecutionControl(repository, trigger, max_model_steps=3), trigger=trigger)
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -84,7 +86,9 @@ def test_http_rejects_whitespace_only_inputs(tmp_path) -> None:
         """向 ASGI 入口发送纯空白字段请求并验证返回 422。"""
         repository = SqlAlchemyExecutionRepository(create_engine(f"sqlite:///{tmp_path / 'blank.db'}"))
         repository.create_schema()
-        trigger = InProcessExecutionTrigger(ExecutionRunner(repository, ChatExecutionGraph(FixedModel())).run)
+        trigger = InProcessExecutionTrigger(
+            AgentExecutionRunner(repository, UnifiedExecutionGraph(None, FixedModel(), 500)).run_execution
+        )
         app = create_app(ExecutionControl(repository, trigger, max_model_steps=1), trigger=trigger)
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -130,7 +134,9 @@ def test_http_pause_interrupts_model_and_resume_reuses_execution(tmp_path) -> No
                         stopped.set()
                 return await super().generate(messages, tools, max_output_tokens)
 
-        trigger = InProcessExecutionTrigger(ExecutionRunner(repository, ChatExecutionGraph(Model())).run)
+        trigger = InProcessExecutionTrigger(
+            AgentExecutionRunner(repository, UnifiedExecutionGraph(None, Model(), 500)).run_execution
+        )
         app = create_app(ExecutionControl(repository, trigger, max_model_steps=3), trigger=trigger)
         try:
             async with httpx.AsyncClient(

@@ -31,11 +31,14 @@ export interface Verification {
 export interface Execution {
   execution_id: string;
   request_id: string;
-  state: "running" | "ended";
-  outcome: "complete" | "failed" | null;
+  state: "running" | "paused" | "ended";
+  outcome: "complete" | "incomplete" | "failed" | "canceled" | null;
   progress: { used_model_steps: number; max_model_steps: number };
   final_answer: string | null;
   failure_reason: string | null;
+  pause_reason?: string | null;
+  authorized_tools?: string[];
+  skills?: Array<{ skill_id: string; version?: string; sha256?: string; display_name?: string }>;
   artifacts: Artifact[];
   verification: Verification | null;
   replayed: boolean;

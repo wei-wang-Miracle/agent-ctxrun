@@ -40,9 +40,12 @@ class MockPhaseAWorkerClient:
             "capabilities": {"chat": True, "files": True, "verification": True},
         }
 
-    async def upload(self, user_id: str, filename: str, data: bytes) -> dict:
-        """固定上传快照并绑定用户（支持任意 <= 256 KiB 的通用文件）。"""
-        if len(data) > 256 * 1024:
+    async def upload(self, user_id: str, filename: str, data: bytes | object) -> dict:
+        """固定上传快照并绑定用户（支持任意 <= 64 MiB 的通用文件）。"""
+        if not isinstance(data, (bytes, bytearray)):
+            data.seek(0)
+            data = data.read()
+        if len(data) > 64 * 1024 * 1024:
             raise WorkerError(413, "file_too_large")
         digest = hashlib.sha256(data).hexdigest()
         info = {

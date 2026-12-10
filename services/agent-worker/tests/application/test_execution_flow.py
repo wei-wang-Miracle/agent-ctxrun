@@ -10,12 +10,12 @@ import asyncio
 
 from sqlalchemy import create_engine
 
+from adapters.graph.unified_graph import UnifiedExecutionGraph
 from adapters.persistence.execution_repository import SqlAlchemyExecutionRepository
 from adapters.runtime.in_process_trigger import InProcessExecutionTrigger
+from application.agent_execution import AgentExecutionRunner
 from application.control import ExecutionControl
-from application.execution import ExecutionRunner
 from application.ports.execution_repository import CreateExecutionCommand
-from adapters.graph.chat_graph import ChatExecutionGraph
 from application.ports.model import ModelFinishReason, ModelTurnResult
 
 
@@ -28,7 +28,7 @@ class FixedModel:
     async def generate(self, messages, tools=(), max_output_tokens=None):
         """按模型端口契约返回固定答案，避免测试访问外部模型。"""
         self.calls += 1
-        assert any(message.content == "question" for message in messages)
+        assert any("question" in message.content for message in messages)
         return ModelTurnResult("answer", ModelFinishReason.STOP, output_tokens=2)
 
 
@@ -39,8 +39,8 @@ def test_request_runs_once_and_replay_returns_persisted_answer(tmp_path) -> None
         repository = SqlAlchemyExecutionRepository(create_engine(f"sqlite:///{tmp_path / 'flow.db'}"))
         repository.create_schema()
         model = FixedModel()
-        runner = ExecutionRunner(repository, ChatExecutionGraph(model))
-        trigger = InProcessExecutionTrigger(runner.run)
+        runner = AgentExecutionRunner(repository, UnifiedExecutionGraph(None, model, 500))
+        trigger = InProcessExecutionTrigger(runner.run_execution)
         control = ExecutionControl(repository, trigger, max_model_steps=2)
 
         first = await control.create(user_id="alice", request_id="req", goal="question")
@@ -72,8 +72,8 @@ def test_model_exception_is_recorded_without_leaking_exception_message(tmp_path)
         """组合临时数据库、触发器和模型替身执行 HTTP 场景。"""
         repository = SqlAlchemyExecutionRepository(create_engine(f"sqlite:///{tmp_path / 'failure.db'}"))
         repository.create_schema()
-        runner = ExecutionRunner(repository, ChatExecutionGraph(BrokenModel()))
-        trigger = InProcessExecutionTrigger(runner.run)
+        runner = AgentExecutionRunner(repository, UnifiedExecutionGraph(None, BrokenModel(), 500))
+        trigger = InProcessExecutionTrigger(runner.run_execution)
         control = ExecutionControl(repository, trigger, max_model_steps=1)
         created = await control.create(user_id="alice", request_id="req", goal="question")
         await trigger.wait_for_idle()
@@ -90,8 +90,8 @@ def test_model_exception_is_recorded_without_leaking_exception_message(tmp_path)
 
 def test_last_step_completion_and_non_stop_finish_reason(tmp_path) -> None:
     """
-    功能：验证 `ExecutionRunner` 接入步数预算边界与非 STOP 结束原因裁决。
-    作用：确保 `max_model_steps=1` 在第一步交付时仍判 `complete`，而截断或空答复按 `failed` 退出。
+    功能：验证统一执行循环接入步数预算边界与长输出截断自动续写/超限失败裁决。
+    作用：确保 `max_model_steps=1` 在第一步交付时仍判 `complete`，而持续截断耗尽预算后按 `failed` 退出。
     """
     class TruncatedModel:
         """返回长度截断标记 `LENGTH` 的模型替身。"""
@@ -104,7 +104,9 @@ def test_last_step_completion_and_non_stop_finish_reason(tmp_path) -> None:
         """分别验证单步卡线成功与截断失败两条终态路径。"""
         repo_ok = SqlAlchemyExecutionRepository(create_engine(f"sqlite:///{tmp_path / 'last_step_ok.db'}"))
         repo_ok.create_schema()
-        trigger_ok = InProcessExecutionTrigger(ExecutionRunner(repo_ok, ChatExecutionGraph(FixedModel())).run)
+        trigger_ok = InProcessExecutionTrigger(
+            AgentExecutionRunner(repo_ok, UnifiedExecutionGraph(None, FixedModel(), 500)).run_execution
+        )
         control_ok = ExecutionControl(repo_ok, trigger_ok, max_model_steps=1)
 
         ok_created = await control_ok.create(user_id="alice", request_id="req-ok", goal="question")
@@ -118,7 +120,9 @@ def test_last_step_completion_and_non_stop_finish_reason(tmp_path) -> None:
 
         repo_trunc = SqlAlchemyExecutionRepository(create_engine(f"sqlite:///{tmp_path / 'truncated.db'}"))
         repo_trunc.create_schema()
-        trigger_trunc = InProcessExecutionTrigger(ExecutionRunner(repo_trunc, ChatExecutionGraph(TruncatedModel())).run)
+        trigger_trunc = InProcessExecutionTrigger(
+            AgentExecutionRunner(repo_trunc, UnifiedExecutionGraph(None, TruncatedModel(), 500)).run_execution
+        )
         control_trunc = ExecutionControl(repo_trunc, trigger_trunc, max_model_steps=2)
 
         trunc_created = await control_trunc.create(user_id="alice", request_id="req-trunc", goal="question")
@@ -126,7 +130,8 @@ def test_last_step_completion_and_non_stop_finish_reason(tmp_path) -> None:
         trunc_stored = await control_trunc.get(user_id="alice", execution_id=trunc_created.execution.execution_id)
         assert trunc_stored.state.value == "ended"
         assert trunc_stored.outcome.value == "failed"
-        assert "length" in (trunc_stored.failure_reason or "")
+        assert trunc_stored.used_model_steps == 2
+        assert "预算用尽" in (trunc_stored.failure_reason or "")
         await trigger_trunc.close()
         repo_trunc.close()
 
@@ -155,11 +160,11 @@ def test_lost_lease_cancels_blocked_model(tmp_path, monkeypatch) -> None:
             return False
 
         monkeypatch.setattr(repository, "renew_execution", reject_renewal)
-        runner = ExecutionRunner(repository, ChatExecutionGraph(BlockedModel()))
+        runner = AgentExecutionRunner(repository, UnifiedExecutionGraph(None, BlockedModel(), 500))
         await repository.create_execution(
             CreateExecutionCommand("blocked", "alice", "req", "digest", "question", 2)
         )
-        await asyncio.wait_for(runner.run("blocked"), timeout=2)
+        await asyncio.wait_for(runner.run_execution("blocked"), timeout=2)
         assert cancelled.is_set()
         stored = await repository.get_execution("blocked", "alice")
         assert stored.outcome is None
@@ -178,11 +183,11 @@ def test_start_recovers_expired_execution_without_notification(tmp_path) -> None
         )
         expired = await repository.claim_execution("restart", "previous-worker", 0)
         model = FixedModel()
-        runner = ExecutionRunner(repository, ChatExecutionGraph(model))
+        runner = AgentExecutionRunner(repository, UnifiedExecutionGraph(None, model, 500))
         finished = asyncio.Event()
 
         async def execute(execution_id: str) -> None:
-            await runner.run(execution_id)
+            await runner.run_execution(execution_id)
             finished.set()
 
         trigger = InProcessExecutionTrigger(

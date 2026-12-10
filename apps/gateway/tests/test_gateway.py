@@ -128,12 +128,23 @@ def test_file_ownership_and_limits(tmp_path):
         file_id = client.post(
             "/api/files", files={"file": ("a.csv", b"id\n1\n")}
         ).json()["file_id"]
-        assert (
-            client.post(
-                "/api/files", files={"file": ("large.csv", b"x" * (256 * 1024 + 1))}
-            ).status_code
-            == 413
+        # 阶段 C 开放 64 MiB 大文件：超过旧 256 KiB 的文件（如 512 KiB）现应上传成功
+        medium_up = client.post(
+            "/api/files", files={"file": ("medium.csv", b"x" * (512 * 1024))}
         )
+        assert medium_up.status_code == 201
+        assert medium_up.json()["size_bytes"] == 512 * 1024
+        # 超出当前配置上限时仍拦截返回 413 file_too_large
+        prev_limit = getattr(client.app.state, "max_upload_bytes", 64 * 1024 * 1024)
+        client.app.state.max_upload_bytes = 1024
+        try:
+            too_large = client.post(
+                "/api/files", files={"file": ("too_big.csv", b"x" * 1025)}
+            )
+            assert too_large.status_code == 413
+            assert too_large.json()["detail"] == "file_too_large"
+        finally:
+            client.app.state.max_upload_bytes = prev_limit
         json_up = client.post(
             "/api/files", files={"file": ("notes.json", b'{"ok": true}')}
         )
@@ -231,3 +242,80 @@ def test_skill_and_group_proxy_forwards_query_headers_and_identity(tmp_path, mon
         assert grp.status_code == 200
         assert grp.json() == [{"group_id": "g1", "name": "核心组"}]
         assert captured["url"] == "http://skill-hub.local:8012/groups/my?keyword=ai"
+
+
+def test_session_message_accepts_phase_c_params_and_syncs_paused_to_ended(tmp_path):
+    """Gateway 入口接受 dependencies/authorized_tools/skills 透传，并支持 paused 状态同步到 ended。"""
+    import json
+    import httpx
+    from adapters.worker_http import HttpWorkerClient
+
+    posted_bodies = []
+    poll_count = 0
+
+    def handle(request):
+        nonlocal poll_count
+        if request.url.path == "/openapi.json":
+            return httpx.Response(200, json={"paths": {"/v1/executions": {}, "/v1/files": {}}})
+        if request.method == "POST" and request.url.path == "/v1/executions":
+            posted_bodies.append(json.loads(request.content))
+            return httpx.Response(202, json={"execution_id": "exec-p1", "state": "running", "replayed": False})
+        if request.method == "GET" and request.url.path == "/v1/executions/exec-p1":
+            poll_count += 1
+            if poll_count == 1:
+                return httpx.Response(
+                    200,
+                    json={
+                        "execution_id": "exec-p1",
+                        "state": "paused",
+                        "outcome": None,
+                        "progress": {"used_model_steps": 1, "max_model_steps": 4},
+                        "final_answer": None,
+                        "failure_reason": None,
+                        "pause_reason": "缺少外部工具权限：web_read",
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "execution_id": "exec-p1",
+                    "state": "ended",
+                    "outcome": "incomplete",
+                    "progress": {"used_model_steps": 4, "max_model_steps": 4},
+                    "final_answer": None,
+                    "failure_reason": "预算用尽，保留阶段分片",
+                },
+            )
+        raise AssertionError(f"unexpected {request.method} {request.url}")
+
+    cfg = settings(tmp_path)
+    app = create_app(cfg)
+    worker_client = HttpWorkerClient("http://worker", transport=httpx.MockTransport(handle))
+
+    with TestClient(app) as client:
+        app.state.worker = worker_client
+        app.state.service.worker = worker_client
+        login(client, "alice")
+        sid = client.post("/api/sessions", json={"title": "阶段C参数"}).json()["session_id"]
+        sub = client.post(
+            f"/api/sessions/{sid}/messages",
+            json={
+                "request_id": "req-phase-c",
+                "goal": "联网查证并接力",
+                "dependencies": ["exec-prev-1"],
+                "authorized_tools": ["web_search"],
+                "skills": [{"skill_id": "skill-a", "version": "1.0.0"}],
+            },
+        )
+        assert sub.status_code == 202
+        assert posted_bodies[0]["dependencies"] == ["exec-prev-1"]
+        assert posted_bodies[0]["authorized_tools"] == ["web_search"]
+        assert posted_bodies[0]["skills"] == [{"skill_id": "skill-a", "version": "1.0.0"}]
+
+        paused = client.get("/api/executions/exec-p1").json()
+        assert paused["state"] == "paused"
+        assert paused["pause_reason"] == "缺少外部工具权限：web_read"
+
+        ended = client.get("/api/executions/exec-p1").json()
+        assert ended["state"] == "ended"
+        assert ended["outcome"] == "incomplete"

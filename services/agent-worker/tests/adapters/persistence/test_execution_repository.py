@@ -476,6 +476,6 @@ def test_schema_migration_renames_legacy_lease_until_to_lease_expires_at(tmp_pat
             ))
             latest_version = connection.scalar(text("SELECT MAX(version) FROM sys_schema_migrations"))
         assert migrated_value == 123.0
-        assert latest_version == 11
+        assert latest_version == 12
     finally:
         repository.close()

@@ -1,6 +1,7 @@
 """经公开 HTTP 契约访问 Worker，禁用宿主代理继承。"""
 
 import mimetypes
+from typing import BinaryIO
 
 import httpx
 from ports.worker import Download, WorkerError
@@ -73,14 +74,15 @@ class HttpWorkerClient:
             }
 
     async def create(self, user_id: str, body: dict) -> dict:
-        """无附件时仅发送 A1 字段。"""
+        """无扩展字段时仅发基础三字段；存在附件或阶段 C 参数时按需透传给 Worker。"""
         payload = {
             key: body[key]
             for key in ("request_id", "goal", "system_prompt")
             if key in body
         }
-        if body.get("input_file_ids"):
-            payload["input_file_ids"] = body["input_file_ids"]
+        for key in ("input_file_ids", "dependencies", "authorized_tools", "skills"):
+            if body.get(key):
+                payload[key] = body[key]
         return await self.request("POST", "/v1/executions", user_id, json=payload)
 
     async def get(self, user_id: str, execution_id: str) -> dict:
@@ -90,10 +92,13 @@ class HttpWorkerClient:
             **result,
             "artifacts": result.get("artifacts") or [],
             "verification": result.get("verification"),
+            "pause_reason": result.get("pause_reason"),
+            "authorized_tools": result.get("authorized_tools") or [],
+            "skills": result.get("skills") or [],
         }
 
-    async def upload(self, user_id: str, filename: str, data: bytes) -> dict:
-        """A1 未提供文件能力时返回明确状态。"""
+    async def upload(self, user_id: str, filename: str, data: bytes | BinaryIO) -> dict:
+        """A1 未提供文件能力时返回明确状态，支持流式 Multipart 转发最大 64 MiB 文件。"""
         status = await self.status()
         if not status["capabilities"]["files"]:
             raise WorkerError(
@@ -103,12 +108,15 @@ class HttpWorkerClient:
                 else "worker_unreachable",
             )
         guessed_type, _ = mimetypes.guess_type(filename)
+        if not isinstance(data, (bytes, bytearray)) and hasattr(data, "seek"):
+            data.seek(0)
         try:
             return await self.request(
                 "POST",
                 "/v1/files",
                 user_id,
                 files={"file": (filename, data, guessed_type or "application/octet-stream")},
+                timeout=120,
             )
         except WorkerError as error:
             if error.status in {404, 405, 501}:

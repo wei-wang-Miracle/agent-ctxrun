@@ -54,9 +54,10 @@ class WorkerConfig(_StrictModel):
 
 
 class BudgetConfig(_StrictModel):
-    """承载创建时使用的模型步数与输出长度上限。"""
+    """承载创建时使用的模型步数、输入字符窗口与输出长度上限。"""
     max_model_steps: Annotated[int, Field(ge=1)] = 8
     max_output_tokens: Annotated[int, Field(ge=1)] = 16000
+    max_input_chars: Annotated[int, Field(ge=256)] = 120000
 
 
 class DatabaseConfig(_StrictModel):
@@ -95,16 +96,44 @@ class ModelConfig(_StrictModel):
         return self
 
 
+class SandboxConfig(_StrictModel):
+    """描述与对象存储解耦的隔离沙箱配置，按需用于内置工具与完整 Skill 执行。"""
+
+    enabled: bool = True
+    provider: Literal["local", "docker"] = "docker"
+    image: str = "python:3.12-slim"
+
+
 class FileConfig(_StrictModel):
     sandbox: Literal["local", "docker"] = "docker"
     image: str = "python:3.12-slim"
     endpoint: str
     bucket: str
     secure: bool = True
+    max_input_bytes: Annotated[int, Field(ge=1024)] = 64 * 1024 * 1024
     access_key_env: str
     secret_key_env: str
     access_key: SecretStr
     secret_key: SecretStr
+
+
+class SkillHubConfig(_StrictModel):
+    """描述 C2 Skill Hub 服务的连接地址与服务令牌环境变量指针。"""
+
+    base_url: str
+    token_env: str
+    token: SecretStr
+    timeout_seconds: Annotated[float, Field(gt=0)] = 10.0
+
+
+class ExternalToolsConfig(_StrictModel):
+    """描述 C2 标准部署下的受控外部 HTTP 工具传输参数。"""
+
+    enabled: bool = False
+    timeout_seconds: Annotated[float, Field(gt=0)] = 10.0
+    max_transient_retries: Annotated[int, Field(ge=0, le=5)] = 2
+    search_endpoint: str | None = None
+    status_endpoint: str | None = None
 
 
 class WorkerSettings(_StrictModel):
@@ -113,8 +142,18 @@ class WorkerSettings(_StrictModel):
     worker: WorkerConfig
     database: DatabaseConfig
     model: ModelConfig
+    sandbox: SandboxConfig | None = None
     files: FileConfig | None = None
+    skill_hub: SkillHubConfig | None = None
+    external_tools: ExternalToolsConfig | None = None
     budget: BudgetConfig = Field(default_factory=BudgetConfig)
+
+    @model_validator(mode="after")
+    def validate_sandbox_and_files(self) -> WorkerSettings:
+        """启用了 MinIO 文件能力时，禁止通过 `sandbox.enabled=false` 显式关闭隔离沙箱。"""
+        if self.files is not None and self.sandbox is not None and not self.sandbox.enabled:
+            raise ValueError("已启用 files 时必须保持隔离沙箱可用（sandbox.enabled 不能为 false）")
+        return self
 
 
 def load_config(path: str | Path, *, environ: dict[str, str] | None = None) -> WorkerSettings:
@@ -164,6 +203,13 @@ def load_config(path: str | Path, *, environ: dict[str, str] | None = None) -> W
         if "access_key" in files or "secret_key" in files:
             raise ConfigError("对象存储凭据必须使用 *_env 引用")
         credentials.extend([(files, "access_key_env", "access_key"), (files, "secret_key_env", "secret_key")])
+    skill_hub = raw.get("skill_hub")
+    if skill_hub is not None:
+        if not isinstance(skill_hub, dict):
+            raise ConfigError("skill_hub 必须是映射")
+        if "token" in skill_hub:
+            raise ConfigError("Skill Hub 令牌必须使用 token_env 引用")
+        credentials.append((skill_hub, "token_env", "token"))
     values = os.environ if environ is None else environ
     for section, variable_field, secret_field in credentials:
         variable_name = section.get(variable_field)

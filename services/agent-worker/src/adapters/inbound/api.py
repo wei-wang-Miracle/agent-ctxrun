@@ -17,9 +17,18 @@ from application.ports.trigger import ExecutionTriggerPort
 from core.execution import ExecutionTerminalError, RequestConflictError
 
 
+class SkillRefBody(BaseModel):
+    """创建执行时开放并请求锁定的 Skill 引用 DTO。"""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    skill_id: str = Field(min_length=1, max_length=128)
+    version: str | None = Field(default=None, min_length=1, max_length=32)
+
+
 class CreateExecutionBody(BaseModel):
     """
-    功能：纯文本执行创建请求 DTO。
+    功能：执行创建请求 DTO（兼容纯文本、文件、依赖接力与 Skill/权限授权）。
     作用：校验入站字段类型、长度与非空白约束，拒绝未知扩展字段。
     """
 
@@ -29,6 +38,9 @@ class CreateExecutionBody(BaseModel):
     goal: str = Field(min_length=1)
     system_prompt: str | None = None
     input_file_ids: list[str] = Field(default_factory=list, max_length=8)
+    dependencies: list[str] = Field(default_factory=list, max_length=16)
+    authorized_tools: list[str] = Field(default_factory=list, max_length=16)
+    skills: list[SkillRefBody] = Field(default_factory=list, max_length=8)
 
     @field_validator("request_id", "goal")
     @classmethod
@@ -48,7 +60,7 @@ class CreateExecutionBody(BaseModel):
 class ControlBody(BaseModel):
     """
     功能：运行中执行控制指令请求 DTO。
-    作用：校验控制动作、`request_id` 非空白以及补充/纠偏文本的存在性约束。
+    作用：校验控制动作、`request_id` 非空白、补充/纠偏文本的存在性约束，以及可选的授权与附件更新。
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -56,6 +68,10 @@ class ControlBody(BaseModel):
     request_id: str = Field(min_length=1, max_length=255, pattern=r"\S")
     action: ControlAction
     text: str | None = Field(default=None, max_length=65536, pattern=r"\S")
+    grant_tools: list[str] = Field(default_factory=list, max_length=16)
+    revoke_tools: list[str] = Field(default_factory=list, max_length=16)
+    file_ids: list[str] = Field(default_factory=list, max_length=8)
+    skill_version_overrides: dict[str, str] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def validate_action_text(self):
@@ -83,6 +99,9 @@ class ExecutionResponse(BaseModel):
     failure_reason: str | None
     artifacts: list[dict] = Field(default_factory=list)
     verification: dict | None = None
+    pause_reason: str | None = None
+    authorized_tools: list[str] = Field(default_factory=list)
+    skills: list[dict[str, str]] = Field(default_factory=list)
 
 
 def create_app(control: ExecutionControl, *, trigger: ExecutionTriggerPort) -> FastAPI:
@@ -151,6 +170,9 @@ def create_app(control: ExecutionControl, *, trigger: ExecutionTriggerPort) -> F
                 system_prompt=body.system_prompt,
                 file_inputs=file_inputs,
                 file_rule=file_rule,
+                dependencies=tuple(body.dependencies),
+                authorized_tools=tuple(body.authorized_tools),
+                skills=tuple(item.model_dump(exclude_none=True) for item in body.skills),
             )
         except RequestConflictError as error:
             raise HTTPException(status_code=409, detail=str(error)) from None
@@ -185,6 +207,9 @@ def create_app(control: ExecutionControl, *, trigger: ExecutionTriggerPort) -> F
             },
             final_answer=execution.final_answer,
             failure_reason=execution.failure_reason,
+            pause_reason=execution.pause_reason,
+            authorized_tools=list(execution.authorized_tools),
+            skills=[dict(item) for item in execution.skill_bindings],
         )
 
     @app.post("/v1/executions/{execution_id}/controls", status_code=202)
@@ -195,9 +220,25 @@ def create_app(control: ExecutionControl, *, trigger: ExecutionTriggerPort) -> F
     ) -> ControlReceipt:
         """按用户归属受理控制指令（暂停、恢复、取消、补充或纠偏），冲突或终态映射为 HTTP 409。"""
         user_id = _require_user_id(x_user_id)
+        file_inputs = ()
+        if body.file_ids:
+            resolver = getattr(app.state, "resolve_files", None)
+            if resolver is None:
+                raise HTTPException(501, "当前 Worker 未启用文件能力")
+            file_inputs, _ = await resolver(user_id, body.file_ids, "")
         try:
             receipt = await control.accept_control(
-                ControlCommand(execution_id, user_id, body.request_id, body.action, body.text)
+                ControlCommand(
+                    execution_id,
+                    user_id,
+                    body.request_id,
+                    body.action,
+                    body.text,
+                    grant_tools=tuple(body.grant_tools),
+                    revoke_tools=tuple(body.revoke_tools),
+                    file_inputs=file_inputs,
+                    skill_version_overrides=tuple(body.skill_version_overrides.items()),
+                )
             )
         except (ExecutionTerminalError, RequestConflictError) as error:
             raise HTTPException(409, str(error)) from None

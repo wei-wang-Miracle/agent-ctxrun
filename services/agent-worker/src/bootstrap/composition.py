@@ -1,87 +1,128 @@
 """
 模块定位：bootstrap 层 —— 环境初始化与依赖组装根（Composition Root）。
 核心职责：读取 `config.py` 产出的已校验 `WorkerSettings`，一次性把“数据库账本、模型客户端、
-          并发与预算限制、可选文件沙箱/MinIO 流水线、HTTP 路由”全部接上线，返回可运行的 FastAPI 应用。
+          Skill Hub / 外部工具、可选 MinIO 与沙箱工厂、统一执行循环与 HTTP 路由”全部接上线，
+          返回可运行的 FastAPI 应用。
 设计边界：只负责组件选择、资源初始化和生命周期注入，不承载 `core/` 状态裁决规则；
-          所有配置在启动时静态注入，不支持运行期热更新（修改配置后须重启重新组装）。
+          无论是否配置 `files`，统一使用 `AgentExecutionRunner` + `UnifiedExecutionGraph` 唯一执行循环。
 """
 
 from fastapi.responses import JSONResponse
 
-from adapters.graph.chat_graph import ChatExecutionGraph
+from adapters.graph.unified_graph import UnifiedExecutionGraph
 from adapters.inbound.api import create_app
 from adapters.models.factory import create_model_adapter
 from adapters.persistence.execution_repository import SqlAlchemyExecutionRepository
 from adapters.runtime.in_process_trigger import InProcessExecutionTrigger
-from application.ports.model import ModelPort
+from application.agent_execution import AgentExecutionRunner
 from application.control import ExecutionControl
-from application.execution import ExecutionRunner
-from bootstrap.config import WorkerSettings
+from application.ports.external_tools import ExternalToolsPort
+from application.ports.model import ModelPort
+from application.ports.skill_registry import SkillRegistryPort
+from bootstrap.config import SandboxConfig, WorkerSettings
 
 
 def create_application(
-    settings: WorkerSettings, *, model_adapter: ModelPort | None = None
+    settings: WorkerSettings,
+    *,
+    model_adapter: ModelPort | None = None,
+    skill_registry: SkillRegistryPort | None = None,
+    external_tools: ExternalToolsPort | None = None,
 ):
     """
     功能：根据已校验配置初始化所有运行环境、约束限制与 HTTP 服务实例。
     作用：
         1. 充当整个 Worker 的依赖注入总装配入口；
-        2. 在服务开始监听端口前完成数据库建表/版本检查，避免带病启动；
-        3. 根据 `settings.files` 是否配置，动态决定是否开启沙箱、MinIO 与文件上传/下载接口；
-        4. 通过 `model_adapter` 可选参数允许场景测试注入模型替身，同时复用其余全部真实组件。
-    参数：
-        settings: 由 `load_config` 解析并校验通过的配置对象。
-        model_adapter: 可选的模型端口替身（仅测试或自定义挂载时传入；为 None 时按配置构造真实客户端）。
-    返回：
-        FastAPI：已完成路由挂载、状态绑定与生命周期钩子配置的 ASGI 应用实例。
+        2. 无论是否启用 `files`，统一经 `AgentExecutionRunner` + `UnifiedExecutionGraph` 执行；
+        3. 根据 `settings.files` 动态决定是否启用沙箱工具、MinIO 对象存储与 `/v1/files` 接口；
+        4. 按 `settings.skill_hub` 与 `settings.external_tools` 在全配置组合下装配扩展能力。
     """
     # 第一步：组装业务数据库仓储，启动时建表并检查版本。
-    # 原因：数据库是唯一权威账本，若连接失败或库版本高于当前 Worker，必须在接流量前立即失败退出。
     repository = SqlAlchemyExecutionRepository.from_dsn(
         settings.database.dsn.get_secret_value()
     )
-
-    # 第二步：初始化纯文本对话执行链（模型客户端 → LangGraph 单轮图 → 用例执行器）。
     model = model_adapter or create_model_adapter(settings.model)
-    graph = ChatExecutionGraph(
-        model, max_output_tokens=settings.budget.max_output_tokens
-    )
-    runner = ExecutionRunner(repository, graph)
-    run = runner.run
 
-    # 第三步：按 `settings.files` 开关决定是否初始化文件能力（MinIO 对象存储 + 隔离沙箱 + 独立核验执行器）。
-    # 说明：未配置 `files` 时保持 A1 纯对话能力，不注册 `/v1/files` 路由，Gateway 探测后会自动禁用前端上传。
+    # 第二步：按 `settings.skill_hub` 配置或测试注入，初始化 C2 Skill Hub 客户端。
+    resolved_skill_registry = skill_registry
+    if resolved_skill_registry is None and settings.skill_hub is not None:
+        from adapters.skills.skill_hub_client import HttpSkillHubClient
+
+        resolved_skill_registry = HttpSkillHubClient(
+            base_url=settings.skill_hub.base_url,
+            service_token=settings.skill_hub.token.get_secret_value(),
+            timeout_seconds=settings.skill_hub.timeout_seconds,
+        )
+
+    # 第三步：按 `settings.external_tools` 或测试注入，初始化受权限门禁保护的 C2 外部工具适配器。
+    resolved_external_tools = external_tools
+    if (
+        resolved_external_tools is None
+        and settings.external_tools is not None
+        and settings.external_tools.enabled
+    ):
+        from adapters.tools.external_tools import BoundedExternalToolsAdapter, HttpExternalToolsTransport
+
+        ext_cfg = settings.external_tools
+        transport = HttpExternalToolsTransport(
+            timeout_seconds=ext_cfg.timeout_seconds,
+            search_endpoint=ext_cfg.search_endpoint,
+            status_endpoint=ext_cfg.status_endpoint,
+        )
+        resolved_external_tools = BoundedExternalToolsAdapter(
+            executor=transport.execute,
+            status_checker=transport.check_operation,
+            max_transient_retries=ext_cfg.max_transient_retries,
+        )
+
+    # 第四步：将隔离沙箱（Sandbox）与 MinIO 对象存储（files）解耦组装；
+    # 即使未配置 `files`，只要显式配置了 `sandbox` 或启用了 Skill 注册表，也必须装配沙箱以保证授权 Skill 完整可执行。
+    store = None
     if settings.files:
-        from adapters.graph.file_graph import FileExecutionGraph
-        from application.file_execution import FileExecutionRunner
         from adapters.inbound.files import install_files
         from adapters.objects.minio_store import MinioFiles
+
+        store = MinioFiles(settings.files, repository.protect_object_upload)
+
+    if settings.sandbox is not None:
+        resolved_sandbox = settings.sandbox if settings.sandbox.enabled else None
+    elif settings.files is not None:
+        resolved_sandbox = SandboxConfig(provider=settings.files.sandbox, image=settings.files.image)
+    elif resolved_skill_registry is not None:
+        resolved_sandbox = SandboxConfig()
+    else:
+        resolved_sandbox = None
+
+    session_factory = None
+    if resolved_sandbox is not None:
         from adapters.sandbox.session import SandboxSession
 
-        files = settings.files
-        store = MinioFiles(files, repository.protect_object_upload)
-        file_graph = FileExecutionGraph(
-            lambda inputs: SandboxSession(files.sandbox, inputs, files.image),
-            model,
-            settings.budget.max_output_tokens,
+        session_factory = (
+            lambda inputs, *, skill_files=None: SandboxSession(
+                resolved_sandbox.provider,
+                inputs,
+                resolved_sandbox.image,
+                skill_files=skill_files,
+            )
         )
-        file_runner = FileExecutionRunner(repository, store, file_graph)
 
-        async def run(execution_id):
-            """根据是否存在文件作业记录，将后台执行分发给纯对话执行器或沙箱文件执行器。"""
-            job = await repository.file_job(execution_id)
-            if job is None:
-                await runner.run(execution_id)
-            else:
-                async def execute_file(execution):
-                    await file_runner.run(execution, job[0], explicit_rule=job[2])
+    unified_graph = UnifiedExecutionGraph(
+        session_factory,
+        model,
+        settings.budget.max_output_tokens,
+        max_input_chars=settings.budget.max_input_chars,
+    )
+    runner = AgentExecutionRunner(
+        repository,
+        unified_graph,
+        store=store,
+        skill_registry=resolved_skill_registry,
+        external_tools=resolved_external_tools,
+    )
 
-                await runner.run_with_lease(execution_id, execute_file)
-
-    # 第四步：装配进程内并发限制（max_concurrent_executions）与任务步数预算上限（max_model_steps）。
-    # 注意：max_model_steps 在创建执行时写入数据库账本，因此调整预算重启后仅对新任务生效。
+    # 第五步：装配进程内并发限制（max_concurrent_executions）与步数预算上限（max_model_steps）。
     trigger = InProcessExecutionTrigger(
-        run,
+        runner.run_execution,
         max_concurrent=settings.worker.max_concurrent_executions,
         list_claimable=repository.list_claimable_executions,
     )
@@ -89,9 +130,10 @@ def create_application(
         repository,
         trigger,
         max_model_steps=settings.budget.max_model_steps,
+        skill_registry=resolved_skill_registry,
     )
 
-    # 第五步：创建 FastAPI 应用，按需挂载文件路由，并把资源句柄挂到 app.state 供停机 lifespan 统一释放。
+    # 第六步：创建 FastAPI 应用，按需挂载文件路由，并把资源句柄挂到 app.state 供停机 lifespan 统一释放。
     app = create_app(control, trigger=trigger)
     if settings.database.sqlite_user_id is not None:
         owner = settings.database.sqlite_user_id
@@ -104,24 +146,26 @@ def create_application(
                 return JSONResponse({"detail": "资源不存在"}, status_code=404)
             return await call_next(request)
 
-    if settings.files:
-        install_files(app, control, repository, store)
+    if settings.files and store is not None:
+        install_files(app, control, repository, store, max_input_bytes=settings.files.max_input_bytes)
     app.state.repository = repository
     app.state.model_adapter = model
     return app
 
 
 def collect_objects_offline(settings) -> int:
-    """使用 Worker 的数据库和 Bucket，在维护停写窗口回收对象。"""
+    """运行 MinIO 对账回收：扫描数据库未终结或终态仍引用的对象，清理已过期孤立文件。"""
+    if not settings.files:
+        return 0
+    import asyncio
     from adapters.objects.minio_store import MinioFiles
 
-    if settings.files is None:
-        raise ValueError("对象回收需要配置 files")
     repository = SqlAlchemyExecutionRepository.from_dsn(
         settings.database.dsn.get_secret_value()
     )
+    store = MinioFiles(settings.files)
     try:
-        repository.start()
-        return repository.collect_unreferenced_objects(MinioFiles(settings.files))
+        references = repository.list_referenced_object_keys()
+        return asyncio.run(store.collect_garbage(references))
     finally:
         repository.close()

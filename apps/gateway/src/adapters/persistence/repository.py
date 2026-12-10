@@ -357,7 +357,7 @@ class SessionRepository:
                 .where(
                     executions.c.execution_id == execution_id,
                     executions.c.user_id == user_id,
-                    executions.c.state == "running",
+                    executions.c.state != "ended",
                 )
                 .values(
                     state=result["state"],

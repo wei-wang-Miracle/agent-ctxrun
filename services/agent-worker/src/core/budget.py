@@ -6,8 +6,8 @@
        严格保证“最后一步恰好用完额度且必做检查全部通过时，仍判为 `complete`”，
        而“步数耗尽或超限且未完成验收时，按 `failed` 退出”（A 阶段口径）。
 设计边界：
-    本模块只做纯整数与布尔逻辑判定，不读取配置 YAML、不访问模型或数据库，
-    也不包含 C1 阶段才引入的 `incomplete` 跨执行续跑分支。
+    本模块只做纯整数与布尔逻辑判定，不读取配置 YAML、不访问模型或数据库；
+    支持通过 `allow_incomplete` 区分“不可恢复失败（`failed`）”与“现场可接续的预算用尽（`incomplete`）”。
 """
 
 from __future__ import annotations
@@ -123,6 +123,7 @@ def evaluate_step_budget_exit(
     *,
     is_work_done: bool,
     completion_decision: CompletionDecision,
+    allow_incomplete: bool = False,
 ) -> BudgetExitDecision:
     """
     功能：在单步完成后，联合必做检查门禁与步数预算裁决执行出口。
@@ -172,17 +173,19 @@ def evaluate_step_budget_exit(
             ),
         )
 
-    # 第三步：未达到完成条件且预算已耗尽（used == max），已没有额度继续推进或退回修补，A 阶段按失败退出。
+    # 第三步：未达到完成条件且预算已耗尽（used == max）；若现场可由后续任务接力则判 incomplete，否则判 failed。
     if usage.used_model_steps == policy.max_model_steps:
         failure_detail = "任务尚未完成" if not is_work_done else f"必做检查未通过（{completion_decision.reason}）"
+        exhausted_outcome = ExecutionOutcome.INCOMPLETE if allow_incomplete else ExecutionOutcome.FAILED
+        suffix = "现场已保存可供接力续跑，按 incomplete 退出" if allow_incomplete else "按失败退出"
         return BudgetExitDecision(
             status=BudgetExitStatus.ENDED,
-            outcome=ExecutionOutcome.FAILED,
+            outcome=exhausted_outcome,
             remaining_steps=0,
             is_budget_exhausted=True,
             reason=(
                 f"模型步数已用尽（used={usage.used_model_steps}, max={policy.max_model_steps}）"
-                f"且{failure_detail}，按失败退出"
+                f"且{failure_detail}，{suffix}"
             ),
         )
 

@@ -1,27 +1,62 @@
 import { describe, expect, it } from "vitest";
 import {
+  executionDisplay,
   mergePendingFile,
   pollUntilEnded,
   requestId,
+  sessionDotClass,
   workspaceKey,
 } from "../src/state/execution";
 import type { Execution, InputFile } from "../src/api/client";
 
-const execution = (state: "running" | "ended") =>
-  ({ execution_id: "e", state }) as Execution;
+const execution = (state: Execution["state"], outcome: Execution["outcome"] = null) =>
+  ({ execution_id: "e", state, outcome }) as Execution;
 
 describe("执行状态", () => {
-  it("轮询到终态即收敛", async () => {
+  it("轮询经过 paused 并到终态才收敛", async () => {
     let reads = 0;
     const seen: string[] = [];
     await pollUntilEnded(
-      async () => [execution(++reads === 1 ? "running" : "ended")],
+      async () => [
+        execution(++reads === 1 ? "running" : reads === 2 ? "paused" : "ended", reads >= 3 ? "complete" : null),
+      ],
       (rows) => seen.push(rows[0].state),
       new AbortController().signal,
       async () => {},
     );
-    expect(seen).toEqual(["running", "ended"]);
-    expect(reads).toBe(2);
+    expect(seen).toEqual(["running", "paused", "ended"]);
+    expect(reads).toBe(3);
+  });
+
+  it("准确区分 paused/incomplete/canceled/failed/complete 文案与圆点，不误标为已完成", () => {
+    expect(executionDisplay(execution("paused", null))).toEqual({
+      label: "已暂停",
+      badge: "PAUSED",
+      tone: "paused",
+    });
+    expect(executionDisplay(execution("ended", "incomplete"))).toEqual({
+      label: "阶段未完",
+      badge: "INCOMPLETE",
+      tone: "paused",
+    });
+    expect(executionDisplay(execution("ended", "canceled"))).toEqual({
+      label: "已取消",
+      badge: "CANCELED",
+      tone: "failed",
+    });
+    expect(executionDisplay(execution("ended", "failed"))).toEqual({
+      label: "已拦截",
+      badge: "FAILED",
+      tone: "failed",
+    });
+    expect(executionDisplay(execution("ended", "complete"))).toEqual({
+      label: "已完成",
+      badge: "COMPLETE",
+      tone: "complete",
+    });
+    expect(sessionDotClass({ state: "paused", outcome: null })).toBe("mini-dot paused");
+    expect(sessionDotClass({ state: "ended", outcome: "incomplete" })).toBe("mini-dot paused");
+    expect(sessionDotClass({ state: "ended", outcome: "canceled" })).toBe("mini-dot failed");
   });
   it("用户切换后取消的请求不会发布过期结果", async () => {
     const controller = new AbortController();

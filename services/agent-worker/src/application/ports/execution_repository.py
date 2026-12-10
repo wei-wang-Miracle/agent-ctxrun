@@ -7,7 +7,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Protocol
 
@@ -50,6 +50,10 @@ class ControlCommand:
     request_id: str
     action: ControlAction
     text: str | None = None
+    grant_tools: tuple[str, ...] = ()
+    revoke_tools: tuple[str, ...] = ()
+    file_inputs: tuple[dict[str, str], ...] = ()
+    skill_version_overrides: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,6 +86,10 @@ class ExecutionSnapshot:
     final_answer: str | None = None
     failure_reason: str | None = None
     pending_control: ControlAction | None = None
+    dependencies: tuple[str, ...] = ()
+    authorized_tools: tuple[str, ...] = ()
+    skill_bindings: tuple[dict[str, str], ...] = ()
+    pause_reason: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,6 +108,9 @@ class CreateExecutionCommand:
     system_prompt: str | None = None
     file_inputs: tuple[dict[str, str], ...] = ()
     file_rule: str | None = None
+    dependencies: tuple[str, ...] = ()
+    authorized_tools: tuple[str, ...] = ()
+    skill_bindings: tuple[dict[str, str], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -251,4 +262,32 @@ class ExecutionRepositoryPort(Protocol):
         返回：
             CommitOutcome：明确返回提交成功、代次失效、意图被抢先或已结束。
         """
+        ...
+
+    async def pause_execution(
+        self,
+        *,
+        execution_id: str,
+        expected_epoch: int,
+        expected_intent_version: int,
+        used_model_steps: int,
+        reason: str,
+    ) -> CommitOutcome:
+        """当缺少权限或锁定 Skill 不可用时，原子将运行中执行推入 `paused` 并记录阻断原因。"""
+        ...
+
+    async def resolve_dependencies(
+        self,
+        user_id: str,
+        dependency_ids: tuple[str, ...],
+    ) -> list[ExecutionSnapshot]:
+        """创建执行前在短事务内校验全部依赖：存在、归属当前用户且已进入 `ended`，否则统一拒绝。"""
+        ...
+
+    async def save_batch_shard(self, shard: dict) -> None:
+        """登记单批确认产出的不可变分片对象引用、覆盖范围与校验摘要，供冷恢复直接复用。"""
+        ...
+
+    async def list_batch_shards(self, execution_id: str) -> list[dict]:
+        """按批次序号读取某次执行已持久化的全部新增分片记录。"""
         ...
