@@ -14,6 +14,12 @@ version: 1
 worker:
   # 单 Worker 进程允许同时并发推进的最大执行数（正整数 >= 1，默认 2）
   max_concurrent_executions: 2
+  # 意图判定、接力与控制收尾使用的协调并发槽（默认 max(4, max_concurrent_executions * 2)）
+  max_concurrent_coordinations: 4
+  # 用户介入或控制到达后等待当前工具动作自然收束的秒数（正数，默认 10）
+  drain_timeout_seconds: 10.0
+  # 自然语言意图判定模型调用的超时秒数（正数，默认 15）
+  intent_timeout_seconds: 15.0
 
 # 【必填】业务账本数据库配置（Worker 唯一权威状态源）
 database:
@@ -81,6 +87,10 @@ budget:
 #   secure: false
 #   # 单文件上传大小上限（字节，默认 64 MiB = 67108864）
 #   max_input_bytes: 67108864
+#   # 介入安全停点时工作区 tar.gz 归档上限（字节，默认 64 MiB）
+#   max_workspace_archive_bytes: 67108864
+#   # 单个阶段文件可登记上限（字节，默认 16 MiB）
+#   max_stage_artifact_bytes: 16777216
 #   # 指向 MinIO Access Key 与 Secret Key 的环境变量名
 #   access_key_env: MINIO_ACCESS_KEY
 #   secret_key_env: MINIO_SECRET_KEY

@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
+import json
 from pathlib import Path
 from threading import Lock
 from typing import Any, BinaryIO
@@ -29,6 +30,7 @@ from application.ports.execution_repository import (
     CreateExecutionCommand,
     CreateExecutionResult,
     ExecutionSnapshot,
+    StageSnapshot,
 )
 from core.execution import (
     ExecutionOutcome,
@@ -45,16 +47,38 @@ class _Base(DeclarativeBase):
     """SQLAlchemy 元数据基类，仅用于登记适配器内部的数据库表结构。"""
 
 
-class _FileJob(_Base):
-    """保存执行任务引用的输入文件与已提交产物清单。"""
+class _ArtifactRow(_Base):
+    """统一保存执行正式交付产物与阶段产物元数据（1:N）。"""
 
-    __tablename__ = "exec_file_jobs"
-    __table_args__ = {"comment": "执行文件任务：保存输入文件标识和通过条件提交的产物清单。"}
+    __tablename__ = "exec_artifacts"
+    __table_args__ = {"comment": "执行产物账本：统一记录每次执行交付的主产物、辅助材料与阶段产物。"}
 
     execution_id: Mapped[str] = mapped_column(String(64), primary_key=True, comment="所属执行的稳定唯一标识。")
-    input_file_ids: Mapped[dict] = mapped_column(JSON, nullable=False, comment="本次执行的有序输入引用及核验规则。")
-    recovery_record: Mapped[dict | None] = mapped_column(JSON, nullable=True, comment="文件步骤阶段恢复记录，执行进入终态时清空。")
-    artifact_manifest: Mapped[dict | None] = mapped_column(JSON, nullable=True, comment="执行成功后正式提交的产物清单。")
+    artifact_id: Mapped[str] = mapped_column(String(64), primary_key=True, comment="该执行内的产物标识（如 result、artifact_1、stage_0）。")
+    snapshot_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True, comment="阶段产物所属快照标识；正式产物为空。")
+    artifact_kind: Mapped[str] = mapped_column(String(16), nullable=False, comment="产物阶段类型：final 或 stage。")
+    role: Mapped[str] = mapped_column(String(16), nullable=False, default="primary", server_default="primary", comment="展示角色：primary（主交付）或 supporting（辅助材料）。")
+    filename: Mapped[str] = mapped_column(String(255), nullable=False, comment="交付文件名。")
+    path: Mapped[str | None] = mapped_column(String(512), nullable=True, comment="沙箱工作区内的相对路径。")
+    content_type: Mapped[str] = mapped_column(String(128), nullable=False, default="application/octet-stream", comment="MIME 类型。")
+    size_bytes: Mapped[int] = mapped_column(Integer, nullable=False, comment="文件字节数。")
+    sha256: Mapped[str] = mapped_column(String(64), nullable=False, comment="内容 SHA-256 摘要。")
+    object_key: Mapped[str] = mapped_column(String(512), nullable=False, comment="MinIO 对象键。")
+    is_verified: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, comment="是否已通过服务侧独立核验。")
+    description: Mapped[str | None] = mapped_column(Text, nullable=True, comment="面向用户的简短产物说明。")
+    sort_order: Mapped[int] = mapped_column(Integer, nullable=False, default=0, comment="展示排序序号。")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, comment="产物登记时间。")
+
+
+class _CheckpointRow(_Base):
+    """保存执行运行期图状态快照与步骤恢复现场，终态清理。"""
+
+    __tablename__ = "exec_checkpoints"
+    __table_args__ = {"comment": "执行检查点表：统一保存可断点续跑的图状态快照与恢复记录。"}
+
+    execution_id: Mapped[str] = mapped_column(String(64), primary_key=True, comment="所属执行的唯一标识。")
+    graph_snapshot: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True, comment="图状态机最新检查点快照。")
+    recovery_record: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True, comment="文件步骤阶段恢复记录，进入非 incomplete 终态时清空。")
 
 
 class _UploadedFileRow(_Base):
@@ -98,9 +122,22 @@ class _ExecutionRow(_Base):
     lease_holder: Mapped[str | None] = mapped_column(String(64), comment="当前持有执行租约的 Worker 实例标识。")
     lease_expires_at: Mapped[float | None] = mapped_column(Float(53), comment="当前执行租约过期的数据库时间戳。")
     dependencies_json: Mapped[list[str] | None] = mapped_column(JSON, nullable=True, comment="创建时验证通过的前序依赖执行标识列表。")
+    context_execution_ids_json: Mapped[list[str] | None] = mapped_column(JSON, nullable=True, comment="调用方传入的有序关联前序执行列表。")
+    coordination_phase: Mapped[str] = mapped_column(String(32), nullable=False, default="none", server_default="none", comment="执行内部协调阶段。")
+    completion_scope: Mapped[str] = mapped_column(String(32), nullable=False, default="goal_delivery", server_default="goal_delivery", comment="本执行承诺完成的范围。")
+    superseded_by_execution_id: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="接棒收口本执行的后继执行标识。")
+    barrier_by_execution_id: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="当前暂时阻断本执行派发的后继执行标识。")
+    barrier_expires_at: Mapped[float | None] = mapped_column(Float(53), nullable=True, comment="可逆派发屏障到期时间。")
+    handover_command_json: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True, comment="前序执行在安全停点应执行的交接命令。")
+    source_snapshot_id: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="本执行实际绑定消费的来源阶段快照。")
+    latest_snapshot_id: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="本执行最近提交的阶段快照。")
+    cumulative_context_json: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True, comment="跨轮接力累计的目标、附件与待办上下文。")
     authorized_tools_json: Mapped[list[str] | None] = mapped_column(JSON, nullable=True, comment="当前仍然有效的外部工具授权清单。")
     skill_bindings_json: Mapped[list[dict[str, str]] | None] = mapped_column(JSON, nullable=True, comment="当前锁定版本与摘要的 Skill 绑定列表。")
     pause_reason: Mapped[str | None] = mapped_column(Text, nullable=True, comment="执行进入 paused 状态时向调用方说明的阻塞原因。")
+    input_files_json: Mapped[list[dict[str, str]] | None] = mapped_column(JSON(none_as_null=True), nullable=True, comment="本次执行的有序输入附件引用。")
+    verification_rule: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="本次执行绑定的专项核验规则。")
+    verification_json: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True, comment="服务侧独立核验证据与规则摘要。")
     intent_version: Mapped[int] = mapped_column(Integer, nullable=False, default=0, comment="当前有效要求版本。")
     used_model_steps: Mapped[int] = mapped_column(Integer, nullable=False, default=0, comment="已消耗模型步数。")
     max_model_steps: Mapped[int] = mapped_column(Integer, nullable=False, comment="创建时固定的最大模型步数预算。")
@@ -110,16 +147,6 @@ class _ExecutionRow(_Base):
     failure_reason: Mapped[str | None] = mapped_column(Text, comment="失败终态的安全原因摘要，不存模型异常原文。")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, comment="执行受理时间。")
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, comment="最近一次业务状态提交时间。")
-
-
-class _FileGraphCheckpoint(_Base):
-    """保存文件执行图在每一步结束后的可恢复状态快照。"""
-
-    __tablename__ = "exec_file_graph_checkpoints"
-    __table_args__ = {"comment": "文件图检查点表：保存可从断点续跑的图状态快照。"}
-
-    execution_id: Mapped[str] = mapped_column(String(64), primary_key=True, comment="所属执行的唯一标识。")
-    snapshot: Mapped[dict] = mapped_column(JSON, nullable=False, comment="文件图状态机最新检查点快照。")
 
 
 class _ToolActionRow(_Base):
@@ -176,6 +203,26 @@ class _BatchShardRow(_Base):
     size_bytes: Mapped[int] = mapped_column(Integer, nullable=False, comment="分片字节大小。")
     verified: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, comment="该分片是否已通过服务侧独立核验。")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, comment="分片登记时间。")
+
+
+class _StageSnapshotRow(_Base):
+    """保存可跨执行继承的不可变阶段现场与产物清单。"""
+
+    __tablename__ = "exec_stage_snapshots"
+    __table_args__ = {"comment": "阶段快照账本：保存工作区归档、阶段产物和现场进展摘要。"}
+
+    snapshot_id: Mapped[str] = mapped_column(String(64), primary_key=True, comment="阶段快照稳定唯一标识。")
+    execution_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True, comment="产出该快照的来源执行标识。")
+    epoch: Mapped[int] = mapped_column(Integer, nullable=False, comment="固化快照时的执行代次。")
+    intent_version: Mapped[int] = mapped_column(Integer, nullable=False, comment="固化快照时的要求版本。")
+    trigger_reason: Mapped[str] = mapped_column(String(32), nullable=False, comment="阶段快照固化原因。")
+    input_files_json: Mapped[list[dict]] = mapped_column(JSON, nullable=False, comment="继承及自有的原始输入附件清单。")
+    workspace_object_key: Mapped[str | None] = mapped_column(String(512), nullable=True, comment="工作区归档对象键。")
+    workspace_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="工作区归档 SHA-256。")
+    workspace_size_bytes: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="工作区归档字节数。")
+    stage_artifacts_json: Mapped[list[dict]] = mapped_column(JSON, nullable=False, comment="可独立展示和下载的阶段产物清单。")
+    progress_json: Mapped[dict] = mapped_column(JSON, nullable=False, comment="阶段进展、待办及不确定动作摘要。")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, comment="快照提交时间。")
 
 
 class _SchemaMigrationRow(_Base):
@@ -275,7 +322,7 @@ class SqlAlchemyExecutionRepository:
                 version = connection.scalar(
                     select(_SchemaMigrationRow.version).order_by(_SchemaMigrationRow.version.desc()).limit(1)
                 )
-                if version is not None and version > 12:
+                if version is not None and version > 14:
                     raise RuntimeError("数据库结构版本高于当前 Worker 支持版本")
                 if version is None:
                     _Base.metadata.create_all(connection, checkfirst=True)
@@ -286,7 +333,14 @@ class SqlAlchemyExecutionRepository:
                         )
                     )
                 if version is None or version < 2:
-                    _FileJob.__table__.create(connection, checkfirst=True)
+                    if version is not None:
+                        connection.execute(text(
+                            "CREATE TABLE IF NOT EXISTS exec_file_jobs ("
+                            "execution_id VARCHAR(64) PRIMARY KEY, "
+                            "input_file_ids JSON NOT NULL, "
+                            "recovery_record JSON, "
+                            "artifact_manifest JSON)"
+                        ))
                     connection.execute(
                         _SchemaMigrationRow.__table__.insert().values(
                             version=2, applied_at=datetime.now(timezone.utc),
@@ -341,7 +395,12 @@ class SqlAlchemyExecutionRepository:
                         )
                     )
                 if version is None or version < 9:
-                    _FileGraphCheckpoint.__table__.create(connection, checkfirst=True)
+                    if version is not None:
+                        connection.execute(text(
+                            "CREATE TABLE IF NOT EXISTS exec_file_graph_checkpoints ("
+                            "execution_id VARCHAR(64) PRIMARY KEY, "
+                            "snapshot JSON NOT NULL)"
+                        ))
                     connection.execute(_SchemaMigrationRow.__table__.insert().values(
                         version=9, applied_at=datetime.now(timezone.utc),
                     ))
@@ -386,6 +445,38 @@ class SqlAlchemyExecutionRepository:
                     connection.execute(_SchemaMigrationRow.__table__.insert().values(
                         version=12, applied_at=datetime.now(timezone.utc),
                     ))
+                if version is None or version < 13:
+                    # 用户消息介入与阶段接力结构升级。逐列检查使迁移可在部分完成后安全重试。
+                    if version is not None:
+                        db_inspector = inspect(connection)
+                        exec_cols = {col["name"] for col in db_inspector.get_columns("exec_executions")}
+                        intervention_columns = (
+                            ("context_execution_ids_json", "JSON"),
+                            ("coordination_phase", "VARCHAR(32) NOT NULL DEFAULT 'none'"),
+                            ("completion_scope", "VARCHAR(32) NOT NULL DEFAULT 'goal_delivery'"),
+                            ("superseded_by_execution_id", "VARCHAR(64)"),
+                            ("barrier_by_execution_id", "VARCHAR(64)"),
+                            ("barrier_expires_at", "FLOAT(53)"),
+                            ("handover_command_json", "JSON"),
+                            ("source_snapshot_id", "VARCHAR(64)"),
+                            ("latest_snapshot_id", "VARCHAR(64)"),
+                            ("cumulative_context_json", "JSON"),
+                        )
+                        for column_name, column_type in intervention_columns:
+                            if column_name not in exec_cols:
+                                connection.execute(text(
+                                    f"ALTER TABLE exec_executions ADD COLUMN {column_name} {column_type}"
+                                ))
+                    _StageSnapshotRow.__table__.create(connection, checkfirst=True)
+                    connection.execute(_SchemaMigrationRow.__table__.insert().values(
+                        version=13, applied_at=datetime.now(timezone.utc),
+                    ))
+                if version is None or version < 14:
+                    if version is not None:
+                        self._migrate_to_v14(connection)
+                    connection.execute(_SchemaMigrationRow.__table__.insert().values(
+                        version=14, applied_at=datetime.now(timezone.utc),
+                    ))
         except IntegrityError:
             # 并发启动初始化空库时，可能被另一实例抢先写入版本号；回读确认版本兼容即可。
             with self._engine.connect() as connection:
@@ -394,8 +485,163 @@ class SqlAlchemyExecutionRepository:
                 )
                 if version is None:
                     raise
-                if version > 12:
+                if version > 14:
                     raise RuntimeError("数据库结构版本高于当前 Worker 支持版本") from None
+
+    @staticmethod
+    def _parse_json_value(value: Any) -> Any:
+        if isinstance(value, str):
+            return json.loads(value)
+        return value
+
+    def _migrate_to_v14(self, connection) -> None:
+        """将旧版 exec_file_jobs 与 exec_file_graph_checkpoints 数据迁移至 exec_artifacts / exec_checkpoints / exec_executions 并清理旧表。"""
+        db_inspector = inspect(connection)
+        exec_cols = {col["name"] for col in db_inspector.get_columns("exec_executions")}
+        for column_name, column_type in (
+            ("input_files_json", "JSON"),
+            ("verification_rule", "VARCHAR(128)"),
+            ("verification_json", "JSON"),
+        ):
+            if column_name not in exec_cols:
+                connection.execute(text(f"ALTER TABLE exec_executions ADD COLUMN {column_name} {column_type}"))
+
+        _ArtifactRow.__table__.create(connection, checkfirst=True)
+        _CheckpointRow.__table__.create(connection, checkfirst=True)
+        now = datetime.now(timezone.utc)
+
+        if db_inspector.has_table("exec_file_jobs"):
+            rows = connection.execute(
+                text("SELECT execution_id, input_file_ids, recovery_record, artifact_manifest FROM exec_file_jobs")
+            ).fetchall()
+            for eid, raw_inputs, raw_recovery, raw_manifest in rows:
+                inputs_obj = self._parse_json_value(raw_inputs) or {}
+                recovery_obj = self._parse_json_value(raw_recovery)
+                manifest_obj = self._parse_json_value(raw_manifest)
+                input_list = inputs_obj.get("inputs") or []
+                rule = inputs_obj.get("rule")
+                verification_obj = None
+                if isinstance(manifest_obj, dict) and ("checks" in manifest_obj or "rule" in manifest_obj):
+                    verification_obj = {
+                        "rule_version": manifest_obj.get("rule", "general.file_analysis.v1"),
+                        "input_versions": manifest_obj.get("inputs", []),
+                        "checks": manifest_obj.get("checks", []),
+                    }
+                    if manifest_obj.get("sha256"):
+                        verification_obj["artifact_version"] = manifest_obj["sha256"]
+                    if manifest_obj.get("records") is not None:
+                        verification_obj["records"] = manifest_obj["records"]
+
+                connection.execute(
+                    update(_ExecutionRow)
+                    .where(_ExecutionRow.execution_id == eid)
+                    .values(
+                        input_files_json=input_list if input_list else None,
+                        verification_rule=rule,
+                        verification_json=verification_obj,
+                    )
+                )
+                if recovery_obj is not None:
+                    existing_cp = connection.execute(
+                        select(_CheckpointRow.execution_id).where(_CheckpointRow.execution_id == eid)
+                    ).first()
+                    if existing_cp is None:
+                        connection.execute(
+                            _CheckpointRow.__table__.insert().values(
+                                execution_id=eid, recovery_record=recovery_obj,
+                            )
+                        )
+                    else:
+                        connection.execute(
+                            update(_CheckpointRow)
+                            .where(_CheckpointRow.execution_id == eid)
+                            .values(recovery_record=recovery_obj)
+                        )
+                if isinstance(manifest_obj, dict) and manifest_obj.get("object_key"):
+                    connection.execute(
+                        _ArtifactRow.__table__.insert().values(
+                            execution_id=eid,
+                            artifact_id="result",
+                            snapshot_id=None,
+                            artifact_kind="final",
+                            role=manifest_obj.get("role", "primary"),
+                            filename=manifest_obj.get("filename", "result.csv"),
+                            path=manifest_obj.get("path"),
+                            content_type=manifest_obj.get("content_type", "application/octet-stream"),
+                            size_bytes=int(manifest_obj.get("size_bytes", manifest_obj.get("size", 0))),
+                            sha256=manifest_obj.get("sha256", ""),
+                            object_key=manifest_obj["object_key"],
+                            is_verified=bool(manifest_obj.get("is_verified", True)),
+                            description=manifest_obj.get("description"),
+                            sort_order=0,
+                            created_at=now,
+                        )
+                    )
+
+        if db_inspector.has_table("exec_file_graph_checkpoints"):
+            cp_rows = connection.execute(
+                text("SELECT execution_id, snapshot FROM exec_file_graph_checkpoints")
+            ).fetchall()
+            for eid, raw_snap in cp_rows:
+                snap_obj = self._parse_json_value(raw_snap)
+                existing_cp = connection.execute(
+                    select(_CheckpointRow.execution_id).where(_CheckpointRow.execution_id == eid)
+                ).first()
+                if existing_cp is None:
+                    connection.execute(
+                        _CheckpointRow.__table__.insert().values(
+                            execution_id=eid, graph_snapshot=snap_obj,
+                        )
+                    )
+                else:
+                    connection.execute(
+                        update(_CheckpointRow)
+                        .where(_CheckpointRow.execution_id == eid)
+                        .values(graph_snapshot=snap_obj)
+                    )
+
+        if db_inspector.has_table("exec_stage_snapshots"):
+            latest_snap_rows = connection.execute(
+                select(_ExecutionRow.execution_id, _ExecutionRow.latest_snapshot_id)
+                .where(_ExecutionRow.latest_snapshot_id.is_not(None))
+            ).fetchall()
+            latest_map = {snap_id: eid for eid, snap_id in latest_snap_rows if snap_id}
+            if latest_map:
+                snap_rows = connection.execute(
+                    select(
+                        _StageSnapshotRow.snapshot_id,
+                        _StageSnapshotRow.execution_id,
+                        _StageSnapshotRow.stage_artifacts_json,
+                        _StageSnapshotRow.created_at,
+                    ).where(_StageSnapshotRow.snapshot_id.in_(list(latest_map.keys())))
+                ).fetchall()
+                for snap_id, eid, raw_arts, snap_created in snap_rows:
+                    arts = self._parse_json_value(raw_arts) or []
+                    for idx, item in enumerate(arts):
+                        if not isinstance(item, dict) or not item.get("object_key"):
+                            continue
+                        connection.execute(
+                            _ArtifactRow.__table__.insert().values(
+                                execution_id=eid,
+                                artifact_id=f"stage_{idx}",
+                                snapshot_id=snap_id,
+                                artifact_kind="stage",
+                                role=item.get("role", "supporting"),
+                                filename=item.get("filename", f"stage_{idx}.bin"),
+                                path=item.get("path"),
+                                content_type=item.get("content_type", "application/octet-stream"),
+                                size_bytes=int(item.get("size_bytes", item.get("size", 0))),
+                                sha256=item.get("sha256", ""),
+                                object_key=item["object_key"],
+                                is_verified=bool(item.get("is_verified", False)),
+                                description=item.get("description"),
+                                sort_order=1000 + idx,
+                                created_at=snap_created or now,
+                            )
+                        )
+
+        connection.execute(text("DROP TABLE IF EXISTS exec_file_jobs"))
+        connection.execute(text("DROP TABLE IF EXISTS exec_file_graph_checkpoints"))
 
     @contextmanager
     def protect_object_upload(self, object_key: str):
@@ -414,11 +660,17 @@ class SqlAlchemyExecutionRepository:
     @staticmethod
     def _recovery_keys(record: dict | None) -> set[str]:
         """提取恢复记录中仍可读取的对象键。"""
-        return {
+        if not record:
+            return set()
+        keys = {
             record[field]["key"]
             for field in ("workspace", "candidate_object")
-            if record and field in record
+            if field in record and isinstance(record[field], dict) and record[field].get("key")
         }
+        for item in record.get("delivered_objects") or ():
+            if isinstance(item, dict) and item.get("key"):
+                keys.add(item["key"])
+        return keys
 
     @staticmethod
     def _confirm_object_references(session, keys) -> None:
@@ -448,11 +700,14 @@ class SqlAlchemyExecutionRepository:
             cutoff = session.scalar(select(self._database_seconds())) - 7 * 86400
             references = set(session.scalars(select(_UploadedFileRow.object_key)))
             references.update(session.scalars(select(_BatchShardRow.object_key)))
-            for job in session.scalars(select(_FileJob)):
-                references.update(item["object_key"] for item in job.input_file_ids["inputs"])
-                references.update(self._recovery_keys(job.recovery_record))
-                if job.artifact_manifest and job.artifact_manifest.get("object_key"):
-                    references.add(job.artifact_manifest["object_key"])
+            for raw_inputs in session.scalars(
+                select(_ExecutionRow.input_files_json).where(_ExecutionRow.input_files_json.is_not(None))
+            ):
+                references.update(item["object_key"] for item in raw_inputs if isinstance(item, dict) and item.get("object_key"))
+            for cp in session.scalars(select(_CheckpointRow)):
+                references.update(self._recovery_keys(cp.recovery_record))
+            references.update(session.scalars(select(_ArtifactRow.object_key)))
+            references.update(self._stage_snapshot_object_keys(session))
             candidates = list(session.scalars(
                 select(_ObjectUpload.object_key)
                 .group_by(_ObjectUpload.object_key)
@@ -471,6 +726,33 @@ class SqlAlchemyExecutionRepository:
             removed += 1
         return removed
 
+    @staticmethod
+    def _stage_snapshot_object_keys(session) -> set[str]:
+        references = set(session.scalars(select(_StageSnapshotRow.workspace_object_key).where(
+            _StageSnapshotRow.workspace_object_key.is_not(None),
+        )))
+        for input_files, stage_artifacts in session.execute(
+            select(_StageSnapshotRow.input_files_json, _StageSnapshotRow.stage_artifacts_json)
+        ):
+            references.update(item["object_key"] for item in input_files if item.get("object_key"))
+            references.update(item["object_key"] for item in stage_artifacts if item.get("object_key"))
+        return references
+
+    def list_referenced_object_keys(self) -> set[str]:
+        """返回执行账本当前引用的全部对象键，供离线 MinIO 对账回收使用。"""
+        with self._sessions() as session:
+            references = set(session.scalars(select(_UploadedFileRow.object_key)))
+            references.update(session.scalars(select(_BatchShardRow.object_key)))
+            for raw_inputs in session.scalars(
+                select(_ExecutionRow.input_files_json).where(_ExecutionRow.input_files_json.is_not(None))
+            ):
+                references.update(item["object_key"] for item in raw_inputs if isinstance(item, dict) and item.get("object_key"))
+            for cp in session.scalars(select(_CheckpointRow)):
+                references.update(self._recovery_keys(cp.recovery_record))
+            references.update(session.scalars(select(_ArtifactRow.object_key)))
+            references.update(self._stage_snapshot_object_keys(session))
+            return references
+
     async def create_execution(self, command: CreateExecutionCommand) -> CreateExecutionResult:
         """将同步 SQLAlchemy 事务放在线程池中完成请求幂等创建。"""
         return await asyncio.to_thread(self._create_execution, command)
@@ -478,6 +760,283 @@ class SqlAlchemyExecutionRepository:
     async def get_execution(self, execution_id: str, user_id: str) -> ExecutionSnapshot | None:
         """按执行标识和用户归属查询，越权与不存在均返回空。"""
         return await asyncio.to_thread(self._get_execution, execution_id, user_id)
+
+    async def get_context_executions(
+        self, user_id: str, execution_ids: tuple[str, ...]
+    ) -> tuple[ExecutionSnapshot, ...] | None:
+        return await asyncio.to_thread(self._get_context_executions, user_id, execution_ids)
+
+    def _get_context_executions(self, user_id: str, execution_ids: tuple[str, ...]):
+        if not execution_ids:
+            return ()
+        if len(set(execution_ids)) != len(execution_ids):
+            return None
+        with self._sessions() as session:
+            rows = {
+                row.execution_id: row
+                for row in session.scalars(select(_ExecutionRow).where(
+                    _ExecutionRow.execution_id.in_(execution_ids),
+                    _ExecutionRow.user_id == user_id,
+                ))
+            }
+            if len(rows) != len(execution_ids):
+                return None
+            return tuple(_snapshot(rows[execution_id]) for execution_id in execution_ids)
+
+    async def set_coordination_decision(
+        self,
+        execution_id: str,
+        expected_epoch: int,
+        expected_intent_version: int,
+        expected_predecessors: tuple[tuple[str, str, str | None, int], ...],
+        coordination_phase: str,
+        completion_scope: str,
+        handover_command: dict | None,
+        cumulative_context: dict,
+        target_snapshot_id: str | None,
+    ) -> bool:
+        return await asyncio.to_thread(
+            self._set_coordination_decision,
+            execution_id,
+            expected_epoch,
+            expected_intent_version,
+            expected_predecessors,
+            coordination_phase,
+            completion_scope,
+            handover_command,
+            cumulative_context,
+            target_snapshot_id,
+        )
+
+    def _set_coordination_decision(
+        self, execution_id, expected_epoch, expected_intent_version,
+        expected_predecessors, coordination_phase, completion_scope,
+        handover_command, cumulative_context, target_snapshot_id,
+    ) -> bool:
+        with self._write_transaction() as session:
+            target_id = handover_command.get("target_execution_id") if handover_command else None
+            if handover_command is not None and target_id is None:
+                return False
+            if handover_command is not None and target_id not in {item[0] for item in expected_predecessors}:
+                return False
+            current = session.execute(update(_ExecutionRow).where(
+                _ExecutionRow.execution_id == execution_id,
+                _ExecutionRow.state == ExecutionState.RUNNING.value,
+                _ExecutionRow.epoch == expected_epoch,
+                _ExecutionRow.intent_version == expected_intent_version,
+                _ExecutionRow.lease_expires_at > self._database_seconds(),
+            ).values(intent_version=_ExecutionRow.intent_version).returning(_ExecutionRow)).scalar_one_or_none()
+            if current is None:
+                return False
+
+            allowed_context_ids = set(current.context_execution_ids_json or ())
+            if target_snapshot_id is not None:
+                snapshot_row = session.get(_StageSnapshotRow, target_snapshot_id)
+                if snapshot_row is None or snapshot_row.execution_id not in allowed_context_ids:
+                    return False
+                if target_id is not None and snapshot_row.execution_id != target_id:
+                    return False
+
+            predecessor_ids = [item[0] for item in expected_predecessors]
+            rows = {
+                row.execution_id: row
+                for row in session.scalars(select(_ExecutionRow).where(
+                    _ExecutionRow.execution_id.in_(predecessor_ids),
+                ))
+            } if predecessor_ids else {}
+            for predecessor_id, state, outcome, intent_version in expected_predecessors:
+                row = rows.get(predecessor_id)
+                if (
+                    row is None
+                    or row.user_id != current.user_id
+                    or predecessor_id not in allowed_context_ids
+                    or (row.state, row.outcome, row.intent_version) != (state, outcome, intent_version)
+                ):
+                    return False
+
+            # `handover_command_json` 仅用于向被介入的前序下发交接指令，绝不写到发起方自身。
+            current.coordination_phase = coordination_phase
+            current.completion_scope = completion_scope
+            current.cumulative_context_json = cumulative_context
+            current.updated_at = datetime.now(timezone.utc)
+
+            self._release_owned_barriers(session, execution_id)
+            resolved_snapshot_id = target_snapshot_id
+            if handover_command is not None:
+                target = rows[target_id]
+                target_command = {**handover_command, "by_execution_id": execution_id}
+                if target.state == ExecutionState.RUNNING.value:
+                    target.barrier_by_execution_id = execution_id
+                    target.barrier_expires_at = self._database_seconds() + 45
+                    target.handover_command_json = target_command
+                elif target.state == ExecutionState.PAUSED.value:
+                    desired = handover_command.get("target_state")
+                    resolved_snapshot_id = target_snapshot_id or target.latest_snapshot_id
+                    if desired == "ended_incomplete":
+                        target.state = ExecutionState.ENDED.value
+                        target.outcome = ExecutionOutcome.INCOMPLETE.value
+                        target.superseded_by_execution_id = execution_id
+                        target.updated_at = datetime.now(timezone.utc)
+                    elif desired == "ended_canceled":
+                        target.state = ExecutionState.ENDED.value
+                        target.outcome = ExecutionOutcome.CANCELED.value
+                        target.updated_at = datetime.now(timezone.utc)
+                        self._clear_file_recovery(session, target.execution_id)
+                if resolved_snapshot_id is not None:
+                    current.source_snapshot_id = resolved_snapshot_id
+            elif resolved_snapshot_id is not None:
+                current.source_snapshot_id = resolved_snapshot_id
+            return True
+
+    async def commit_stage_snapshot_and_handover(
+        self,
+        snapshot: StageSnapshot,
+        target_state: ExecutionState | None,
+        target_outcome: ExecutionOutcome | None = None,
+        successor_execution_id: str | None = None,
+        expected_intent_version: int | None = None,
+    ) -> bool:
+        return await asyncio.to_thread(
+            self._commit_stage_snapshot_and_handover,
+            snapshot,
+            target_state,
+            target_outcome,
+            successor_execution_id,
+            expected_intent_version,
+        )
+
+    async def get_stage_snapshot(self, snapshot_id: str) -> StageSnapshot | None:
+        return await asyncio.to_thread(self._get_stage_snapshot, snapshot_id)
+
+    def _get_stage_snapshot(self, snapshot_id: str) -> StageSnapshot | None:
+        with self._sessions() as session:
+            row = session.get(_StageSnapshotRow, snapshot_id)
+            return _stage_snapshot(row) if row is not None else None
+
+    async def list_stage_snapshots(self, execution_id: str) -> tuple[StageSnapshot, ...]:
+        return await asyncio.to_thread(self._list_stage_snapshots, execution_id)
+
+    def _list_stage_snapshots(self, execution_id: str) -> tuple[StageSnapshot, ...]:
+        with self._sessions() as session:
+            rows = session.scalars(select(_StageSnapshotRow).where(
+                _StageSnapshotRow.execution_id == execution_id,
+            ).order_by(_StageSnapshotRow.created_at.asc(), _StageSnapshotRow.snapshot_id.asc())).all()
+            return tuple(_stage_snapshot(row) for row in rows)
+
+    def _commit_stage_snapshot_and_handover(
+        self, snapshot, target_state, target_outcome, successor_execution_id, expected_intent_version
+    ) -> bool:
+        intent_version = (
+            snapshot.intent_version
+            if expected_intent_version is None
+            else expected_intent_version
+        )
+        if snapshot.intent_version != intent_version:
+            return False
+
+        with self._write_transaction() as session:
+            source = session.execute(update(_ExecutionRow).where(
+                _ExecutionRow.execution_id == snapshot.execution_id,
+                _ExecutionRow.epoch == snapshot.epoch,
+                _ExecutionRow.state == ExecutionState.RUNNING.value,
+                _ExecutionRow.lease_expires_at > self._database_seconds(),
+            ).values(epoch=_ExecutionRow.epoch).returning(_ExecutionRow)).scalar_one_or_none()
+            if source is None:
+                return False
+            if source.intent_version != snapshot.intent_version and not (
+                source.pending_control is not None
+                and source.intent_version == snapshot.intent_version + 1
+            ):
+                return False
+            if target_state is not None:
+                validate_state_outcome_invariant(target_state, target_outcome)
+                if target_state is ExecutionState.RUNNING and target_outcome is not None:
+                    return False
+            elif target_outcome is not None:
+                return False
+            if successor_execution_id is not None:
+                successor = session.get(_ExecutionRow, successor_execution_id)
+                if (
+                    successor is None
+                    or successor.user_id != source.user_id
+                    or snapshot.execution_id not in (successor.context_execution_ids_json or ())
+                ):
+                    return False
+
+            session.add(_StageSnapshotRow(
+                snapshot_id=snapshot.snapshot_id,
+                execution_id=snapshot.execution_id,
+                epoch=snapshot.epoch,
+                intent_version=snapshot.intent_version,
+                trigger_reason=snapshot.trigger_reason,
+                input_files_json=list(snapshot.input_files),
+                workspace_object_key=snapshot.workspace_object_key,
+                workspace_sha256=snapshot.workspace_sha256,
+                workspace_size_bytes=snapshot.workspace_size_bytes,
+                stage_artifacts_json=list(snapshot.stage_artifacts),
+                progress_json=snapshot.progress,
+                created_at=snapshot.created_at,
+            ))
+            source.latest_snapshot_id = snapshot.snapshot_id
+            source.updated_at = datetime.now(timezone.utc)
+            session.execute(
+                delete(_ArtifactRow).where(
+                    _ArtifactRow.execution_id == snapshot.execution_id,
+                    _ArtifactRow.artifact_kind == "stage",
+                )
+            )
+            for idx, item in enumerate(snapshot.stage_artifacts):
+                if not isinstance(item, dict) or not item.get("object_key"):
+                    continue
+                session.add(
+                    _ArtifactRow(
+                        execution_id=snapshot.execution_id,
+                        artifact_id=str(item.get("artifact_id") or f"stage_{idx}"),
+                        snapshot_id=snapshot.snapshot_id,
+                        artifact_kind="stage",
+                        role=str(item.get("role") or "supporting"),
+                        filename=str(item.get("filename") or f"stage_{idx}.bin"),
+                        path=item.get("path"),
+                        content_type=str(item.get("content_type") or "application/octet-stream"),
+                        size_bytes=int(item.get("size_bytes", item.get("size", 0))),
+                        sha256=str(item.get("sha256") or ""),
+                        object_key=str(item["object_key"]),
+                        is_verified=bool(item.get("is_verified", False)),
+                        description=item.get("description"),
+                        sort_order=1000 + idx,
+                        created_at=snapshot.created_at,
+                    )
+                )
+            keys = [item["object_key"] for item in snapshot.input_files if item.get("object_key")]
+            keys.extend(item["object_key"] for item in snapshot.stage_artifacts if item.get("object_key"))
+            if snapshot.workspace_object_key:
+                keys.append(snapshot.workspace_object_key)
+            self._confirm_object_references(session, keys)
+
+            if target_state is not None:
+                source.state = target_state.value
+                source.outcome = target_outcome.value if target_outcome else None
+                source.lease_holder = None
+                source.lease_expires_at = None
+                source.updated_at = datetime.now(timezone.utc)
+                session.execute(update(_ToolActionRow).where(
+                    _ToolActionRow.execution_id == snapshot.execution_id,
+                    _ToolActionRow.epoch == snapshot.epoch,
+                    _ToolActionRow.status == "started",
+                ).values(status="unknown"))
+                if target_state is ExecutionState.ENDED and target_outcome is not ExecutionOutcome.INCOMPLETE:
+                    self._clear_file_recovery(session, snapshot.execution_id)
+                if target_state is ExecutionState.ENDED:
+                    self._release_owned_barriers(session, snapshot.execution_id)
+            if successor_execution_id is not None:
+                successor.source_snapshot_id = snapshot.snapshot_id
+                if target_state is ExecutionState.ENDED and target_outcome is ExecutionOutcome.INCOMPLETE:
+                    source.superseded_by_execution_id = successor_execution_id
+            if not (target_state is None and source.pending_control is not None):
+                source.barrier_by_execution_id = None
+                source.barrier_expires_at = None
+                source.handover_command_json = None
+            return True
 
     async def get_execution_for_worker(self, execution_id: str) -> ExecutionSnapshot | None:
         """供内部执行回调按稳定标识读取待处理执行。"""
@@ -491,14 +1050,32 @@ class SqlAlchemyExecutionRepository:
         """在短事务中按执行代次和要求版本原子提交进度或终态。"""
         return await asyncio.to_thread(self._commit_execution_step, command)
 
-    async def file_job(self, execution_id):
-        def read():
+    async def list_artifacts(self, execution_id: str) -> list[dict]:
+        """按展示顺序返回某次执行已登记的全部产物元数据。"""
+        def read() -> list[dict]:
             with self._sessions() as session:
-                job = session.get(_FileJob, execution_id)
-                if job is None:
-                    return None
-                stored = job.input_file_ids
-                return stored["inputs"], job.artifact_manifest, stored["rule"]
+                rows = session.scalars(
+                    select(_ArtifactRow)
+                    .where(_ArtifactRow.execution_id == execution_id)
+                    .order_by(_ArtifactRow.sort_order.asc(), _ArtifactRow.artifact_id.asc())
+                ).all()
+                return [
+                    {
+                        "artifact_id": r.artifact_id,
+                        "snapshot_id": r.snapshot_id,
+                        "artifact_kind": r.artifact_kind,
+                        "role": r.role,
+                        "filename": r.filename,
+                        "path": r.path,
+                        "content_type": r.content_type,
+                        "size_bytes": r.size_bytes,
+                        "sha256": r.sha256,
+                        "object_key": r.object_key,
+                        "is_verified": r.is_verified,
+                        "description": r.description,
+                    }
+                    for r in rows
+                ]
         return await asyncio.to_thread(read)
 
     async def save_uploaded_file(
@@ -602,6 +1179,19 @@ class SqlAlchemyExecutionRepository:
                     ):
                         raise RequestConflictError("依赖执行不可用")
 
+                unique_context_ids = tuple(dict.fromkeys(command.context_execution_ids))
+                context_rows = {}
+                if unique_context_ids:
+                    context_rows = {
+                        dep.execution_id: dep
+                        for dep in session.scalars(select(_ExecutionRow).where(
+                            _ExecutionRow.execution_id.in_(unique_context_ids),
+                            _ExecutionRow.user_id == command.user_id,
+                        ))
+                    }
+                    if len(context_rows) != len(unique_context_ids):
+                        raise RequestConflictError("关联前序执行不可用")
+
                 row = _ExecutionRow(
                     execution_id=command.execution_id,
                     user_id=command.user_id,
@@ -614,14 +1204,21 @@ class SqlAlchemyExecutionRepository:
                     goal=command.goal,
                     system_prompt=command.system_prompt,
                     dependencies_json=list(command.dependencies) if command.dependencies else None,
+                    context_execution_ids_json=list(unique_context_ids) if unique_context_ids else None,
+                    coordination_phase="pending_intent" if unique_context_ids else "none",
                     authorized_tools_json=list(command.authorized_tools) if command.authorized_tools else None,
                     skill_bindings_json=list(command.skill_bindings) if command.skill_bindings else None,
+                    input_files_json=list(command.file_inputs) if command.file_inputs else None,
+                    verification_rule=command.file_rule,
                     created_at=now,
                     updated_at=now,
                 )
                 session.add(row)
+                for predecessor in context_rows.values():
+                    if predecessor.state == ExecutionState.RUNNING.value:
+                        predecessor.barrier_by_execution_id = command.execution_id
+                        predecessor.barrier_expires_at = self._database_seconds() + 45
                 if command.file_inputs:
-                    session.add(_FileJob(execution_id=command.execution_id, input_file_ids={"inputs": list(command.file_inputs), "rule": command.file_rule}))
                     self._confirm_object_references(
                         session, [item["object_key"] for item in command.file_inputs],
                     )
@@ -708,16 +1305,20 @@ class SqlAlchemyExecutionRepository:
 
     def _get_file_graph_checkpoint(self, execution_id: str) -> dict | None:
         with self._sessions() as session:
-            row = session.get(_FileGraphCheckpoint, execution_id)
-            return row.snapshot if row is not None else None
+            row = session.get(_CheckpointRow, execution_id)
+            return row.graph_snapshot if row is not None else None
 
     async def save_file_graph_checkpoint(self, execution: ExecutionSnapshot, snapshot: dict) -> None:
         await asyncio.to_thread(self._save_file_graph_checkpoint, execution, snapshot)
 
     def _save_file_graph_checkpoint(self, execution: ExecutionSnapshot, snapshot: dict) -> None:
         with self._write_transaction() as session:
-            if self._lock_tool_authority(session, execution):
-                session.merge(_FileGraphCheckpoint(execution_id=execution.execution_id, snapshot=snapshot))
+            if self._lock_business_dispatch(session, execution):
+                row = session.get(_CheckpointRow, execution.execution_id)
+                if row is None:
+                    session.add(_CheckpointRow(execution_id=execution.execution_id, graph_snapshot=snapshot))
+                else:
+                    row.graph_snapshot = snapshot
 
     async def get_file_recovery(self, execution: ExecutionSnapshot) -> dict | None:
         return await asyncio.to_thread(self._get_file_recovery, execution)
@@ -725,8 +1326,8 @@ class SqlAlchemyExecutionRepository:
     def _get_file_recovery(self, execution: ExecutionSnapshot) -> dict | None:
         with self._sessions() as session:
             return session.scalar(
-                select(_FileJob.recovery_record)
-                .join(_ExecutionRow, _ExecutionRow.execution_id == _FileJob.execution_id)
+                select(_CheckpointRow.recovery_record)
+                .join(_ExecutionRow, _ExecutionRow.execution_id == _CheckpointRow.execution_id)
                 .where(
                     _ExecutionRow.execution_id == execution.execution_id,
                     _ExecutionRow.epoch == execution.epoch,
@@ -739,18 +1340,15 @@ class SqlAlchemyExecutionRepository:
 
     def _save_file_recovery(self, execution: ExecutionSnapshot, record: dict) -> bool:
         with self._write_transaction() as session:
-            if not self._lock_tool_authority(session, execution):
+            if not self._lock_inflight_authority(session, execution):
                 return False
-            job = session.get(_FileJob, execution.execution_id)
-            if job is None:
-                job = _FileJob(
-                    execution_id=execution.execution_id,
-                    input_file_ids={"inputs": [], "rule": None},
-                )
-                session.add(job)
+            cp = session.get(_CheckpointRow, execution.execution_id)
+            if cp is None:
+                cp = _CheckpointRow(execution_id=execution.execution_id)
+                session.add(cp)
                 session.flush()
-            self._retire_recovery_objects(session, job.recovery_record, record)
-            job.recovery_record = record
+            self._retire_recovery_objects(session, cp.recovery_record, record)
+            cp.recovery_record = record
             self._confirm_object_references(session, self._recovery_keys(record))
             session.execute(
                 update(_ToolActionRow)
@@ -764,10 +1362,10 @@ class SqlAlchemyExecutionRepository:
             return True
 
     def _clear_file_recovery(self, session, execution_id: str) -> None:
-        job = session.get(_FileJob, execution_id)
-        if job is not None:
-            self._retire_recovery_objects(session, job.recovery_record)
-            job.recovery_record = None
+        cp = session.get(_CheckpointRow, execution_id)
+        if cp is not None:
+            self._retire_recovery_objects(session, cp.recovery_record)
+            cp.recovery_record = None
 
     async def has_unknown_tool_actions(self, execution_id: str) -> bool:
         return await asyncio.to_thread(self._has_unknown_tool_actions, execution_id)
@@ -787,8 +1385,8 @@ class SqlAlchemyExecutionRepository:
 
     def _requires_previous_workspace(self, execution: ExecutionSnapshot) -> bool:
         with self._sessions() as session:
-            record = session.scalar(select(_FileJob.recovery_record).where(
-                _FileJob.execution_id == execution.execution_id
+            record = session.scalar(select(_CheckpointRow.recovery_record).where(
+                _CheckpointRow.execution_id == execution.execution_id
             ))
             return bool(session.scalar(select(
                 self._previous_writes_exist(execution, include_checkpointed=record is None)
@@ -808,7 +1406,7 @@ class SqlAlchemyExecutionRepository:
 
     def _begin_tool_action(self, execution: ExecutionSnapshot, action_id: str, tool: str) -> bool:
         with self._write_transaction() as session:
-            if not self._lock_tool_authority(session, execution):
+            if not self._lock_business_dispatch(session, execution):
                 return False
             if session.scalar(select(
                 self._unknown_tool_exists(execution.execution_id) | self._previous_writes_exist(execution)
@@ -829,7 +1427,7 @@ class SqlAlchemyExecutionRepository:
 
     def _finish_tool_action(self, execution: ExecutionSnapshot, action_id: str, exit_code: int) -> None:
         with self._write_transaction() as session:
-            if self._lock_tool_authority(session, execution):
+            if self._lock_inflight_authority(session, execution):
                 session.execute(
                     update(_ToolActionRow)
                     .where(
@@ -841,7 +1439,7 @@ class SqlAlchemyExecutionRepository:
                     .values(status="finished", exit_code=exit_code)
                 )
 
-    def _lock_tool_authority(self, session, execution: ExecutionSnapshot) -> bool:
+    def _lock_business_dispatch(self, session, execution: ExecutionSnapshot) -> bool:
         result = session.execute(
             update(_ExecutionRow)
             .where(
@@ -850,9 +1448,27 @@ class SqlAlchemyExecutionRepository:
                 _ExecutionRow.intent_version == execution.intent_version,
                 _ExecutionRow.state == ExecutionState.RUNNING,
                 _ExecutionRow.pending_control.is_(None),
+                or_(
+                    _ExecutionRow.barrier_by_execution_id.is_(None),
+                    _ExecutionRow.barrier_expires_at <= self._database_seconds(),
+                ),
+                _ExecutionRow.handover_command_json.is_(None),
                 _ExecutionRow.lease_expires_at > self._database_seconds(),
             )
             .values(intent_version=_ExecutionRow.intent_version)
+        )
+        return result.rowcount == 1
+
+    def _lock_inflight_authority(self, session, execution: ExecutionSnapshot) -> bool:
+        result = session.execute(
+            update(_ExecutionRow)
+            .where(
+                _ExecutionRow.execution_id == execution.execution_id,
+                _ExecutionRow.epoch == execution.epoch,
+                _ExecutionRow.state == ExecutionState.RUNNING,
+                _ExecutionRow.lease_expires_at > self._database_seconds(),
+            )
+            .values(epoch=_ExecutionRow.epoch)
         )
         return result.rowcount == 1
 
@@ -895,6 +1511,8 @@ class SqlAlchemyExecutionRepository:
                 raise ExecutionTerminalError(f"执行已结束（{execution.outcome}）")
             if execution.pending_control is not None:
                 raise RequestConflictError("已有待生效的控制指令")
+            if execution.handover_command_json is not None:
+                raise RequestConflictError("已有待生效的交接控制指令")
             paused = execution.state == ExecutionState.PAUSED
             if command.action == ControlAction.RESUME and not paused:
                 raise RequestConflictError("只有暂停的执行可以恢复")
@@ -917,6 +1535,8 @@ class SqlAlchemyExecutionRepository:
                     execution.pause_reason = None
                 if command.action.requires_text or command.action == ControlAction.CANCEL or command.skill_version_overrides:
                     self._clear_file_recovery(session, command.execution_id)
+                if execution.state == ExecutionState.ENDED:
+                    self._release_owned_barriers(session, command.execution_id)
             else:
                 execution.pending_control = command.action
 
@@ -996,6 +1616,8 @@ class SqlAlchemyExecutionRepository:
             execution.lease_expires_at = None
             execution.lease_holder = None
             receipt.applied = True
+            if execution.state == ExecutionState.ENDED:
+                self._release_owned_barriers(session, execution_id)
             return True
 
     @staticmethod
@@ -1045,17 +1667,26 @@ class SqlAlchemyExecutionRepository:
                 bindings.append(updated)
             execution.skill_bindings_json = bindings
         if file_inputs:
-            job = session.get(_FileJob, execution.execution_id)
-            if job is None:
-                session.add(_FileJob(execution_id=execution.execution_id, input_file_ids={"inputs": list(file_inputs), "rule": None}))
-            else:
-                existing_inputs = list((job.input_file_ids or {}).get("inputs") or ())
-                existing_keys = {item["object_key"] for item in existing_inputs}
-                for item in file_inputs:
-                    if item["object_key"] not in existing_keys:
-                        existing_inputs.append(item)
-                job.input_file_ids = {"inputs": existing_inputs, "rule": (job.input_file_ids or {}).get("rule")}
+            existing_inputs = list(execution.input_files_json or ())
+            existing_keys = {item["object_key"] for item in existing_inputs}
+            for item in file_inputs:
+                if item["object_key"] not in existing_keys:
+                    existing_inputs.append(dict(item))
+            execution.input_files_json = existing_inputs
             self._confirm_object_references(session, [item["object_key"] for item in file_inputs])
+
+    @staticmethod
+    def _release_owned_barriers(session, execution_id: str) -> None:
+        """清除本执行作为发起方挂载在前序执行上的临时屏障与交接指令，防止自身终结后锁死前序。"""
+        session.execute(
+            update(_ExecutionRow)
+            .where(_ExecutionRow.barrier_by_execution_id == execution_id)
+            .values(
+                barrier_by_execution_id=None,
+                barrier_expires_at=None,
+                handover_command_json=None,
+            )
+        )
 
     def _database_seconds(self):
         if self._engine.dialect.name == "postgresql":
@@ -1133,6 +1764,7 @@ class SqlAlchemyExecutionRepository:
 
     def _renew_execution(self, execution_id: str, holder: str, epoch: int, ttl: int) -> bool:
         with self._write_transaction() as session:
+            now = self._database_seconds()
             result = session.execute(
                 update(_ExecutionRow)
                 .where(
@@ -1142,8 +1774,13 @@ class SqlAlchemyExecutionRepository:
                     _ExecutionRow.lease_holder == holder,
                     _ExecutionRow.lease_expires_at > self._database_seconds(),
                 )
-                .values(lease_expires_at=self._database_seconds() + ttl)
+                .values(lease_expires_at=now + ttl)
             )
+            if result.rowcount == 1:
+                session.execute(update(_ExecutionRow).where(
+                    _ExecutionRow.barrier_by_execution_id == execution_id,
+                    _ExecutionRow.barrier_expires_at > now,
+                ).values(barrier_expires_at=now + ttl))
             return result.rowcount == 1
 
     def _commit_execution_step(self, command: CommitStepCommand) -> CommitOutcome:
@@ -1159,6 +1796,11 @@ class SqlAlchemyExecutionRepository:
                     _ExecutionRow.lease_expires_at > self._database_seconds(),
                     _ExecutionRow.intent_version == command.expected_intent_version,
                     _ExecutionRow.pending_control.is_(None),
+                    or_(
+                        _ExecutionRow.barrier_by_execution_id.is_(None),
+                        _ExecutionRow.barrier_expires_at <= self._database_seconds(),
+                    ),
+                    _ExecutionRow.handover_command_json.is_(None),
                 )
                 .values(
                     state=command.next_state.value,
@@ -1171,19 +1813,61 @@ class SqlAlchemyExecutionRepository:
             )
             row = session.get(_ExecutionRow, command.execution_id)
             if result.rowcount == 1:
-                if command.next_state is ExecutionState.ENDED:
+                if command.next_state is ExecutionState.ENDED and command.outcome is not ExecutionOutcome.INCOMPLETE:
                     self._clear_file_recovery(session, command.execution_id)
-                if command.artifact is not None:
-                    job = session.get(_FileJob, command.execution_id)
-                    if job is None:
-                        job = _FileJob(
-                            execution_id=command.execution_id,
-                            input_file_ids={"inputs": [], "rule": None},
+                if command.next_state is ExecutionState.ENDED:
+                    self._release_owned_barriers(session, command.execution_id)
+                verification = command.verification
+                if verification is None and isinstance(command.artifact, dict) and (
+                    "checks" in command.artifact or "rule" in command.artifact
+                ):
+                    verification = {
+                        "rule_version": command.artifact.get("rule", "general.file_analysis.v1"),
+                        "input_versions": command.artifact.get("inputs", []),
+                        "checks": command.artifact.get("checks", []),
+                    }
+                    if command.artifact.get("sha256"):
+                        verification["artifact_version"] = command.artifact["sha256"]
+                    if command.artifact.get("records") is not None:
+                        verification["records"] = command.artifact["records"]
+                if verification is not None:
+                    row.verification_json = verification
+                final_items = list(command.artifacts)
+                if not final_items and isinstance(command.artifact, dict) and command.artifact.get("object_key"):
+                    final_items = [command.artifact]
+                if final_items:
+                    session.execute(
+                        delete(_ArtifactRow).where(
+                            _ArtifactRow.execution_id == command.execution_id,
+                            _ArtifactRow.artifact_kind == "final",
                         )
-                        session.add(job)
-                    job.artifact_manifest = command.artifact
-                    if command.artifact.get("object_key"):
-                        self._confirm_object_references(session, [command.artifact["object_key"]])
+                    )
+                    now_ts = datetime.now(timezone.utc)
+                    confirm_keys: list[str] = []
+                    for idx, item in enumerate(final_items):
+                        if not item.get("object_key"):
+                            continue
+                        confirm_keys.append(item["object_key"])
+                        session.add(
+                            _ArtifactRow(
+                                execution_id=command.execution_id,
+                                artifact_id=str(item.get("artifact_id") or ("result" if idx == 0 else f"artifact_{idx}")),
+                                snapshot_id=None,
+                                artifact_kind="final",
+                                role=str(item.get("role") or "primary"),
+                                filename=str(item.get("filename") or "result.bin"),
+                                path=item.get("path"),
+                                content_type=str(item.get("content_type") or "application/octet-stream"),
+                                size_bytes=int(item.get("size_bytes", item.get("size", 0))),
+                                sha256=str(item.get("sha256") or ""),
+                                object_key=str(item["object_key"]),
+                                is_verified=bool(item.get("is_verified", True)),
+                                description=item.get("description"),
+                                sort_order=int(item.get("sort_order", idx)),
+                                created_at=now_ts,
+                            )
+                        )
+                    self._confirm_object_references(session, confirm_keys)
                 return CommitOutcome(CommitStatus.COMMITTED, _snapshot(row))
             if row is None:
                 return CommitOutcome(CommitStatus.STALE_EPOCH)
@@ -1230,6 +1914,11 @@ class SqlAlchemyExecutionRepository:
                     _ExecutionRow.lease_expires_at > self._database_seconds(),
                     _ExecutionRow.intent_version == expected_intent_version,
                     _ExecutionRow.pending_control.is_(None),
+                    or_(
+                        _ExecutionRow.barrier_by_execution_id.is_(None),
+                        _ExecutionRow.barrier_expires_at <= self._database_seconds(),
+                    ),
+                    _ExecutionRow.handover_command_json.is_(None),
                 )
                 .values(
                     state=ExecutionState.PAUSED.value,
@@ -1362,6 +2051,36 @@ def _snapshot(row: _ExecutionRow) -> ExecutionSnapshot:
         authorized_tools=tuple(row.authorized_tools_json or ()),
         skill_bindings=tuple(row.skill_bindings_json or ()),
         pause_reason=row.pause_reason,
+        context_execution_ids=tuple(row.context_execution_ids_json or ()),
+        coordination_phase=row.coordination_phase,
+        completion_scope=row.completion_scope,
+        superseded_by_execution_id=row.superseded_by_execution_id,
+        barrier_by_execution_id=row.barrier_by_execution_id,
+        barrier_expires_at=row.barrier_expires_at,
+        handover_command=row.handover_command_json,
+        source_snapshot_id=row.source_snapshot_id,
+        latest_snapshot_id=row.latest_snapshot_id,
+        cumulative_context=row.cumulative_context_json,
+        input_files=tuple(dict(item) for item in (row.input_files_json or ())),
+        verification_rule=row.verification_rule,
+        verification=row.verification_json,
+    )
+
+
+def _stage_snapshot(row: _StageSnapshotRow) -> StageSnapshot:
+    return StageSnapshot(
+        snapshot_id=row.snapshot_id,
+        execution_id=row.execution_id,
+        epoch=row.epoch,
+        intent_version=row.intent_version,
+        trigger_reason=row.trigger_reason,
+        input_files=tuple(row.input_files_json),
+        workspace_object_key=row.workspace_object_key,
+        workspace_sha256=row.workspace_sha256,
+        workspace_size_bytes=row.workspace_size_bytes,
+        stage_artifacts=tuple(row.stage_artifacts_json),
+        progress=row.progress_json,
+        created_at=row.created_at,
     )
 
 

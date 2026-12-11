@@ -10,6 +10,7 @@
 import asyncio
 import hashlib
 import json
+from collections import defaultdict
 from ports.sessions import SessionRepositoryPort
 from ports.worker import WorkerClientPort, WorkerError
 
@@ -20,41 +21,161 @@ class ChatService:
     def __init__(self, repository: SessionRepositoryPort, worker: WorkerClientPort):
         self.repository = repository
         self.worker = worker
+        self._dispatch_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 
     async def submit(self, user_id: str, session_id: str, body: dict) -> dict:
-        """同号重放只返回既有执行，同号异内容或跨会话返回冲突。"""
-        await asyncio.to_thread(self.repository.detail, user_id, session_id)
+        """先持久化可靠投递，再按原 request_id 幂等转发 Worker。"""
         digest = hashlib.sha256(
             json.dumps(body, sort_keys=True, ensure_ascii=False).encode()
         ).hexdigest()
-        existing = await asyncio.to_thread(
-            self.repository.by_request, user_id, body["request_id"]
+        dispatch = await asyncio.to_thread(
+            self.repository.prepare_dispatch, user_id, session_id, body, digest
         )
-        if existing:
-            if (
-                existing["request_digest"] != digest
-                or existing["session_id"] != session_id
-            ):
-                raise WorkerError(409, "request_conflict")
+        if dispatch["dispatch_state"] == "dispatched":
+            existing = await asyncio.to_thread(
+                self.repository.by_request, user_id, body["request_id"]
+            )
             return {
                 "execution_id": existing["execution_id"],
                 "state": existing["state"],
                 "replayed": True,
             }
-        attachments = await asyncio.to_thread(
-            self.repository.attachment_snapshot, user_id, body["input_file_ids"]
-        )
-        receipt = await self.worker.create(user_id, body)
-        replayed = await asyncio.to_thread(
-            self.repository.record,
+        if dispatch["dispatch_state"] == "failed":
+            raise WorkerError(dispatch["error_code"] or 409, dispatch["error_detail"] or "worker_rejected")
+        async with self._dispatch_locks[session_id]:
+            current = await asyncio.to_thread(
+                self.repository.dispatch_by_request, user_id, body["request_id"]
+            )
+            if current and current["dispatch_state"] == "dispatched":
+                existing = await asyncio.to_thread(
+                    self.repository.by_request, user_id, body["request_id"]
+                )
+                return {
+                    "execution_id": existing["execution_id"],
+                    "state": existing["state"],
+                    "replayed": True,
+                }
+            if current:
+                current["pending_predecessor_request_ids"] = (
+                    dispatch.get("pending_predecessor_request_ids") or []
+                )
+                current["replayed"] = dispatch["replayed"]
+                dispatch = current
+            return await self._deliver_dispatch(user_id, dispatch)
+
+    async def _deliver_dispatch(self, user_id: str, dispatch: dict) -> dict:
+        """补发已落账请求，并原子写入 Worker 回执与会话投影。"""
+        predecessor_ids = dispatch.get("pending_predecessor_request_ids") or []
+        replayed = dispatch["replayed"]
+        refreshed = await asyncio.to_thread(
+            self.repository.refresh_dispatch_context,
             user_id,
-            session_id,
-            body,
-            digest,
-            receipt,
-            tuple(attachments),
+            dispatch["request_id"],
         )
-        return {**receipt, "replayed": replayed or receipt.get("replayed", False)}
+        if refreshed is None:
+            current = await asyncio.to_thread(
+                self.repository.dispatch_by_request,
+                user_id,
+                dispatch["request_id"],
+            )
+            if current and current["dispatch_state"] == "dispatched":
+                existing = await asyncio.to_thread(
+                    self.repository.by_request, user_id, dispatch["request_id"]
+                )
+                return {
+                    "execution_id": existing["execution_id"],
+                    "state": existing["state"],
+                    "replayed": True,
+                }
+            return {"execution_id": None, "state": "pending", "replayed": True}
+        refreshed["pending_predecessor_request_ids"] = predecessor_ids
+        refreshed["replayed"] = replayed
+        dispatch = refreshed
+        if predecessor_ids:
+            pending = await asyncio.to_thread(
+                self.repository.pending_dispatches,
+                user_id,
+                dispatch["session_id"],
+            )
+            predecessors = {
+                item["request_id"]: item
+                for item in pending
+                if item["request_id"] in predecessor_ids
+            }
+            for request_id in predecessor_ids:
+                predecessor = predecessors.get(request_id)
+                if predecessor is None:
+                    continue
+                try:
+                    await self._deliver_dispatch(user_id, predecessor)
+                except WorkerError:
+                    return {
+                        "execution_id": None,
+                        "state": "pending",
+                        "replayed": True,
+                    }
+            refreshed = await asyncio.to_thread(
+                self.repository.refresh_dispatch_context,
+                user_id,
+                dispatch["request_id"],
+            )
+            if refreshed is None:
+                return {"execution_id": None, "state": "pending", "replayed": True}
+            refreshed["replayed"] = replayed
+            dispatch = refreshed
+        try:
+            receipt = await self.worker.create(user_id, dispatch["worker_body"])
+        except WorkerError as error:
+            if 400 <= error.status < 500:
+                await asyncio.to_thread(
+                    self.repository.mark_dispatch_failed,
+                    user_id,
+                    dispatch["request_id"],
+                    error,
+                )
+            raise
+        await asyncio.to_thread(
+            self.repository.finish_dispatch,
+            user_id,
+            dispatch["request_id"],
+            receipt,
+            tuple(dispatch["attachments"]),
+            dispatch["session_id"],
+            dispatch["session_seq"],
+            dispatch["worker_body"],
+            dispatch["request_digest"],
+        )
+        return {**receipt, "replayed": dispatch["replayed"] or receipt.get("replayed", False)}
+
+    async def recover_pending(self, user_id: str | None = None, session_id: str | None = None) -> None:
+        """按账本顺序恢复未完成投递，Worker request_id 保证重复调用幂等。"""
+        pending = await asyncio.to_thread(
+            self.repository.pending_dispatches, user_id, session_id
+        )
+        for dispatch in pending:
+            async with self._dispatch_locks[dispatch["session_id"]]:
+                current = await asyncio.to_thread(
+                    self.repository.pending_dispatches,
+                    dispatch["user_id"],
+                    dispatch["session_id"],
+                )
+                for current_dispatch in current:
+                    try:
+                        await self._deliver_dispatch(
+                            current_dispatch["user_id"], current_dispatch
+                        )
+                    except WorkerError:
+                        break
+
+    async def control(self, user_id: str, execution_id: str, body: dict) -> dict:
+        """校验本地归属后代理确定性执行控制，并即时同步状态。"""
+        await asyncio.to_thread(self.repository.get, user_id, execution_id)
+        receipt = await self.worker.control(user_id, execution_id, body)
+        result = await self.worker.get(user_id, execution_id)
+        await asyncio.to_thread(
+            self.repository.synchronize, user_id, execution_id, result
+        )
+        return receipt
 
     async def status(self, user_id: str, execution_id: str) -> dict:
         """先校验本地归属，终态缓存避免重复查询和重复助手消息。"""
@@ -73,3 +194,20 @@ class ChatService:
                 "skills": result.get("skills") or [],
             }
         return synced
+
+    async def download(self, user_id: str, execution_id: str, artifact_id: str):
+        """仅代理本地或最新同步已发布的最终或阶段产物。"""
+        current = await asyncio.to_thread(self.repository.get, user_id, execution_id)
+        matched = next(
+            (item for item in current.get("artifacts", []) if item.get("artifact_id") == artifact_id),
+            None,
+        )
+        if matched is None and (current["state"] == "paused" or artifact_id.startswith("stage_")) and current["state"] != "ended":
+            current = await self.status(user_id, execution_id)
+            matched = next(
+                (item for item in current.get("artifacts", []) if item.get("artifact_id") == artifact_id),
+                None,
+            )
+        if current["state"] not in {"paused", "ended"} or matched is None:
+            raise WorkerError(404, "artifact_unavailable")
+        return matched, await self.worker.download(user_id, execution_id, artifact_id)

@@ -15,8 +15,10 @@ from adapters.persistence.execution_repository import SqlAlchemyExecutionReposit
 from adapters.runtime.in_process_trigger import InProcessExecutionTrigger
 from application.agent_execution import AgentExecutionRunner
 from application.control import ExecutionControl
-from application.ports.execution_repository import CreateExecutionCommand
+from application.ports.execution_repository import CommitStepCommand, CreateExecutionCommand
 from application.ports.model import ModelFinishReason, ModelTurnResult
+from application.ports.execution_repository import ExecutionSnapshot
+from core.execution import ExecutionOutcome, ExecutionState
 
 
 class FixedModel:
@@ -58,6 +60,80 @@ def test_request_runs_once_and_replay_returns_persisted_answer(tmp_path) -> None
         repository.close()
 
     asyncio.run(scenario())
+
+
+def test_context_pause_phrase_routes_to_control_action_without_business_model_step(tmp_path) -> None:
+    """纯暂停消息应由上下文协调快筛处理，并以回执完成本次介入。"""
+    async def scenario() -> None:
+        repository = SqlAlchemyExecutionRepository(create_engine(f"sqlite:///{tmp_path / 'context-pause.db'}"))
+        repository.create_schema()
+        await repository.create_execution(CreateExecutionCommand(
+            "previous", "alice", "previous-req", "previous-digest", "原任务", 8,
+        ))
+        claimed = await repository.claim_execution("previous", "test-holder", 45)
+        assert claimed is not None
+        await repository.pause_execution(
+            execution_id="previous", expected_epoch=claimed.epoch,
+            expected_intent_version=claimed.intent_version, used_model_steps=0, reason="测试暂停",
+        )
+        previous = await repository.get_execution("previous", "alice")
+        model = FixedModel()
+        runner = AgentExecutionRunner(repository, UnifiedExecutionGraph(None, model, 500))
+        await repository.create_execution(CreateExecutionCommand(
+            "intervention", "alice", "req", "digest", "暂停", 2,
+            context_execution_ids=("previous",),
+        ))
+        await runner.run_execution("intervention")
+        stored = await repository.get_execution("intervention", "alice")
+        assert stored.completion_scope == "control_action"
+        assert stored.outcome is ExecutionOutcome.COMPLETE
+        assert stored.used_model_steps == 0
+        assert model.calls == 0
+        assert previous.state is ExecutionState.PAUSED
+        repository.close()
+
+    asyncio.run(scenario())
+
+
+def test_handover_timeout_fails_intervention_and_releases_predecessor_barrier(tmp_path, monkeypatch) -> None:
+    """前序 worker 不回执时，协调在排空期限内失败并清除临时屏障。"""
+    import application.agent_execution as agent_execution_module
+
+    monkeypatch.setattr(agent_execution_module, "DRAIN_TIMEOUT_SECONDS", 0.02)
+    repository = SqlAlchemyExecutionRepository(create_engine(f"sqlite:///{tmp_path / 'handover-timeout.db'}"))
+    repository.create_schema()
+
+    async def scenario() -> None:
+        await repository.create_execution(
+            CreateExecutionCommand("previous", "alice", "previous-req", "previous-digest", "原任务", 8)
+        )
+        previous_lease = await repository.claim_execution("previous", "stalled-worker", 45)
+        assert previous_lease is not None
+        await repository.create_execution(CreateExecutionCommand(
+            "intervention", "alice", "req", "digest", "暂停", 2,
+            context_execution_ids=("previous",),
+        ))
+        intervention_lease = await repository.claim_execution("intervention", "intervention-worker", 45)
+        assert intervention_lease is not None
+        assert intervention_lease.coordination_phase == "pending_intent"
+        assert intervention_lease.context_execution_ids == ("previous",)
+        runner = AgentExecutionRunner(repository, UnifiedExecutionGraph(None, FixedModel(), 500))
+
+        await asyncio.wait_for(runner.run(intervention_lease), timeout=1)
+
+        stored_intervention = await repository.get_execution("intervention", "alice")
+        stored_previous = await repository.get_execution("previous", "alice")
+        assert stored_intervention.state is ExecutionState.ENDED
+        assert stored_intervention.outcome is ExecutionOutcome.FAILED
+        assert stored_intervention.failure_reason == "前序未返回可验证的交接快照"
+        assert stored_previous.state is ExecutionState.RUNNING
+        assert stored_previous.barrier_by_execution_id is None
+        assert stored_previous.handover_command is None
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        repository.close()
 
 
 def test_model_exception_is_recorded_without_leaking_exception_message(tmp_path) -> None:
@@ -148,15 +224,18 @@ def test_lost_lease_cancels_blocked_model(tmp_path, monkeypatch) -> None:
 
     async def scenario() -> None:
         cancelled = asyncio.Event()
+        model_started = asyncio.Event()
 
         class BlockedModel:
             async def generate(self, messages, tools=(), max_output_tokens=None):
+                model_started.set()
                 try:
                     await asyncio.Future()
                 finally:
                     cancelled.set()
 
         async def reject_renewal(execution_id, holder, epoch, ttl):
+            await asyncio.wait_for(model_started.wait(), timeout=1)
             return False
 
         monkeypatch.setattr(repository, "renew_execution", reject_renewal)
@@ -235,6 +314,84 @@ def test_in_process_trigger_reschedules_immediately_when_triggered_during_run() 
             await asyncio.wait_for(second_finished.wait(), timeout=0.5)
             await trigger.wait_for_idle()
             assert runs == ["exec-reschedule", "exec-reschedule"]
+        finally:
+            await trigger.close()
+
+    asyncio.run(scenario())
+
+
+def test_coordination_trigger_has_independent_capacity_from_execution_slots() -> None:
+    """所有协调阶段均使用独立槽位，在业务执行槽位占满时仍可推进。"""
+    async def scenario() -> None:
+        execution_started = asyncio.Event()
+        release_execution = asyncio.Event()
+        coordination_phases = {
+            "pending": "pending_intent",
+            "handover": "waiting_handover",
+            "control": "completed_control",
+        }
+        coordination_started: set[str] = set()
+        all_coordination_started = asyncio.Event()
+
+        async def handler(execution_id: str) -> None:
+            if execution_id == "business":
+                execution_started.set()
+                await release_execution.wait()
+            else:
+                coordination_started.add(execution_id)
+                if len(coordination_started) == len(coordination_phases):
+                    all_coordination_started.set()
+
+        async def get_coordination_phase(execution_id: str) -> str:
+            return coordination_phases.get(execution_id, "executing")
+
+        trigger = InProcessExecutionTrigger(
+            handler,
+            max_concurrent=1,
+            max_concurrent_coordination=1,
+            get_coordination_phase=get_coordination_phase,
+        )
+        try:
+            await trigger.trigger("business")
+            await asyncio.wait_for(execution_started.wait(), timeout=1.0)
+            for execution_id in coordination_phases:
+                await trigger.trigger(execution_id)
+            await asyncio.wait_for(all_coordination_started.wait(), timeout=0.5)
+            assert coordination_started == set(coordination_phases)
+        finally:
+            release_execution.set()
+            await trigger.close()
+
+    asyncio.run(scenario())
+
+
+def test_coordination_phase_transition_reschedules_into_execution_slot() -> None:
+    """协调阶段结束并持久化进入 executing 后，触发器重新领取业务执行槽位。"""
+    async def scenario() -> None:
+        phase = "pending_intent"
+        phases_seen: list[str] = []
+        execution_finished = asyncio.Event()
+
+        async def get_coordination_phase(execution_id: str) -> str:
+            return phase
+
+        async def handler(execution_id: str) -> None:
+            nonlocal phase
+            phases_seen.append(phase)
+            if phase == "pending_intent":
+                phase = "executing"
+            else:
+                execution_finished.set()
+
+        trigger = InProcessExecutionTrigger(
+            handler,
+            get_coordination_phase=get_coordination_phase,
+        )
+        try:
+            await trigger.trigger("intervention")
+            await asyncio.wait_for(execution_finished.wait(), timeout=1.0)
+            await trigger.wait_for_idle()
+            assert phases_seen == ["pending_intent", "executing"]
         finally:
             await trigger.close()
 

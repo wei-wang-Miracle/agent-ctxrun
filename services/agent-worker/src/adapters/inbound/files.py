@@ -4,7 +4,7 @@
     1. 提供 `/v1/files` 通用小文件上传入口（支持任意格式，按用户隔离内容寻址写入 MinIO 并记录元数据）；
     2. 在 `/v1/executions` 创建执行时校验输入可用性并按 `verification.select_file_rule` 规划通用或专项任务；
     3. 保留 `/v1/file-executions` 显式 CSV 合并入口，并提供通用产物校验与流式下载接口。
-设计边界：不运行沙箱或模型，不跳过核心门禁；仅在执行已 `complete` 且存在真实产物时开放下载。
+设计边界：不运行沙箱或模型，不跳过核心门禁；仅发布已提交清单中的真实产物。
 协作关系：与 `api.py` 同属入站适配层，通过 `app.state.resolve_files` / `describe_files` 挂接文件能力，
           向下调用 `ExecutionControl`、`ExecutionRepositoryPort`、`ObjectStorePort` 与 `verification.py`。
 """
@@ -27,7 +27,7 @@ from application.verification import (
     digest,
     select_file_rule,
 )
-from core.execution import ExecutionOutcome, RequestConflictError
+from core.execution import ExecutionState, RequestConflictError
 
 _MAX_INPUT_BYTES = 64 * 1024 * 1024
 _UPLOAD_CHUNK_BYTES = 256 * 1024
@@ -111,41 +111,34 @@ def install_files(app, control, repository, store, *, max_input_bytes: int = _MA
 
     async def describe_files(execution):
         """
-        功能：为已完成执行组装可交付产物清单与服务端核验证据。
-        作用：同时支持有文件产出的任务（CSV 合并或通用文件加工）与纯文本分析型文件任务。
+        功能：为执行组装已提交的最终产物或阶段产物清单与服务端核验证据。
+        作用：从 exec_artifacts 统一读取主交付、辅助材料与最新阶段快照产物，并从执行快照读取核验证据。
         """
-        if execution.outcome != ExecutionOutcome.COMPLETE:
-            return [], None
-        job = await repository.file_job(execution.execution_id)
-        if not job or not job[1]:
-            return [], None
-        evidence = job[1]
-
-        # 分支 1：存在可下载物理产物（CSV 专项合并产物或通用加工输出文件）
-        if "object_key" in evidence:
-            filename = evidence.get("filename", "result.csv")
-            artifact = dict(
-                artifact_id="result",
-                filename=filename,
-                object_key=evidence["object_key"],
-                size_bytes=evidence["size"],
-                sha256=evidence["sha256"],
-            )
-            verification = dict(
-                rule_version=evidence["rule"],
-                input_versions=evidence["inputs"],
-                artifact_version=evidence["sha256"],
-                checks=evidence["checks"],
-            )
-            return [artifact], verification
-
-        # 分支 2：通用文件分析/统计/问答任务（无文件产物，仅文本答复与核验证据）
-        verification = dict(
-            rule_version=evidence.get("rule", "general.file_analysis.v1"),
-            input_versions=evidence.get("inputs", []),
-            checks=evidence["checks"],
-        )
-        return [], verification
+        artifacts: list[dict] = []
+        verification = getattr(execution, "verification", None)
+        if execution.state in (ExecutionState.PAUSED, ExecutionState.ENDED):
+            if hasattr(repository, "list_artifacts"):
+                rows = await repository.list_artifacts(execution.execution_id)
+                for item in rows:
+                    kind = item.get("artifact_kind", "final")
+                    if kind == "stage":
+                        if not execution.latest_snapshot_id:
+                            continue
+                        if item.get("snapshot_id") not in (None, execution.latest_snapshot_id):
+                            continue
+                    art = dict(item)
+                    art.setdefault("role", "supporting" if kind == "stage" else "primary")
+                    artifacts.append(art)
+            if execution.latest_snapshot_id and not any(a.get("artifact_kind") == "stage" for a in artifacts):
+                snapshot = await repository.get_stage_snapshot(execution.latest_snapshot_id)
+                if snapshot is not None and snapshot.execution_id == execution.execution_id:
+                    for index, item in enumerate(snapshot.stage_artifacts):
+                        artifact = dict(item)
+                        artifact.setdefault("artifact_id", f"stage_{index}")
+                        artifact.setdefault("artifact_kind", "stage")
+                        artifact.setdefault("role", "supporting")
+                        artifacts.append(artifact)
+        return artifacts, verification
 
     app.state.resolve_files = resolve_files
     app.state.describe_files = describe_files
@@ -269,21 +262,23 @@ def install_files(app, control, repository, store, *, max_input_bytes: int = _MA
         artifact_id: str = "result",
         user: str = Header(alias="X-User-ID"),
     ):
-        """核对归属与终态后，按实际文件名和 MIME 类型流式交付已锁定的不可变产物。"""
+        """核对归属与已提交产物清单后，按实际文件名和 MIME 类型流式交付不可变产物。"""
         execution = await control.get(user_id=user, execution_id=execution_id)
-        if execution is None or execution.outcome != ExecutionOutcome.COMPLETE:
+        if execution is None:
             raise HTTPException(404, "无可下载产物")
-        job = await repository.file_job(execution_id)
-        if not job or not job[1] or "object_key" not in job[1]:
-            raise HTTPException(404, "无可下载产物")
-        evidence = job[1]
-        if artifact_id not in {"result", evidence.get("sha256"), evidence.get("filename")}:
+        artifacts, _ = await describe_files(execution)
+        evidence = next((item for item in artifacts if item.get("artifact_id") == artifact_id), None)
+        if evidence is None or "object_key" not in evidence:
             raise HTTPException(404, "产物不存在")
-        filename = evidence.get("filename", "result.csv")
-        media_type = evidence.get("content_type", "text/csv")
+        filename = evidence.get("filename", "artifact.bin")
+        media_type = evidence.get("content_type") or mimetypes.guess_type(filename)[0] or "application/octet-stream"
+        expected_size = evidence.get("size_bytes", evidence.get("size"))
+        expected_sha256 = evidence.get("sha256")
+        if not isinstance(expected_size, int) or not isinstance(expected_sha256, str):
+            raise HTTPException(404, "产物不存在")
         ascii_fallback = re.sub(r"[^A-Za-z0-9._-]", "_", filename) or "artifact"
         headers = {
-            "ETag": '"' + evidence["sha256"] + '"',
+            "ETag": '"' + expected_sha256 + '"',
             "Content-Disposition": f"attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{quote(filename)}",
         }
         open_stream = getattr(store, "open_read_stream", None)
@@ -291,7 +286,7 @@ def install_files(app, control, repository, store, *, max_input_bytes: int = _MA
         if callable(open_stream):
             if callable(head_fn):
                 meta = await head_fn(evidence["object_key"])
-                if meta is None or meta.size_bytes != evidence["size"]:
+                if meta is None or meta.size_bytes != expected_size or meta.sha256 != expected_sha256:
                     raise HTTPException(502, "产物校验失败")
             return StreamingResponse(
                 open_stream(evidence["object_key"], chunk_size=65536),
@@ -299,7 +294,7 @@ def install_files(app, control, repository, store, *, max_input_bytes: int = _MA
                 headers=headers,
             )
         data = await store.get_bytes(evidence["object_key"])
-        if len(data) != evidence["size"] or digest(data) != evidence["sha256"]:
+        if len(data) != expected_size or digest(data) != expected_sha256:
             raise HTTPException(502, "产物校验失败")
         return StreamingResponse(
             (data[i : i + 65536] for i in range(0, len(data), 65536)),

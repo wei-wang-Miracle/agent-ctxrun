@@ -9,10 +9,12 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import asdict
 import inspect
 import json
+import logging
 import mimetypes
 import posixpath
 import re
@@ -48,11 +50,14 @@ from core.context_budget import (
 )
 from core.loop_guard import LoopAction, LoopProgressGuard
 
+logger = logging.getLogger(__name__)
+
 _MAX_ARTIFACT_BYTES = 64 * 1024 * 1024
 _DEFAULT_MAX_INPUT_CHARS = 120_000
 _CONTINUATION_CHUNK_NAME = "length_continuation_chunk"
 _SCRIPT_SUFFIXES = {".py", ".sh", ".bash", ".zsh"}
 _SCRATCH_SUFFIXES = {".txt", ".log", ".tmp", ".bak", ".out"}
+_REPORT_SUFFIXES = {".md", ".pdf", ".docx", ".pptx", ".html", ".htm", ".xlsx"}
 
 
 def _apply_context_window_budget(
@@ -178,10 +183,11 @@ def _pick_work_artifact(
     *,
     final_answer: str = "",
     mtimes: dict[str, float] | None = None,
+    fresh_paths: set[str] | None = None,
 ) -> str | None:
     """
-    功能：从 `/work` 产出的文件列表里挑选最可能作为最终交付物的文件路径。
-    作用：优先忽略 `.py`/`.sh` 临时脚本，综合最终答复点名、结构化报告后缀与修改时间，避免中间 `.txt` 覆盖 `.md` 等正式交付物。
+    功能：从 `/work` 产出的文件列表里挑选最可能作为主交付物的文件路径。
+    作用：优先忽略 `.py`/`.sh` 临时脚本与前序未修改文件，综合正文点名、报告类后缀（`.md`/`.pdf`/`.xlsx` 等）与修改时间。
     """
     if not paths:
         return None
@@ -191,24 +197,30 @@ def _pick_work_artifact(
         if not answer_text:
             return 0
         work_token = f"/work/{rel_path}"
-        if re.search(rf"(?<![A-Za-z0-9_./-]){re.escape(work_token)}(?![A-Za-z0-9_.-])", answer_text):
-            return 2
         basename = rel_path.rsplit("/", 1)[-1]
-        if re.search(rf"(?<![A-Za-z0-9_.-]){re.escape(basename)}(?![A-Za-z0-9_.-])", answer_text):
+        if (
+            re.search(rf"(?<![A-Za-z0-9_./-]){re.escape(work_token)}(?![A-Za-z0-9_.-])", answer_text)
+            or re.search(rf"(?<![A-Za-z0-9_.-]){re.escape(basename)}(?![A-Za-z0-9_.-])", answer_text)
+        ):
             return 1
         return 0
 
-    def _score(item: tuple[int, str]) -> tuple[int, int, int, float, int]:
+    def _score(item: tuple[int, str]) -> tuple[int, int, int, int, float, int]:
         index, rel_path = item
         suffix = ("." + rel_path.rsplit(".", 1)[-1].lower()) if "." in rel_path else ""
         is_non_script = 0 if suffix in _SCRIPT_SUFFIXES else 1
-        deliverable_tier = (
-            0
-            if suffix in _SCRIPT_SUFFIXES
-            else (1 if suffix in _SCRATCH_SUFFIXES else 2)
-        )
+        is_fresh = 1 if (fresh_paths is None or rel_path in fresh_paths) else 0
+        if suffix in _SCRIPT_SUFFIXES:
+            deliverable_tier = 0
+        elif suffix in _SCRATCH_SUFFIXES:
+            deliverable_tier = 1
+        elif suffix in _REPORT_SUFFIXES:
+            deliverable_tier = 3
+        else:
+            deliverable_tier = 2
         return (
             is_non_script,
+            is_fresh,
             _mention_rank(rel_path),
             deliverable_tier,
             float((mtimes or {}).get(rel_path, 0.0)),
@@ -286,6 +298,7 @@ class UnifiedExecutionGraph:
         max_tokens: int,
         *,
         max_input_chars: int = _DEFAULT_MAX_INPUT_CHARS,
+        max_stage_artifact_bytes: int = _MAX_ARTIFACT_BYTES,
     ):
         """
         功能：注入可选沙箱工厂（无 `files` 配置时可为 `None`）、模型端口、输出上限与输入上下文预算。
@@ -294,6 +307,7 @@ class UnifiedExecutionGraph:
         self.model = model
         self.max_tokens = max_tokens
         self.max_input_chars = max_input_chars
+        self.max_stage_artifact_bytes = max_stage_artifact_bytes
 
     async def invoke(
         self,
@@ -310,6 +324,8 @@ class UnifiedExecutionGraph:
         external_tools: ExternalToolsPort | None = None,
         authorize_external_tool: Callable[[ExternalToolPermission], Awaitable[bool]] | None = None,
         persist_artifacts: bool = True,
+        check_interrupt: Callable[[], Awaitable[str | None]] | None = None,
+        on_keep_running_snapshot: Callable[[tuple[dict, ...], bytes | None, tuple[dict, ...], bool], Awaitable[None]] | None = None,
     ) -> ExecutionGraphResult:
         """
         功能：按统一执行循环推进任务并返回文本答复、可选交付字节、步数与暂停原因。
@@ -320,6 +336,13 @@ class UnifiedExecutionGraph:
         candidate_content_type: str | None = None
         final_answer: str | None = None
         paused_reason: str | None = None
+        handover_messages: tuple[dict, ...] = ()
+        handover_archive: bytes | None = None
+        handover_overflow = False
+        handover_artifacts: tuple[dict, ...] = ()
+        delivered_artifacts: tuple[dict, ...] = ()
+        declared_artifacts: list[dict[str, str]] | None = None
+        handover_requested = False
         failure = "模型预算用尽，尚未完成任务"
         loop_guard = LoopProgressGuard()
 
@@ -372,11 +395,45 @@ class UnifiedExecutionGraph:
 
         try:
             policy = StepBudgetPolicy(execution.max_model_steps)
+            async def _list_work_mtimes(sandbox_inst) -> tuple[list[str], dict[str, float]]:
+                rc_ls, listed = await sandbox_inst.run(
+                    "/bin/bash",
+                    "-c",
+                    "find /work -maxdepth 3 -type f ! -path '*/.*' | sed 's#^/work/##' | sort",
+                )
+                rel_paths = [
+                    line.strip()
+                    for line in listed.decode(errors="replace").splitlines()
+                    if line.strip()
+                ] if rc_ls == 0 else []
+                mtimes: dict[str, float] = {}
+                if rel_paths:
+                    rc_stat, stat_raw = await sandbox_inst.run(
+                        "python3",
+                        "-c",
+                        "import json,os,sys; print(json.dumps({p: os.path.getmtime('/work/'+p) for p in sys.argv[1:] if os.path.exists('/work/'+p)}))",
+                        *rel_paths,
+                    )
+                    if rc_stat == 0:
+                        try:
+                            parsed_mtimes = json.loads(stat_raw.decode(errors="replace"))
+                            if isinstance(parsed_mtimes, dict):
+                                mtimes = {
+                                    str(k): float(v)
+                                    for k, v in parsed_mtimes.items()
+                                    if isinstance(v, (int, float))
+                                }
+                        except Exception:
+                            mtimes = {}
+                return rel_paths, mtimes
+
+            initial_work_mtimes: dict[str, float] = {}
             try:
                 if resume is not None and resume[1]:
                     sandbox = await lazy_sandbox.ensure()
                     await sandbox.restore_workspace(resume[1])
                     mounted = getattr(sandbox, "named_inputs", mounted)
+                    _, initial_work_mtimes = await _list_work_mtimes(sandbox)
 
                 async def next_step(
                     messages: list[ModelMessage],
@@ -389,18 +446,79 @@ class UnifiedExecutionGraph:
                     作用：在中间步及预算耗尽、提前暂停等未交付退出场景均持久化现场，避免已完成工作与工具历史丢失。
                     """
                     if (not done or force_persist) and save_step is not None:
-                        archive = (
-                            await lazy_sandbox.instance.snapshot_workspace()
-                            if lazy_sandbox.instance is not None
-                            else b""
-                        )
+                        archive = b""
+                        if lazy_sandbox.instance is not None:
+                            try:
+                                archive = await lazy_sandbox.instance.snapshot_workspace()
+                            except ValueError:
+                                archive = b""
                         saved = await save_step([asdict(message) for message in messages], archive)
                         done = done or (not saved)
                     return {"messages": [asdict(message) for message in messages], "done": done}
 
+                async def collect_handover_payload() -> tuple[bytes | None, tuple[dict, ...], bool]:
+                    """在热沙箱内导出工作区归档与阶段产物；归档超限时降级跳过归档并标记缺口。"""
+                    archive: bytes | None = None
+                    overflow = False
+                    artifacts: list[dict] = []
+                    if lazy_sandbox.instance is not None:
+                        try:
+                            archive = await lazy_sandbox.instance.snapshot_workspace()
+                        except ValueError:
+                            archive = None
+                            overflow = True
+                        rc_ls, listed = await lazy_sandbox.instance.run(
+                            "/bin/bash",
+                            "-c",
+                            "find /work -maxdepth 3 -type f ! -path '*/.*' | sed 's#^/work/##' | sort",
+                        )
+                        if rc_ls == 0:
+                            for rel_path in listed.decode(errors="replace").splitlines():
+                                rel_path = rel_path.strip()
+                                if not rel_path or rel_path.startswith("/") or ".." in rel_path.split("/"):
+                                    continue
+                                rc_file, payload = await lazy_sandbox.instance.run(
+                                    "/bin/cat", "--", f"/work/{rel_path}"
+                                )
+                                if rc_file == 0 and len(payload) <= self.max_stage_artifact_bytes:
+                                    filename = rel_path.rsplit("/", 1)[-1]
+                                    artifacts.append({
+                                        "filename": filename,
+                                        "path": rel_path,
+                                        "content": payload,
+                                        "content_type": mimetypes.guess_type(filename)[0] or "application/octet-stream",
+                                    })
+                    return archive, tuple(artifacts), overflow
+
+                async def wait_for_barrier_or_handover(current_messages: list[ModelMessage]) -> bool:
+                    """在派发前处理未决可逆屏障驻留、不停机拍照或停机交接；返回 True 表示应退出图交接。"""
+                    nonlocal handover_messages, handover_archive, handover_artifacts, handover_overflow, handover_requested
+                    if check_interrupt is None:
+                        return False
+                    while True:
+                        signal = await check_interrupt()
+                        if signal is None:
+                            return False
+                        if signal == "park":
+                            await asyncio.sleep(0.05)
+                            continue
+                        if signal == "keep_running_snapshot":
+                            snap_msgs = tuple(asdict(message) for message in current_messages)
+                            archive, artifacts, overflow = await collect_handover_payload()
+                            if on_keep_running_snapshot is not None:
+                                await on_keep_running_snapshot(snap_msgs, archive, artifacts, overflow)
+                            continue
+                        handover_requested = True
+                        handover_messages = tuple(asdict(message) for message in current_messages)
+                        handover_archive, handover_artifacts, handover_overflow = await collect_handover_payload()
+                        await next_step(current_messages, True, force_persist=True)
+                        return True
+
                 async def step(state):
                     """消费一次模型预算，整批校验并执行工具，再按任务模式检查收尾条件。"""
                     nonlocal used, verified_candidate, candidate_filename, candidate_content_type, final_answer, paused_reason, failure
+                    nonlocal handover_messages, handover_archive, handover_artifacts, handover_overflow, handover_requested
+                    nonlocal delivered_artifacts, declared_artifacts
                     messages = _decode_messages(state["messages"])
                     model_messages, overflow_pause, overflow_fail = _apply_context_window_budget(
                         messages,
@@ -413,12 +531,52 @@ class UnifiedExecutionGraph:
                     if overflow_fail is not None:
                         failure = overflow_fail
                         return {"messages": [asdict(message) for message in messages], "done": True}
+                    if await wait_for_barrier_or_handover(messages):
+                        return {"messages": [asdict(message) for message in messages], "done": True}
                     if not check_step_dispatch_budget(policy, BudgetUsage(used)).is_allowed:
                         return await next_step(messages, True, force_persist=True)
                     if not await record_dispatch(used + 1):
-                        return {"done": True}
+                        if await wait_for_barrier_or_handover(messages):
+                            return {"messages": [asdict(message) for message in messages], "done": True}
+                        if not await record_dispatch(used + 1):
+                            handover_requested = True
+                            handover_messages = tuple(asdict(message) for message in messages)
+                            handover_archive, handover_artifacts, handover_overflow = await collect_handover_payload()
+                            await next_step(messages, True, force_persist=True)
+                            return {"messages": [asdict(message) for message in messages], "done": True}
                     used += 1
-                    result = await self.model.generate(model_messages, active_tools, self.max_tokens)
+                    if check_interrupt is None:
+                        result = await self.model.generate(model_messages, active_tools, self.max_tokens)
+                    else:
+                        model_task = asyncio.create_task(
+                            self.model.generate(model_messages, active_tools, self.max_tokens)
+                        )
+                        interrupted = False
+                        try:
+                            while not model_task.done():
+                                await asyncio.wait({model_task}, timeout=0.05)
+                                if model_task.done():
+                                    break
+                                signal = await check_interrupt()
+                                if signal == "keep_running_snapshot" and on_keep_running_snapshot is not None:
+                                    snap_msgs = tuple(asdict(message) for message in messages)
+                                    archive, artifacts, overflow = await collect_handover_payload()
+                                    await on_keep_running_snapshot(snap_msgs, archive, artifacts, overflow)
+                                    continue
+                                if signal in ("handover", "control"):
+                                    interrupted = True
+                                    model_task.cancel()
+                                    await asyncio.gather(model_task, return_exceptions=True)
+                                    handover_requested = True
+                                    handover_messages = tuple(asdict(message) for message in messages)
+                                    handover_archive, handover_artifacts, handover_overflow = await collect_handover_payload()
+                                    await next_step(messages, True, force_persist=True)
+                                    return {"messages": [asdict(message) for message in messages], "done": True}
+                            result = await model_task
+                        finally:
+                            if not model_task.done() and not interrupted:
+                                model_task.cancel()
+                                await asyncio.gather(model_task, return_exceptions=True)
 
                     # 1. 模型输出因达到最大长度被截断（finish_reason == length）
                     if result.finish_reason == ModelFinishReason.LENGTH:
@@ -517,14 +675,8 @@ class UnifiedExecutionGraph:
                                     if ext_payload and "[不可信外部数据开始" not in ext_payload:
                                         ext_payload = wrap_untrusted_external_text(c.tool_name, ext_payload)
                                     raw_tool_text = f"{0 if ext_res.ok else 1}: {ext_payload}"
-                            else:
-                                async def authorize():
-                                    """派发沙箱工具前先过仓储门禁，确保租约与无挂起控制约束有效。"""
-                                    return await begin_tool(action_id, c.tool_name)
-
-                                sandbox = await lazy_sandbox.ensure()
-                                reply = await run_builtin_sandbox_tool(sandbox, c, authorize=authorize)
-                                if reply is None:
+                            elif c.tool_name == "publish_artifacts":
+                                if not await begin_tool(action_id, c.tool_name):
                                     _pad_unanswered_tool_calls(
                                         messages,
                                         calls,
@@ -532,12 +684,100 @@ class UnifiedExecutionGraph:
                                         "1: 工具调用因并发抢占或控制指令终止",
                                     )
                                     return await next_step(messages, True, force_persist=True)
-                                rc, out = reply
-                                await finish_tool(action_id, rc)
-                                raw_tool_text = f"{rc}: " + out.decode(errors="replace")
+                                raw_items = list(c.arguments.get("artifacts") or ())
+                                normalized_decl: list[dict[str, str]] = []
+                                invalid_reason: str | None = None
+                                for item in raw_items:
+                                    raw_path = str(item.get("path") or "").strip().replace("\\", "/")
+                                    norm_path = posixpath.normpath(raw_path)
+                                    if not norm_path.startswith("/work/") or norm_path == "/work/":
+                                        invalid_reason = f"交付路径必须位于 /work/ 下：{raw_path}"
+                                        break
+                                    rel_path = norm_path[len("/work/"):]
+                                    if not rel_path or rel_path.startswith("../") or ".." in rel_path.split("/"):
+                                        invalid_reason = f"非法交付路径：{raw_path}"
+                                        break
+                                    normalized_decl.append({
+                                        "path": rel_path,
+                                        "role": str(item.get("role") or "primary"),
+                                        "description": str(item.get("description") or "").strip(),
+                                    })
+                                if invalid_reason is None and normalized_decl:
+                                    if lazy_sandbox.instance is None and self.session is None:
+                                        invalid_reason = "当前执行未启用沙箱工作区，无法核验交付文件"
+                                    else:
+                                        sandbox = await lazy_sandbox.ensure()
+                                        for item in normalized_decl:
+                                            rc_chk, chk_out = await sandbox.run(
+                                                "python3",
+                                                "-c",
+                                                "import os,sys; p='/work/'+sys.argv[1]; "
+                                                "print(os.path.getsize(p) if os.path.isfile(p) else -1)",
+                                                item["path"],
+                                            )
+                                            try:
+                                                file_size = int(chk_out.decode(errors="replace").strip()) if rc_chk == 0 else -1
+                                            except ValueError:
+                                                file_size = -1
+                                            if file_size < 0:
+                                                invalid_reason = f"文件不存在：/work/{item['path']}"
+                                                break
+                                            if file_size > self.max_stage_artifact_bytes:
+                                                invalid_reason = f"文件超过单文件大小上限：/work/{item['path']}"
+                                                break
+                                if invalid_reason is not None:
+                                    await finish_tool(action_id, 1)
+                                    raw_tool_text = f"1: 交付声明失败：{invalid_reason}"
+                                else:
+                                    declared_artifacts = normalized_decl
+                                    await finish_tool(action_id, 0)
+                                    p_cnt = sum(1 for i in normalized_decl if i["role"] == "primary")
+                                    s_cnt = sum(1 for i in normalized_decl if i["role"] == "supporting")
+                                    raw_tool_text = f"0: 已登记交付清单（主产物 {p_cnt} 个，辅助材料 {s_cnt} 个）。"
+                            else:
+                                tool_started = False
+
+                                async def authorize():
+                                    """派发沙箱工具前先过仓储门禁，确保租约与无挂起控制约束有效。"""
+                                    nonlocal tool_started
+                                    allowed = await begin_tool(action_id, c.tool_name)
+                                    if allowed:
+                                        tool_started = True
+                                    return allowed
+
+                                sandbox = await lazy_sandbox.ensure()
+                                try:
+                                    reply = await run_builtin_sandbox_tool(sandbox, c, authorize=authorize)
+                                except ValueError as tool_error:
+                                    if tool_started:
+                                        await finish_tool(action_id, 1)
+                                    raw_tool_text = (
+                                        f"1: 工具执行受限（{tool_error}）。"
+                                        "请缩小单次输出范围或将完整结果写入 /work/ 后分段读取。"
+                                    )
+                                else:
+                                    if reply is None:
+                                        _pad_unanswered_tool_calls(
+                                            messages,
+                                            calls,
+                                            idx,
+                                            "1: 工具调用因并发抢占或控制指令终止",
+                                        )
+                                        return await next_step(messages, True, force_persist=True)
+                                    rc, out = reply
+                                    await finish_tool(action_id, rc)
+                                    raw_tool_text = f"{rc}: " + out.decode(errors="replace")
 
                             external_ref: str | None = None
-                            if len(raw_tool_text) > DEFAULT_TOOL_OUTPUT_CHAR_LIMIT and self.session is not None:
+                            is_reading_externalized = (
+                                c.tool_name == "read"
+                                and str(c.arguments.get("path", "")).strip().startswith("/work/.tool_outputs/")
+                            )
+                            if (
+                                not is_reading_externalized
+                                and len(raw_tool_text) > DEFAULT_TOOL_OUTPUT_CHAR_LIMIT
+                                and self.session is not None
+                            ):
                                 candidate_ext_path = f"/work/.tool_outputs/{action_id}.txt"
                                 ext_sandbox = await lazy_sandbox.ensure()
                                 ext_rc, _ = await ext_sandbox.run(
@@ -619,47 +859,65 @@ class UnifiedExecutionGraph:
                         else:
                             text = tail_text
                         if lazy_sandbox.instance is not None and persist_artifacts:
-                            rc_ls, listed = await lazy_sandbox.instance.run(
-                                "/bin/bash",
-                                "-c",
-                                "find /work -maxdepth 3 -type f ! -path '*/.*' | sed 's#^/work/##' | sort",
-                            )
-                            rel_paths = [
-                                line.strip()
-                                for line in listed.decode(errors="replace").splitlines()
-                                if line.strip()
-                            ] if rc_ls == 0 else []
-                            mtimes: dict[str, float] = {}
-                            if len(rel_paths) > 1:
-                                rc_stat, stat_raw = await lazy_sandbox.instance.run(
-                                    "python3",
-                                    "-c",
-                                    "import json,os,sys; print(json.dumps({p: os.path.getmtime('/work/'+p) for p in sys.argv[1:] if os.path.exists('/work/'+p)}))",
-                                    *rel_paths,
+                            collected_delivered: list[dict] = []
+                            if declared_artifacts is not None:
+                                for item in declared_artifacts:
+                                    rc_cat, payload = await lazy_sandbox.instance.run("/bin/cat", "--", f"/work/{item['path']}")
+                                    if rc_cat == 0 and len(payload) <= self.max_stage_artifact_bytes:
+                                        fname = item["path"].rsplit("/", 1)[-1]
+                                        guessed, _ = mimetypes.guess_type(fname)
+                                        collected_delivered.append({
+                                            "path": item["path"],
+                                            "filename": fname,
+                                            "content": payload,
+                                            "content_type": guessed or "application/octet-stream",
+                                            "role": item["role"],
+                                            "description": item.get("description") or None,
+                                        })
+                            else:
+                                rel_paths, mtimes = await _list_work_mtimes(lazy_sandbox.instance)
+                                fresh_paths = {
+                                    p for p in rel_paths
+                                    if p not in initial_work_mtimes or mtimes.get(p, 0.0) > initial_work_mtimes[p] + 1e-6
+                                }
+                                chosen = _pick_work_artifact(
+                                    rel_paths,
+                                    final_answer=text,
+                                    mtimes=mtimes,
+                                    fresh_paths=fresh_paths if fresh_paths else None,
                                 )
-                                if rc_stat == 0:
-                                    try:
-                                        parsed_mtimes = json.loads(stat_raw.decode(errors="replace"))
-                                        if isinstance(parsed_mtimes, dict):
-                                            mtimes = {
-                                                str(k): float(v)
-                                                for k, v in parsed_mtimes.items()
-                                                if isinstance(v, (int, float))
-                                            }
-                                    except Exception:
-                                        mtimes = {}
-                            chosen = _pick_work_artifact(
-                                rel_paths,
-                                final_answer=text,
-                                mtimes=mtimes,
-                            )
-                            if chosen is not None:
-                                rc_cat, payload = await lazy_sandbox.instance.run("/bin/cat", "--", f"/work/{chosen}")
-                                if rc_cat == 0 and len(payload) <= _MAX_ARTIFACT_BYTES:
-                                    verified_candidate = payload
-                                    candidate_filename = chosen.rsplit("/", 1)[-1]
-                                    guessed, _ = mimetypes.guess_type(candidate_filename)
-                                    candidate_content_type = guessed or "application/octet-stream"
+                                candidate_paths: list[tuple[str, str]] = []
+                                if chosen is not None:
+                                    candidate_paths.append((chosen, "primary"))
+                                for p in rel_paths:
+                                    if p == chosen or p not in fresh_paths:
+                                        continue
+                                    suffix = ("." + p.rsplit(".", 1)[-1].lower()) if "." in p else ""
+                                    if suffix in _SCRIPT_SUFFIXES or suffix in _SCRATCH_SUFFIXES:
+                                        continue
+                                    candidate_paths.append((p, "supporting"))
+                                for rel_path, role in candidate_paths:
+                                    rc_cat, payload = await lazy_sandbox.instance.run("/bin/cat", "--", f"/work/{rel_path}")
+                                    if rc_cat == 0 and len(payload) <= self.max_stage_artifact_bytes:
+                                        fname = rel_path.rsplit("/", 1)[-1]
+                                        guessed, _ = mimetypes.guess_type(fname)
+                                        collected_delivered.append({
+                                            "path": rel_path,
+                                            "filename": fname,
+                                            "content": payload,
+                                            "content_type": guessed or "application/octet-stream",
+                                            "role": role,
+                                            "description": None,
+                                        })
+                            if collected_delivered:
+                                delivered_artifacts = tuple(collected_delivered)
+                                primary_item = next(
+                                    (item for item in collected_delivered if item["role"] == "primary"),
+                                    collected_delivered[0],
+                                )
+                                verified_candidate = primary_item["content"]
+                                candidate_filename = primary_item["filename"]
+                                candidate_content_type = primary_item["content_type"]
 
                         if text or verified_candidate is not None:
                             final_answer = text or None
@@ -711,13 +969,16 @@ class UnifiedExecutionGraph:
                         f"{execution.goal}\n\n"
                         f"已挂载只读输入文件（位于 /inputs/，不可修改）：\n{file_desc}\n"
                         "可用内置工具：ls（列目录）、glob（查文件）、grep（搜文本）、read（读取/按行分段读）、"
-                        "write（写入/append追加）、str_replace（精准局部替换）、bash（仅 /work 目录可读写，/inputs 与 /skills 只读，沙箱禁网）。\n"
-                        "请根据用户目标实际读取并处理文件：若为分析/解析/统计类问题，请在最终答复中给出准确结论；"
-                        f"若需要导出文件，请写入 /work/ 并在答复中说明产物文件名。{skill_section}"
+                        "write（写入/append追加）、str_replace（精准局部替换）、bash（仅 /work 目录可读写，/inputs 与 /skills 只读，沙箱禁网）、"
+                        "publish_artifacts（声明正式交付给用户的文件，区分 primary 主产物与 supporting 辅助材料）。\n"
+                        "请根据用户目标实际读取并处理文件：若仅需问答无需交付文件，可直接答复（或调用 publish_artifacts(artifacts=[])）；"
+                        "若生成了报告或数据文件，请在结束前调用 publish_artifacts 明确区分 primary（主交付产物）与 supporting（可选核验/辅助材料）。\n"
+                        "面向用户的最终答复请直接用清晰的业务语言呈现结论，不要暴露 `/work/`、`/inputs/`、`/skills/`、`is_verified`、MD5/SHA256 等内部路径或技术实现细节；"
+                        f"交付文件会由系统自动渲染下载卡片，无需在正文中罗列路径。{skill_section}"
                     )
                 elif self.session is not None:
                     work_hint = (
-                        "计算脚本或生成交付文件（写入 `/work/`），可按需调用内置工具"
+                        "计算脚本或生成交付文件（写入 `/work/` 并调用 `publish_artifacts` 声明 primary/supporting），可按需调用内置工具"
                         if persist_artifacts
                         else "计算脚本或执行 Skill 脚本（`/work/` 仅作临时运行目录，请直接以文本答复交付完整结论），可按需调用内置工具"
                     )
@@ -725,7 +986,8 @@ class UnifiedExecutionGraph:
                         f"{execution.goal}\n\n"
                         f"如问题可直接作答，请直接给出准确完整的文本回复；如需查询只读 Skill（`/skills/`）、"
                         f"{work_hint}"
-                        "（`ls`、`glob`、`grep`、`read`、`write`、`str_replace`、`bash`）。"
+                        "（`ls`、`glob`、`grep`、`read`、`write`、`str_replace`、`bash`、`publish_artifacts`）。\n"
+                        "面向用户的最终答复请直接用清晰的业务语言呈现结论，不要暴露 `/work/`、`/inputs/`、`/skills/`、`is_verified`、MD5/SHA256 等内部路径或技术实现细节。"
                         f"{skill_section}"
                     )
                 else:
@@ -745,7 +1007,7 @@ class UnifiedExecutionGraph:
                 if execution.system_prompt:
                     messages.append(ModelMessage(ModelRole.SYSTEM, execution.system_prompt))
                 messages.append(ModelMessage(ModelRole.USER, prompt))
-                initial = resume[0] if resume is not None else [asdict(message) for message in messages]
+                initial = resume[0] if (resume is not None and resume[0]) else [asdict(message) for message in messages]
                 saver = None
                 config = {"recursion_limit": policy.max_model_steps + 2}
                 if persist_checkpoint is not None:
@@ -755,6 +1017,11 @@ class UnifiedExecutionGraph:
             finally:
                 await lazy_sandbox.close()
         except Exception as error:
+            logger.exception(
+                "UnifiedExecutionGraph execution failed: execution_id=%s used_model_steps=%s",
+                getattr(execution, "execution_id", "unknown"),
+                used,
+            )
             return ExecutionGraphResult(
                 used,
                 failure=f"任务执行失败（{type(error).__name__}）",
@@ -768,6 +1035,12 @@ class UnifiedExecutionGraph:
             candidate_filename=candidate_filename,
             candidate_content_type=candidate_content_type,
             paused_reason=paused_reason,
+            handover_requested=handover_requested,
+            handover_messages=handover_messages,
+            workspace_archive=handover_archive,
+            workspace_overflow=handover_overflow,
+            stage_artifacts=handover_artifacts,
+            delivered_artifacts=delivered_artifacts,
             can_continue_via_dependencies=(
                 verified_candidate is None
                 and final_answer is None

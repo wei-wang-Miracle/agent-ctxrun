@@ -38,6 +38,82 @@ model:
     assert "do-not-print" not in repr(config)
 
 
+def test_loads_intervention_limits_and_derives_coordination_capacity(tmp_path) -> None:
+    """验证介入时限、归档上限和协调并发默认值/显式值进入强类型配置。"""
+    config_file = tmp_path / "worker.yaml"
+    config_file.write_text(
+        """version: 1
+worker:
+  max_concurrent_executions: 3
+  drain_timeout_seconds: 8.5
+  intent_timeout_seconds: 12
+database: {dsn_env: DATABASE_DSN}
+model:
+  adapter: openai_compatible
+  provider: deepseek
+  name: deepseek-chat
+  api_key_env: DEEPSEEK_KEY
+files:
+  sandbox: docker
+  endpoint: minio:9000
+  bucket: worker
+  access_key_env: MINIO_ACCESS_KEY
+  secret_key_env: MINIO_SECRET_KEY
+  max_workspace_archive_bytes: 33554432
+  max_stage_artifact_bytes: 8388608
+""",
+        encoding="utf-8",
+    )
+
+    config = load_config(
+        config_file,
+        environ={
+            "DATABASE_DSN": "postgresql+asyncpg://db",
+            "DEEPSEEK_KEY": "key",
+            "MINIO_ACCESS_KEY": "ak",
+            "MINIO_SECRET_KEY": "sk",
+        },
+    )
+
+    assert config.worker.max_concurrent_coordinations == 6
+    assert config.worker.drain_timeout_seconds == 8.5
+    assert config.worker.intent_timeout_seconds == 12
+    assert config.files is not None
+    assert config.files.max_workspace_archive_bytes == 33554432
+    assert config.files.max_stage_artifact_bytes == 8388608
+
+
+def test_coordination_capacity_can_be_configured_and_is_at_least_four_by_default() -> None:
+    """验证协调槽可覆盖默认值，且较小业务并发仍至少有四个协调槽。"""
+    from bootstrap.config import WorkerConfig
+
+    assert WorkerConfig(max_concurrent_executions=1).max_concurrent_coordinations == 4
+    assert WorkerConfig(max_concurrent_executions=8).max_concurrent_coordinations == 16
+    assert WorkerConfig(
+        max_concurrent_executions=8,
+        max_concurrent_coordinations=5,
+    ).max_concurrent_coordinations == 5
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"max_concurrent_executions": 0},
+        {"max_concurrent_coordinations": 0},
+        {"drain_timeout_seconds": 0},
+        {"intent_timeout_seconds": -1},
+    ],
+)
+def test_rejects_non_positive_intervention_limits(values) -> None:
+    """验证业务/协调槽与介入时限均拒绝非正配置值。"""
+    from pydantic import ValidationError
+
+    from bootstrap.config import WorkerConfig
+
+    with pytest.raises(ValidationError):
+        WorkerConfig(**values)
+
+
 def test_accepts_custom_openai_compatible_private_endpoint(tmp_path) -> None:
     """验证兼容私有部署可通过配置自定义 API base URL。"""
     config_file = tmp_path / "worker.yaml"

@@ -14,7 +14,7 @@ from dataclasses import dataclass
 import re
 
 
-DEFAULT_TOOL_OUTPUT_CHAR_LIMIT = 8192
+DEFAULT_TOOL_OUTPUT_CHAR_LIMIT = 12_000
 _BASH_EXIT_MARKER_TAIL_RE = re.compile(r"(?:\nExit Code: -?\d+|\n?Command exited with code -?\d+|\n?\d+: .*)\s*$")
 
 
@@ -116,8 +116,8 @@ def format_tool_output_with_external_ref(
     *,
     char_limit: int = DEFAULT_TOOL_OUTPUT_CHAR_LIMIT,
     external_path: str | None = None,
-    head_chars: int = 1600,
-    tail_chars: int = 1600,
+    head_chars: int = 2000,
+    tail_chars: int = 1000,
 ) -> BudgetedToolOutput:
     """
     功能：处理过长工具输出——优先外置全量内容并生成结构化摘要，否则退回首尾保留截断。

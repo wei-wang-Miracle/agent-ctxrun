@@ -202,10 +202,10 @@ def test_live_minio_batched_csv_shards_upload_and_assembly(tmp_path):
             shards = await repo.list_batch_shards(execution_id)
             assert len(shards) >= 2
             created_keys.extend(s["object_key"] for s in shards)
-            job = await repo.file_job(execution_id)
-            assert job is not None and job[1] is not None
-            created_keys.append(job[1]["object_key"])
-            assert await store.get_bytes(job[1]["object_key"]) == csv_a + b"3,gamma\n4,delta\n"
+            arts = await repo.list_artifacts(execution_id)
+            assert len(arts) == 1
+            created_keys.append(arts[0]["object_key"])
+            assert await store.get_bytes(arts[0]["object_key"]) == csv_a + b"3,gamma\n4,delta\n"
         finally:
             for obj_key in set(created_keys):
                 try:

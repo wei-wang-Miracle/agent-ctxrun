@@ -49,8 +49,21 @@ class _StrictModel(BaseModel):
 
 
 class WorkerConfig(_StrictModel):
-    """承载 A1 进程内并发上限等运行配置。"""
+    """承载执行并发、协调并发与介入判定/排空时限。"""
     max_concurrent_executions: Annotated[int, Field(ge=1)] = 2
+    max_concurrent_coordinations: Annotated[int, Field(ge=1)]
+    drain_timeout_seconds: Annotated[float, Field(gt=0)] = 10.0
+    intent_timeout_seconds: Annotated[float, Field(gt=0)] = 15.0
+
+    @model_validator(mode="before")
+    @classmethod
+    def default_coordination_capacity(cls, value):
+        """默认协调槽为执行槽的两倍，且至少保留四个轻量协调名额。"""
+        if isinstance(value, dict) and "max_concurrent_coordinations" not in value:
+            execution_capacity = value.get("max_concurrent_executions", 2)
+            if isinstance(execution_capacity, int) and not isinstance(execution_capacity, bool):
+                value = {**value, "max_concurrent_coordinations": max(4, execution_capacity * 2)}
+        return value
 
 
 class BudgetConfig(_StrictModel):
@@ -111,6 +124,8 @@ class FileConfig(_StrictModel):
     bucket: str
     secure: bool = True
     max_input_bytes: Annotated[int, Field(ge=1024)] = 64 * 1024 * 1024
+    max_workspace_archive_bytes: Annotated[int, Field(ge=1)] = 64 * 1024 * 1024
+    max_stage_artifact_bytes: Annotated[int, Field(ge=1)] = 16 * 1024 * 1024
     access_key_env: str
     secret_key_env: str
     access_key: SecretStr

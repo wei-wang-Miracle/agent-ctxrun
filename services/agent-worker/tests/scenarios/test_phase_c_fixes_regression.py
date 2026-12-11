@@ -94,11 +94,11 @@ def test_p1_1_normal_run_routes_to_batched_csv_shards_by_threshold(tmp_path: Pat
         )
         shards = await repo.list_batch_shards("exec-b")
         snap = await repo.get_execution("exec-b", "alice")
-        job = await repo.file_job("exec-b")
+        arts = await repo.list_artifacts("exec-b")
         assert not called_graph
         assert len(shards) >= 2
         assert snap.state is ExecutionState.ENDED and snap.outcome is ExecutionOutcome.COMPLETE
-        assert store.objects[job[1]["object_key"]] == b"id,v\n1,a\n2,b\n3,c\n4,d\n"
+        assert store.objects[arts[0]["object_key"]] == b"id,v\n1,a\n2,b\n3,c\n4,d\n"
 
     try:
         asyncio.run(scenario())
@@ -283,8 +283,8 @@ def test_p1_5_context_window_budget_trims_old_history_before_model_call() -> Non
             return 0, b""
 
     async def scenario() -> None:
-        # 限制输入预算为 480 字符，不足以塞下全部 3 轮大历史，但足够保留首条要求 + 最近一轮组
-        graph = UnifiedExecutionGraph(FakeSandbox, ChattyModel(), 100, max_input_chars=480)
+        # 限制输入预算为 700 字符，不足以塞下全部 3 轮大历史，但足够保留首条要求 + 最近一轮组
+        graph = UnifiedExecutionGraph(FakeSandbox, ChattyModel(), 100, max_input_chars=700)
         snap = ExecutionSnapshot("exec-win", "alice", ExecutionState.RUNNING, None, 1, 0, 0, 6, "短要求")
         plan = prepare_file_task([], None)
 

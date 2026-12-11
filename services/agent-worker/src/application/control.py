@@ -52,6 +52,7 @@ class ExecutionControl:
         dependencies: tuple[str, ...] = (),
         authorized_tools: tuple[str, ...] = (),
         skills: tuple[dict[str, str], ...] = (),
+        context_execution_ids: tuple[str, ...] = (),
     ) -> CreateExecutionResult:
         """创建或幂等重放执行，按需校验依赖、绑定 Skill 版本，并仅在首次受理时触发后台处理。"""
         payload: dict[str, object] = {"goal": goal, "system_prompt": system_prompt}
@@ -109,6 +110,7 @@ class ExecutionControl:
                 dependencies=dependencies,
                 authorized_tools=authorized_tools,
                 skill_bindings=skill_bindings,
+                context_execution_ids=context_execution_ids,
             )
         )
         if not result.is_replayed:

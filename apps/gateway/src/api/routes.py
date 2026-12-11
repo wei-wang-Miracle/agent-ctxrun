@@ -51,6 +51,12 @@ class MessageBody(BaseModel):
     skills: list[SkillRefBody] = Field(default_factory=list, max_length=8)
 
 
+class ControlBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    request_id: str = Field(min_length=1, max_length=128)
+    action: str = Field(pattern=r"^(pause|resume|cancel)$")
+
+
 @router.get("/system/status")
 async def system_status(request: Request):
     """公开联通状态与能力，响应不包含配置密钥。"""
@@ -101,6 +107,7 @@ async def create_session(body: SessionBody, request: Request, user_id: User):
 @router.get("/sessions/{session_id}")
 async def detail(session_id: str, request: Request, user_id: User):
     """会话详情中的执行状态是最近一次同步投影。"""
+    await request.app.state.service.recover_pending(user_id, session_id)
     return await asyncio.to_thread(
         request.app.state.repository.detail, user_id, session_id
     )
@@ -118,6 +125,13 @@ async def submit(session_id: str, body: MessageBody, request: Request, user_id: 
 async def execution(execution_id: str, request: Request, user_id: User):
     """实时同步运行中执行，终态读取本地账本。"""
     return await request.app.state.service.status(user_id, execution_id)
+
+
+@router.post("/executions/{execution_id}/controls", status_code=202)
+async def control(execution_id: str, body: ControlBody, request: Request, user_id: User):
+    return await request.app.state.service.control(
+        user_id, execution_id, body.model_dump()
+    )
 
 
 _MAX_UPLOAD_BYTES = 64 * 1024 * 1024
@@ -151,19 +165,12 @@ async def upload(request: Request, user_id: User, file: UploadFile = File()):
 async def download(
     execution_id: str, artifact_id: str, request: Request, user_id: User
 ):
-    """先检查本地归属与终态，随后逐块代理上游。"""
-    current = await asyncio.to_thread(
-        request.app.state.repository.get, user_id, execution_id
+    """仅代理本地已发布的终态或阶段产物，并保持流式读取。"""
+    matched, stream = await request.app.state.service.download(
+        user_id, execution_id, artifact_id
     )
-    if current["state"] != "ended" or current["outcome"] != "complete":
-        raise WorkerError(404, "artifact_unavailable")
-    matched = next(
-        (item for item in current.get("artifacts", []) if item.get("artifact_id") == artifact_id),
-        None,
-    )
-    filename = (matched or {}).get("filename") or "result.csv"
+    filename = matched.get("filename") or "result.csv"
     ascii_fallback = re.sub(r"[^A-Za-z0-9._-]", "_", filename) or "artifact"
-    stream = await request.app.state.worker.download(user_id, execution_id, artifact_id)
     return StreamingResponse(
         stream.chunks,
         media_type=stream.content_type,

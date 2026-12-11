@@ -80,7 +80,7 @@ class HttpWorkerClient:
             for key in ("request_id", "goal", "system_prompt")
             if key in body
         }
-        for key in ("input_file_ids", "dependencies", "authorized_tools", "skills"):
+        for key in ("input_file_ids", "dependencies", "authorized_tools", "skills", "context_execution_ids"):
             if body.get(key):
                 payload[key] = body[key]
         return await self.request("POST", "/v1/executions", user_id, json=payload)
@@ -95,7 +95,15 @@ class HttpWorkerClient:
             "pause_reason": result.get("pause_reason"),
             "authorized_tools": result.get("authorized_tools") or [],
             "skills": result.get("skills") or [],
+            "coordination_phase": result.get("coordination_phase", "none"),
+            "completion_scope": result.get("completion_scope", "goal_delivery"),
+            "superseded_by_execution_id": result.get("superseded_by_execution_id"),
         }
+
+    async def control(self, user_id: str, execution_id: str, body: dict) -> dict:
+        return await self.request(
+            "POST", f"/v1/executions/{execution_id}/controls", user_id, json=body
+        )
 
     async def upload(self, user_id: str, filename: str, data: bytes | BinaryIO) -> dict:
         """A1 未提供文件能力时返回明确状态，支持流式 Multipart 转发最大 64 MiB 文件。"""

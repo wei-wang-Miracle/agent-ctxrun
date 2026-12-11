@@ -52,6 +52,29 @@ def test_chat_idempotency_and_user_isolation(tmp_path):
         assert client.get(path + "/artifacts/result/download").status_code == 404
 
 
+def test_startup_recovers_persisted_pending_dispatch(tmp_path):
+    from adapters.persistence.repository import SessionRepository
+    import hashlib
+    import json
+
+    database_dsn = f"sqlite:///{tmp_path}/gateway.db"
+    repository = SessionRepository(database_dsn)
+    session_id = repository.create_session("alice", "恢复投递")["session_id"]
+    body = {"request_id": "pending", "goal": "继续上次的任务", "input_file_ids": []}
+    digest = hashlib.sha256(
+        json.dumps(body, sort_keys=True, ensure_ascii=False).encode()
+    ).hexdigest()
+    repository.prepare_dispatch("alice", session_id, body, digest)
+    repository.close()
+
+    with TestClient(create_app(settings(tmp_path))) as client:
+        login(client, "alice")
+        assert client.get("/api/system/status").status_code == 200
+        detail = client.get("/api/sessions/" + session_id).json()
+        assert detail["session_id"] == session_id
+        assert detail["executions"][0]["state"] == "running"
+
+
 def test_mock_csv_artifact_and_ambiguity(tmp_path):
     """CSV 按逻辑记录追加，运行中禁止下载，产物与服务侧摘要一致。"""
     import hashlib

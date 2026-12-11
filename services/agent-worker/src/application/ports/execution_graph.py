@@ -33,6 +33,13 @@ class ExecutionGraphResult:
     candidate_content_type: str | None = None
     paused_reason: str | None = None
     can_continue_via_dependencies: bool = False
+    handover_requested: bool = False
+    handover_messages: tuple[dict, ...] = ()
+    handover_archive: bytes | None = None
+    workspace_archive: bytes | None = None
+    workspace_overflow: bool = False
+    stage_artifacts: tuple[dict, ...] = ()
+    delivered_artifacts: tuple[dict, ...] = ()
 
 
 class ExecutionGraphPort(Protocol):
@@ -53,6 +60,8 @@ class ExecutionGraphPort(Protocol):
         external_tools: ExternalToolsPort | None = None,
         authorize_external_tool: Callable[[ExternalToolPermission], Awaitable[bool]] | None = None,
         persist_artifacts: bool = True,
+        check_interrupt: Callable[[], Awaitable[str | None]] | None = None,
+        on_keep_running_snapshot: Callable[[tuple[dict, ...], bytes | None, tuple[dict, ...], bool], Awaitable[None]] | None = None,
     ) -> ExecutionGraphResult:
         """
         功能：推进统一模型与工具循环（支持纯对话直出、外置工具、Skill 及按需沙箱），返回最终结果对象。

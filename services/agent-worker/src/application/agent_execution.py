@@ -10,17 +10,23 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+import asyncio
 from dataclasses import asdict, replace
+from datetime import datetime, timezone
+import json
 from typing import Any
 from uuid import uuid4
 
-from application.execution import record_model_dispatch, run_with_lease
+from application.execution import DRAIN_TIMEOUT_SECONDS, record_model_dispatch, run_with_lease
 from application.ports.execution_graph import ExecutionGraphPort, ExecutionGraphResult
 from application.ports.execution_repository import (
     CommitStepCommand,
+    ControlAction,
     ExecutionRepositoryPort,
     ExecutionSnapshot,
+    StageSnapshot,
 )
+from application.ports.model import ModelMessage, ModelRole
 from application.ports.external_tools import ExternalToolsPort
 from application.ports.object_store import ObjectStorePort
 from application.ports.skill_registry import LoadedSkillPackage, SkillRegistryPort
@@ -35,13 +41,84 @@ from core.capabilities import ExternalToolPermission, SkillBinding, check_extern
 from core.execution import (
     CheckEvidence,
     ExecutionOutcome,
+    ExecutionState,
+    InterventionAction,
     apply_terminal_transition,
     evaluate_completion_gate,
+    parse_intervention_action,
 )
 
 
 class RecoveryError(Exception):
     """账本引用的恢复材料缺失或损坏。"""
+
+
+def _format_handover_progress(progress: dict[str, Any] | None, *, max_chars: int = 12000) -> str:
+    """将阶段快照里的 handover_messages 格式化为紧凑、按最新优先裁剪的前序分析轨迹。"""
+    if not isinstance(progress, dict):
+        return ""
+    raw_messages = progress.get("handover_messages")
+    if not isinstance(raw_messages, list) or not raw_messages:
+        return ""
+
+    entries: list[str] = []
+    for idx, msg in enumerate(raw_messages):
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role") or "")
+        content = str(msg.get("content") or "").strip()
+        if role == "system" or (role == "user" and idx == 0):
+            continue
+        if role == "assistant":
+            parts: list[str] = []
+            if content:
+                parts.append(content[:1200] + ("..." if len(content) > 1200 else ""))
+            tool_calls = msg.get("tool_calls") or []
+            if isinstance(tool_calls, list):
+                for tc in tool_calls:
+                    if not isinstance(tc, dict):
+                        continue
+                    tname = str(tc.get("tool_name") or "tool")
+                    try:
+                        args_str = json.dumps(tc.get("arguments") or {}, ensure_ascii=False)
+                    except (TypeError, ValueError):
+                        args_str = str(tc.get("arguments") or "")
+                    if len(args_str) > 400:
+                        args_str = args_str[:400] + "..."
+                    parts.append(f"[调用工具] {tname}({args_str})")
+            if parts:
+                entries.append("[前序助手] " + "\n".join(parts))
+        elif role == "tool":
+            if len(content) > 1200:
+                snippet = content[:800] + "\n...(省略)...\n" + content[-400:]
+            else:
+                snippet = content
+            if snippet:
+                entries.append(f"[工具返回] {snippet}")
+        elif role == "user" and content:
+            entries.append(f"[补充指令] {content[:600]}")
+
+    if not entries:
+        return ""
+
+    selected_reversed: list[str] = []
+    remaining = max_chars
+    omitted_older = False
+    for entry in reversed(entries):
+        cost = len(entry) + 2
+        if cost <= remaining or not selected_reversed:
+            selected_reversed.append(entry[:remaining] if cost > remaining else entry)
+            remaining = max(0, remaining - cost)
+        else:
+            omitted_older = True
+            break
+
+    lines = list(reversed(selected_reversed))
+    if omitted_older:
+        lines.insert(0, "（前序更早步骤已省略，以下保留最近关键进展）")
+    if progress.get("has_unconfirmed_gap"):
+        lines.append("注意：前序工作区快照超限未完整保存，引用中间结论前须核验。")
+    return "\n\n".join(lines)
 
 
 class AgentExecutionRunner:
@@ -55,8 +132,13 @@ class AgentExecutionRunner:
         *,
         skill_registry: SkillRegistryPort | None = None,
         external_tools: ExternalToolsPort | None = None,
+        model=None,
+        intent_timeout_seconds: float = 15.0,
+        drain_timeout_seconds: float | None = None,
+        yield_to_execution_slot: bool = False,
         batch_threshold_bytes: int = 256 * 1024,
         batch_chunk_bytes: int = 64 * 1024,
+        max_stage_artifact_bytes: int | None = None,
     ) -> None:
         """注入业务账本、统一执行图、可选对象存储（无 `files` 模式可为空）、Skill 注册表与外部工具。"""
         self.repository = repository
@@ -64,22 +146,33 @@ class AgentExecutionRunner:
         self.store = store
         self.skill_registry = skill_registry
         self.external_tools = external_tools
+        self.model = model or getattr(graph, "model", None)
+        self.intent_timeout_seconds = intent_timeout_seconds
+        self.drain_timeout_seconds = drain_timeout_seconds
+        self.yield_to_execution_slot = yield_to_execution_slot
         self.batch_threshold_bytes = batch_threshold_bytes
         self.batch_chunk_bytes = batch_chunk_bytes
+        self.max_stage_artifact_bytes = max_stage_artifact_bytes
         self._holder = uuid4().hex
 
     async def run_execution(self, execution_id: str) -> None:
         """
         功能：作为触发器统一入口，在租约与心跳监督下加载附件任务上下文并推进执行。
         """
-        job = await self.repository.file_job(execution_id) if hasattr(self.repository, "file_job") else None
-        keys = job[0] if job is not None else ()
-        explicit_rule = job[2] if job is not None else None
-
         async def execute(execution: ExecutionSnapshot) -> None:
-            await self.run(execution, keys, explicit_rule=explicit_rule)
+            await self.run(
+                execution,
+                getattr(execution, "input_files", ()),
+                explicit_rule=getattr(execution, "verification_rule", None),
+            )
 
-        await run_with_lease(self.repository, self._holder, execution_id, execute)
+        await run_with_lease(
+            self.repository,
+            self._holder,
+            execution_id,
+            execute,
+            drain_timeout_seconds=self.drain_timeout_seconds,
+        )
 
     async def run(
         self,
@@ -106,8 +199,23 @@ class AgentExecutionRunner:
             )
             return
 
+        context_execution_ids = getattr(execution, "context_execution_ids", ())
+        coordination_phase = getattr(execution, "coordination_phase", "none")
+        if context_execution_ids and coordination_phase == "pending_intent":
+            context_executions = await self.repository.get_context_executions(
+                execution.user_id, context_execution_ids,
+            )
+            if context_executions is None:
+                await self._finish_coordination_failure(execution, "关联前序执行不可用")
+                return
+            if context_executions:
+                execution = await self._coordinate_intervention(execution, context_executions)
+                if execution is None:
+                    return
+
         used = execution.used_model_steps
-        artifact_record: dict[str, Any] | None = None
+        artifact_records: list[dict[str, Any]] = []
+        verification_record: dict[str, Any] | None = None
         final_answer: str | None = None
         failure = "模型预算用尽，尚未完成任务"
         input_version: str | None = None
@@ -243,11 +351,12 @@ class AgentExecutionRunner:
                 if (
                     not dep_had_shards.get(dep.execution_id, False)
                     and self.store is not None
-                    and hasattr(self.repository, "file_job")
+                    and hasattr(self.repository, "list_artifacts")
                 ):
-                    dep_job = await self.repository.file_job(dep.execution_id)
-                    if dep_job and dep_job[1] and dep_job[1].get("object_key"):
-                        art_meta = dep_job[1]
+                    dep_artifacts = await self.repository.list_artifacts(dep.execution_id)
+                    final_arts = [a for a in dep_artifacts if a.get("artifact_kind") == "final" and a.get("object_key")]
+                    art_meta = next((a for a in final_arts if a.get("role") == "primary"), final_arts[0] if final_arts else None)
+                    if art_meta is not None:
                         art_bytes = await self.store.get_bytes(art_meta["object_key"])
                         expected_art_sha = art_meta.get("sha256")
                         if expected_art_sha and digest(art_bytes) != expected_art_sha:
@@ -276,6 +385,78 @@ class AgentExecutionRunner:
                 if dep_context_lines
                 else execution
             )
+            cumulative_ctx = getattr(execution, "cumulative_context", None) or {}
+            inherited_goal = cumulative_ctx.get("goal")
+            if (
+                getattr(execution, "completion_scope", "goal_delivery") == "goal_delivery"
+                and inherited_goal
+                and inherited_goal != execution.goal
+                and not effective_execution.goal.startswith(inherited_goal)
+            ):
+                effective_execution = replace(
+                    effective_execution,
+                    goal=f"{inherited_goal}\n\n本次追加要求：\n{effective_execution.goal}",
+                )
+            terminal_context = cumulative_ctx.get("terminal_predecessor")
+            if terminal_context and terminal_context.get("final_answer"):
+                effective_execution = replace(
+                    effective_execution,
+                    goal=(
+                        effective_execution.goal
+                        + "\n\n前序执行已结束。服务端记录的终态答复如下，可据此完成本次要求：\n"
+                        + terminal_context["final_answer"]
+                    ),
+                )
+
+            inherited_workspace = b""
+            stage_artifact_notes: list[str] = []
+            source_snapshot_id = getattr(execution, "source_snapshot_id", None)
+            if source_snapshot_id:
+                source_snapshot = await self.repository.get_stage_snapshot(source_snapshot_id)
+                if source_snapshot is None:
+                    raise RecoveryError("关联阶段快照不存在")
+                if source_snapshot.workspace_object_key:
+                    if self.store is None:
+                        raise RecoveryError("未配置对象存储，无法恢复关联工作区")
+                    inherited_workspace = await self.store.get_bytes(source_snapshot.workspace_object_key)
+                    if digest(inherited_workspace) != source_snapshot.workspace_sha256:
+                        raise RecoveryError("关联工作区快照哈希校验失败")
+                inherited_inputs.extend(await self._load_snapshot_inputs(source_snapshot))
+                stage_loaded, stage_notes = await self._load_snapshot_artifacts(source_snapshot)
+                inherited_inputs.extend(stage_loaded)
+                stage_artifact_notes.extend(stage_notes)
+                if stage_artifact_notes:
+                    effective_execution = replace(
+                        effective_execution,
+                        goal=(
+                            effective_execution.goal
+                            + "\n\n前序阶段参考文件（已只读挂载到 `/inputs/`，引用前可按需复核；"
+                            "面向用户答复时请用自然业务语言，不要输出内部路径、MD5 或核验标记）：\n"
+                            + "\n".join(stage_artifact_notes)
+                        ),
+                    )
+                progress_digest = _format_handover_progress(getattr(source_snapshot, "progress", None))
+                if progress_digest:
+                    used_steps = (getattr(source_snapshot, "progress", None) or {}).get("used_model_steps")
+                    steps_note = f"共完成 {used_steps} 步；" if isinstance(used_steps, int) else ""
+                    if getattr(execution, "completion_scope", "goal_delivery") == "stage_delivery":
+                        goal_prefix = f"前序原始目标：{inherited_goal}\n" if inherited_goal else ""
+                        progress_section = (
+                            f"{goal_prefix}"
+                            f"前序执行已完成的阶段分析轨迹（服务端快照固化，{steps_note}"
+                            "请优先基于以下已获结论与 /work/ 已有文件直接汇总交付，无需从零重跑已完成步骤）：\n"
+                            f"{progress_digest}"
+                        )
+                    else:
+                        progress_section = (
+                            f"前序执行已完成的分析轨迹（服务端快照固化，{steps_note}"
+                            "/work/ 工作区已继承，请直接基于已有进展继续推进，避免重复执行已完成步骤）：\n"
+                            f"{progress_digest}"
+                        )
+                    effective_execution = replace(
+                        effective_execution,
+                        goal=f"{effective_execution.goal}\n\n{progress_section}",
+                    )
 
             recovery = await self.repository.get_file_recovery(execution)
             if await self.repository.requires_previous_workspace(execution):
@@ -322,6 +503,9 @@ class AgentExecutionRunner:
                 if digest(await self.store.get_bytes(result_key)) != final_sha:
                     raise RecoveryError("分批交付结果上传校验失败")
                 artifact_record = dict(
+                    artifact_id="result",
+                    artifact_kind="final",
+                    role="primary",
                     object_key=result_key,
                     filename="result.csv",
                     content_type="text/csv",
@@ -343,9 +527,13 @@ class AgentExecutionRunner:
                     expected_artifact_version=final_sha,
                 )
                 transition = apply_terminal_transition(execution.state, ExecutionOutcome.COMPLETE, completion)
-                artifact_record["checks"] = [
-                    dict(name=check.check_name, passed=check.is_passed, detail=check.detail)
-                ]
+                verification_record = {
+                    "rule_version": RULE,
+                    "input_versions": list(evidence.get("inputs", ())),
+                    "artifact_version": final_sha,
+                    "records": evidence.get("records"),
+                    "checks": [dict(name=check.check_name, passed=check.is_passed, detail=check.detail)],
+                }
                 await self.repository.commit_execution_step(
                     CommitStepCommand(
                         execution.execution_id,
@@ -355,7 +543,8 @@ class AgentExecutionRunner:
                         transition.state,
                         transition.outcome,
                         final_answer=f"已完成大文件分批追加合并与独立核验，共 {evidence['records']} 条记录，产物 result.csv 已可下载。",
-                        artifact=artifact_record,
+                        artifacts=(artifact_record,),
+                        verification=verification_record,
                     )
                 )
                 return
@@ -426,12 +615,49 @@ class AgentExecutionRunner:
                     )
                     return check_external_tool_authorization(permission, active_perms).is_allowed
 
+                async def check_interrupt() -> str | None:
+                    """轮询账本判断当前执行是否仅挂可逆屏障驻留、需拍照或应停机交接。"""
+                    latest = await self.repository.get_execution_for_worker(execution.execution_id)
+                    if latest is None or latest.epoch != execution.epoch:
+                        return "control"
+                    if latest.pending_control is not None:
+                        return "control"
+                    handover = getattr(latest, "handover_command", None)
+                    if handover is not None:
+                        if handover.get("target_state") == "running":
+                            return "keep_running_snapshot"
+                        return "handover"
+                    barrier_by = getattr(latest, "barrier_by_execution_id", None)
+                    if barrier_by is not None:
+                        return "park"
+                    return None
+
+                async def on_keep_running_snapshot(
+                    snap_msgs: tuple[dict, ...],
+                    archive: bytes | None,
+                    artifacts: tuple[dict, ...],
+                    overflow: bool,
+                ) -> None:
+                    """A5 不停机拍照：在热沙箱内固化只读阶段快照并解除前序屏障后继续运行。"""
+                    await self._persist_snapshot_payload(
+                        execution,
+                        handover_messages=snap_msgs,
+                        workspace_archive=archive,
+                        stage_artifacts=artifacts,
+                        workspace_overflow=overflow,
+                        used_model_steps=execution.used_model_steps,
+                        force_keep_running=True,
+                    )
+
                 invoke_kwargs: dict[str, Any] = {
-                    "resume": resume,
+                    "resume": resume or (([], inherited_workspace) if inherited_workspace else None),
                     "save_step": save_step,
                     "persist_checkpoint": persist_checkpoint,
                     "persist_artifacts": self.store is not None,
                 }
+                if hasattr(self.repository, "get_execution_for_worker"):
+                    invoke_kwargs["check_interrupt"] = check_interrupt
+                    invoke_kwargs["on_keep_running_snapshot"] = on_keep_running_snapshot
                 if skill_packages:
                     invoke_kwargs["skill_packages"] = skill_packages
                 if self.external_tools is not None:
@@ -443,6 +669,19 @@ class AgentExecutionRunner:
                     **invoke_kwargs,
                 )
                 used = result.used_model_steps
+                if result.handover_requested:
+                    await self._persist_handover_snapshot(execution, result)
+                    return
+                if getattr(execution, "completion_scope", "goal_delivery") == "stage_delivery":
+                    terminal = (getattr(execution, "cumulative_context", None) or {}).get("terminal_predecessor")
+                    terminal_is_trusted = bool(
+                        terminal
+                        and terminal.get("outcome") in {"complete", "incomplete"}
+                        and terminal.get("final_answer")
+                    )
+                    if not getattr(execution, "source_snapshot_id", None) and not terminal_is_trusted:
+                        raise RecoveryError("阶段交付缺少服务端确认的前序快照或终态结果")
+                    evidences.append(CheckEvidence("stage_snapshot_bound", True, detail="阶段交付已绑定固定快照或终态依据"))
                 if result.paused_reason:
                     await self.repository.pause_execution(
                         execution_id=execution.execution_id,
@@ -452,7 +691,7 @@ class AgentExecutionRunner:
                         reason=result.paused_reason,
                     )
                     return
-                if result.candidate is not None or (result.final_answer and effective_inputs and self.store is not None):
+                if result.candidate is not None or result.delivered_artifacts or (result.final_answer and effective_inputs and self.store is not None):
                     record = await self._store_result(execution, result, input_version, explicit_rule)
                     recovery = record
                     if not await self.repository.save_file_recovery(execution, record):
@@ -468,11 +707,15 @@ class AgentExecutionRunner:
                     evidence = plan.verify_candidate(result.candidate)
                     object_key = recovery["candidate_object"]["key"]
                     artifact_record = dict(
+                        artifact_id="result",
+                        artifact_kind="final",
+                        role="primary",
                         object_key=object_key,
                         filename="result.csv",
                         content_type="text/csv",
                         **evidence,
                     )
+                    artifact_records = [artifact_record]
                     final_answer = (
                         result.final_answer
                         or f"已完成 CSV 追加合并与服务侧独立核验，共 {evidence['records']} 条记录，产物 result.csv 已可下载。"
@@ -488,25 +731,85 @@ class AgentExecutionRunner:
                             artifact_version=artifact_record["sha256"],
                         )
                     ]
+                    verification_record = {
+                        "rule_version": RULE,
+                        "input_versions": list(evidence.get("inputs", ())),
+                        "artifact_version": artifact_record["sha256"],
+                        "records": evidence.get("records"),
+                        "checks": [dict(name=evidences[0].check_name, passed=evidences[0].is_passed, detail=evidences[0].detail)],
+                    }
                 else:
                     evidences = [CheckEvidence("csv_content", False)]
             else:
                 answer_text = (result.final_answer or "").strip()
-                if result.candidate is not None:
+                delivered_list = list(getattr(result, "delivered_artifacts", ()) or ())
+                if delivered_list:
+                    stored_objs = (recovery or {}).get("delivered_objects") or []
+                    first_primary_idx = next(
+                        (i for i, item in enumerate(delivered_list) if item.get("role", "primary") == "primary"),
+                        0,
+                    )
+                    extra_idx = 1
+                    for idx, item in enumerate(delivered_list):
+                        content_bytes = item["content"]
+                        item_sha = digest(content_bytes)
+                        obj_meta = stored_objs[idx] if idx < len(stored_objs) else {}
+                        object_key = obj_meta.get("key") or f"{execution.execution_id}/{item_sha}"
+                        art_id = "result" if idx == first_primary_idx else f"artifact_{extra_idx}"
+                        if idx != first_primary_idx:
+                            extra_idx += 1
+                        artifact_records.append({
+                            "artifact_id": art_id,
+                            "artifact_kind": "final",
+                            "role": item.get("role", "primary"),
+                            "description": item.get("description"),
+                            "object_key": object_key,
+                            "filename": item.get("filename") or "output.bin",
+                            "path": item.get("path"),
+                            "content_type": item.get("content_type") or "application/octet-stream",
+                            "size_bytes": len(content_bytes),
+                            "sha256": item_sha,
+                            "is_verified": True,
+                            "sort_order": 0 if idx == first_primary_idx else idx + 1,
+                        })
+                    primary_rec = next((a for a in artifact_records if a["artifact_id"] == "result"), artifact_records[0])
+                    final_answer = (
+                        answer_text
+                        or f"已完成文件处理并生成交付产物 {primary_rec['filename']}（{primary_rec['size_bytes']} B）。"
+                    )
+                    work_done = True
+                    evidences = [
+                        CheckEvidence("delivery_present", True),
+                        CheckEvidence(
+                            "artifact_integrity",
+                            True,
+                            detail=f"产物 {primary_rec['filename']} 回读与候选字节一致",
+                        ),
+                    ]
+                    required_checks = ("delivery_present", "artifact_integrity")
+                    verification_record = {
+                        "rule_version": "general.file_execution.v1",
+                        "input_versions": list(plan.input_versions),
+                        "artifact_version": primary_rec["sha256"],
+                    }
+                elif result.candidate is not None:
                     cand_bytes = result.candidate
                     cand_sha = digest(cand_bytes)
                     cand_name = result.candidate_filename or "output.bin"
                     cand_ctype = result.candidate_content_type or "application/octet-stream"
                     object_key = recovery["candidate_object"]["key"]
-                    artifact_record = {
-                        "rule": "general.file_execution.v1",
+                    artifact_records = [{
+                        "artifact_id": "result",
+                        "artifact_kind": "final",
+                        "role": "primary",
                         "object_key": object_key,
                         "filename": cand_name,
                         "content_type": cand_ctype,
-                        "inputs": list(plan.input_versions),
+                        "size_bytes": len(cand_bytes),
                         "sha256": cand_sha,
-                        "size": len(cand_bytes),
-                    }
+                        "is_verified": True,
+                        "sort_order": 0,
+                    }]
                     final_answer = (
                         answer_text
                         or f"已完成文件处理并生成交付产物 {cand_name}（{len(cand_bytes)} B）。"
@@ -521,11 +824,16 @@ class AgentExecutionRunner:
                         ),
                     ]
                     required_checks = ("delivery_present", "artifact_integrity")
+                    verification_record = {
+                        "rule_version": "general.file_execution.v1",
+                        "input_versions": list(plan.input_versions),
+                        "artifact_version": cand_sha,
+                    }
                 elif answer_text:
                     if keys:
-                        artifact_record = {
-                            "rule": "general.file_analysis.v1",
-                            "inputs": list(plan.input_versions),
+                        verification_record = {
+                            "rule_version": "general.file_analysis.v1",
+                            "input_versions": list(plan.input_versions),
                         }
                     final_answer = answer_text
                     work_done = True
@@ -548,14 +856,24 @@ class AgentExecutionRunner:
             work_done = False
 
         # 第四步：经 core 层完成门禁与预算出口裁决，并原子提交终态。
+        if getattr(execution, "completion_scope", "goal_delivery") == "stage_delivery" and not any(
+            e.check_name == "stage_snapshot_bound" for e in evidences
+        ):
+            terminal = (getattr(execution, "cumulative_context", None) or {}).get("terminal_predecessor")
+            bound = bool(getattr(execution, "source_snapshot_id", None) or (terminal and terminal.get("final_answer")))
+            evidences.append(CheckEvidence("stage_snapshot_bound", bound, detail="阶段快照绑定核验"))
+            if "stage_snapshot_bound" not in required_checks:
+                required_checks = (*required_checks, "stage_snapshot_bound")
+
         if explicit_rule == RULE:
+            primary_art = artifact_records[0] if artifact_records else None
             completion = evaluate_completion_gate(
                 evidences,
                 expected_required_checks=("csv_content",),
-                expected_input_version=input_version if artifact_record else None,
-                expected_rule_version=RULE if artifact_record else None,
+                expected_input_version=input_version if primary_art else None,
+                expected_rule_version=RULE if primary_art else None,
                 expected_artifact_version=(
-                    artifact_record["sha256"] if artifact_record else None
+                    primary_art["sha256"] if primary_art else None
                 ),
             )
         else:
@@ -590,11 +908,35 @@ class AgentExecutionRunner:
         outcome = decision.outcome or ExecutionOutcome.FAILED
         transition = apply_terminal_transition(execution.state, outcome, completion)
         is_complete = transition.outcome is ExecutionOutcome.COMPLETE
-        if is_complete and artifact_record is not None:
-            artifact_record["checks"] = [
+        if is_complete and verification_record is not None:
+            verification_record["checks"] = [
                 dict(name=check.check_name, passed=check.is_passed, detail=check.detail)
                 for check in evidences
             ]
+        if transition.outcome is ExecutionOutcome.INCOMPLETE and self.store is not None and isinstance(latest_recovery, dict):
+            workspace_ref = latest_recovery.get("workspace")
+            if workspace_ref:
+                budget_snapshot = StageSnapshot(
+                    snapshot_id=f"snap_{uuid4().hex}",
+                    execution_id=execution.execution_id,
+                    epoch=execution.epoch,
+                    intent_version=execution.intent_version,
+                    trigger_reason="budget_incomplete",
+                    input_files=tuple(dict(item) for item in keys if item.get("object_key")),
+                    workspace_object_key=workspace_ref.get("key"),
+                    workspace_sha256=workspace_ref.get("sha256"),
+                    workspace_size_bytes=None,
+                    stage_artifacts=(),
+                    progress={"used_model_steps": used, "has_unconfirmed_gap": False},
+                    created_at=datetime.now(timezone.utc),
+                )
+                await self.repository.commit_stage_snapshot_and_handover(
+                    budget_snapshot,
+                    None,
+                    None,
+                    None,
+                    expected_intent_version=execution.intent_version,
+                )
         await self.repository.commit_execution_step(
             CommitStepCommand(
                 execution.execution_id,
@@ -605,7 +947,8 @@ class AgentExecutionRunner:
                 transition.outcome,
                 final_answer=final_answer if is_complete else None,
                 failure_reason=None if is_complete else failure,
-                artifact=artifact_record if is_complete else None,
+                artifacts=tuple(artifact_records) if is_complete else (),
+                verification=verification_record if is_complete else None,
             )
         )
 
@@ -617,10 +960,33 @@ class AgentExecutionRunner:
         explicit_rule: str | None,
     ) -> dict:
         """将执行图候选字节写入对象存储并构造与当前输入版本绑定的恢复记录。"""
-        record = asdict(replace(result, candidate=None))
+        record = asdict(replace(result, candidate=None, delivered_artifacts=()))
         record.pop("candidate")
+        record.pop("delivered_artifacts", None)
         record["input_version"] = input_version
-        if result.candidate is not None:
+        if result.delivered_artifacts:
+            if self.store is None:
+                raise RecoveryError("未配置对象存储，无法持久化交付产物")
+            delivered_objects: list[dict[str, Any]] = []
+            for item in result.delivered_artifacts:
+                payload = item["content"]
+                checksum = digest(payload)
+                key = f"{execution.execution_id}/{checksum}"
+                ctype = item.get("content_type") or "application/octet-stream"
+                await self.store.put_bytes(key, payload, content_type=ctype)
+                if digest(await self.store.get_bytes(key)) != checksum:
+                    raise RecoveryError("恢复对象上传校验失败")
+                delivered_objects.append({
+                    "key": key,
+                    "sha256": checksum,
+                    "filename": item.get("filename"),
+                    "path": item.get("path"),
+                    "content_type": ctype,
+                    "role": item.get("role", "primary"),
+                    "description": item.get("description"),
+                })
+            record["delivered_objects"] = delivered_objects
+        elif result.candidate is not None:
             if self.store is None:
                 raise RecoveryError("未配置对象存储，无法持久化交付产物")
             checksum = digest(result.candidate)
@@ -635,23 +1001,541 @@ class AgentExecutionRunner:
             record["candidate_object"] = {"key": key, "sha256": checksum}
         return record
 
+    async def _collect_predecessor_inputs(self, target) -> list[dict[str, Any]]:
+        """从前序累计上下文、最新阶段快照与执行输入汇总去重后的原始输入附件。"""
+        by_key: dict[str, dict[str, Any]] = {}
+        for item in (getattr(target, "cumulative_context", None) or {}).get("input_files", ()):
+            if isinstance(item, dict) and item.get("object_key"):
+                by_key[item["object_key"]] = dict(item)
+        if getattr(target, "latest_snapshot_id", None):
+            snap = await self.repository.get_stage_snapshot(target.latest_snapshot_id)
+            if snap is not None:
+                for item in snap.input_files:
+                    if isinstance(item, dict) and item.get("object_key"):
+                        by_key[item["object_key"]] = dict(item)
+        for item in getattr(target, "input_files", ()) or ():
+            if isinstance(item, dict) and item.get("object_key"):
+                by_key[item["object_key"]] = dict(item)
+        return list(by_key.values())
+
+    async def _coordinate_intervention(self, execution, predecessors):
+        """判定本条消息如何处理关联前序，并原子固化协调裁决。"""
+        active = [item for item in predecessors if item.state is not ExecutionState.ENDED or item.outcome is ExecutionOutcome.INCOMPLETE]
+        target = active[-1] if active else predecessors[-1]
+        action = self._fast_intervention_action(execution.goal, target)
+        used = execution.used_model_steps
+
+        # 机器可判定阻塞短路（Spec §5.2）：缺外部工具授权或锁定 Skill 下线时，仅发「继续」保持前序 paused 零步返回。
+        if action is InterventionAction.TAKEOVER_CONTINUE and target.state is ExecutionState.PAUSED and target.pause_reason:
+            reason = target.pause_reason
+            still_blocked = False
+            if reason.startswith("缺少外部工具权限："):
+                missing_perm = reason.split("：", 1)[1].strip()
+                still_blocked = missing_perm not in (getattr(execution, "authorized_tools", ()) or ())
+            elif reason.startswith("已锁定的 Skill"):
+                still_blocked = not getattr(execution, "skill_bindings", ())
+            if still_blocked:
+                expected = self._predecessor_versions(predecessors)
+                await self.repository.set_coordination_decision(
+                    execution.execution_id, execution.epoch, execution.intent_version,
+                    expected, "completed_control", "control_action", None, {}, target.latest_snapshot_id,
+                )
+                await self._commit_control_delivery(execution, used, reason, target_id=target.execution_id)
+                return None
+
+        if action is None:
+            if self.model is None:
+                await self._abort_coordination(execution, predecessors, used, "意图判定模型不可用")
+                return None
+            prompt = (
+                "将用户本条消息分类为对关联前序执行的处理动作。只输出严格 JSON {\"action\":\"...\"}。\n"
+                "action 只能是以下 8 种之一：\n"
+                "- pause：仅暂停前序执行，不要求现在汇报结果。\n"
+                "- cancel：取消/终止前序执行。\n"
+                "- stage_pause：仅要求查看/汇总当前已分析出的阶段性结果，不要求继续完成全部原目标"
+                "（若前序在运行则暂停并交付阶段结果；若前序已暂停则保持暂停并交付阶段结果）。\n"
+                "- stage_continue：明确要求先给出阶段性结果，并且同时/接着继续推进完成剩余原目标。\n"
+                "- takeover_continue：要求继续完成前序未完任务，无实质规则修改。\n"
+                "- takeover_modify：修改、追加或纠正前序任务的目标、范围或规则并接棒完成。\n"
+                "- clarify：前序语义不明确或有风险，需先暂停并向用户澄清。\n"
+                "- independent：与前序任务无关的全新问题，互不干扰。\n"
+                f"当前消息：{execution.goal}\n前序目标：{target.goal}\n"
+                f"前序状态：{target.state.value}/{target.outcome.value if target.outcome else 'null'}\n"
+                f"最新阶段快照摘要：{target.latest_snapshot_id or '无'}"
+            )
+            last_error: Exception | None = None
+            for _ in range(2):
+                try:
+                    turn = await asyncio.wait_for(
+                        self.model.generate([ModelMessage(ModelRole.USER, prompt)]),
+                        timeout=self.intent_timeout_seconds,
+                    )
+                    used += 1
+                    action = parse_intervention_action(turn.content)
+                    break
+                except Exception as error:
+                    last_error = error
+                    action = None
+            if action is None:
+                await self._abort_coordination(execution, predecessors, used, f"意图判定失败（{type(last_error).__name__ if last_error else 'Unknown'}）")
+                return None
+
+        # 二次复核前序最新状态，防止模型推理窗口内前序已完成或已被其他人接棒。
+        latest_predecessors = await self.repository.get_context_executions(
+            execution.user_id, execution.context_execution_ids,
+        )
+        if latest_predecessors is None:
+            await self._abort_coordination(execution, predecessors, used, "关联前序状态不可用")
+            return None
+        predecessors = latest_predecessors
+        target = next((item for item in predecessors if item.execution_id == target.execution_id), predecessors[-1])
+        expected = self._predecessor_versions(predecessors)
+
+        phase = "waiting_handover"
+        scope = "goal_delivery"
+        command = None
+        target_snapshot_id = target.latest_snapshot_id
+        inherited_files = await self._collect_predecessor_inputs(target)
+        cumulative: dict[str, Any] = {
+            "goal": target.goal,
+            "input_files": inherited_files,
+            "predecessor_ids": list(execution.context_execution_ids),
+        }
+        if target.state is ExecutionState.ENDED:
+            cumulative["terminal_predecessor"] = {
+                "execution_id": target.execution_id,
+                "outcome": target.outcome.value if target.outcome else None,
+                "final_answer": target.final_answer,
+            }
+
+        if action is InterventionAction.INDEPENDENT:
+            phase = "executing"
+            scope = "goal_delivery"
+            command = None
+            cumulative = {}
+            target_snapshot_id = None
+        elif action is InterventionAction.PAUSE:
+            scope = "control_action"
+            if target.state is ExecutionState.RUNNING:
+                command = dict(target_execution_id=target.execution_id, action="pause", target_state="paused")
+            else:
+                phase = "completed_control"
+        elif action is InterventionAction.CANCEL:
+            scope = "control_action"
+            if target.state is not ExecutionState.ENDED:
+                command = dict(target_execution_id=target.execution_id, action="cancel", target_state="ended_canceled")
+            else:
+                phase = "completed_control"
+        elif action is InterventionAction.CLARIFY:
+            scope = "control_action"
+            if target.state is ExecutionState.RUNNING:
+                command = dict(target_execution_id=target.execution_id, action="clarify", target_state="paused")
+            else:
+                phase = "completed_control"
+        elif action in (InterventionAction.STAGE_PAUSE, InterventionAction.STAGE_CONTINUE):
+            if target.state is ExecutionState.ENDED:
+                scope = "stage_delivery"
+                phase = "executing"
+            elif action is InterventionAction.STAGE_PAUSE:
+                scope = "stage_delivery"
+                if target.state is ExecutionState.RUNNING:
+                    command = dict(target_execution_id=target.execution_id, action="stage_pause", target_state="paused")
+                else:
+                    phase = "executing"
+            elif target.state is ExecutionState.RUNNING:
+                scope = "stage_delivery"
+                command = dict(target_execution_id=target.execution_id, action="keep_running_snapshot", target_state="running")
+            else:
+                # 已 paused 前序要求同时继续：升级为接棒继续目标并附带阶段成果。
+                scope = "goal_delivery"
+                command = dict(target_execution_id=target.execution_id, action="takeover_continue", target_state="ended_incomplete")
+                phase = "executing"
+        else:
+            # TAKEOVER_CONTINUE / TAKEOVER_MODIFY
+            scope = "goal_delivery"
+            if target.state is ExecutionState.ENDED:
+                phase = "executing"
+            elif target.state is ExecutionState.PAUSED:
+                command = dict(target_execution_id=target.execution_id, action=action.value, target_state="ended_incomplete")
+                phase = "executing"
+            else:
+                command = dict(target_execution_id=target.execution_id, action=action.value, target_state="ended_incomplete")
+                phase = "waiting_handover"
+
+        persisted = await self.repository.set_coordination_decision(
+            execution.execution_id, execution.epoch, execution.intent_version,
+            expected, phase, scope, command, cumulative, target_snapshot_id,
+        )
+        if not persisted:
+            await self._abort_coordination(execution, predecessors, used, "关联前序状态已变化，请重试本次介入")
+            return None
+
+        # 需要等待 RUNNING 前序交出快照的情况
+        if command is not None and target.state is ExecutionState.RUNNING:
+            snapshot = await self._wait_for_handover(target, target_snapshot_id)
+            if snapshot is None:
+                current_target = await self.repository.get_execution_for_worker(target.execution_id)
+                if current_target is None or current_target.state is not ExecutionState.ENDED:
+                    await self._abort_coordination(execution, predecessors, used, "前序未返回可验证的交接快照")
+                    return None
+                target = current_target
+                target_snapshot_id = target.latest_snapshot_id
+                cumulative["terminal_predecessor"] = {
+                    "execution_id": target.execution_id,
+                    "outcome": target.outcome.value if target.outcome else None,
+                    "final_answer": target.final_answer,
+                }
+            else:
+                target_snapshot_id = snapshot.snapshot_id
+            latest_predecessors = await self.repository.get_context_executions(
+                execution.user_id, execution.context_execution_ids,
+            )
+            if latest_predecessors is None:
+                await self._abort_coordination(execution, predecessors, used, "交接后前序状态不可用")
+                return None
+            predecessors = latest_predecessors
+            target = next((item for item in predecessors if item.execution_id == target.execution_id), target)
+            expected = self._predecessor_versions(predecessors)
+            next_phase = "completed_control" if scope == "control_action" else "executing"
+            if not await self.repository.set_coordination_decision(
+                execution.execution_id, execution.epoch, execution.intent_version,
+                expected, next_phase, scope, None, cumulative, target_snapshot_id,
+            ):
+                await self._abort_coordination(execution, predecessors, used, "交接回执提交时前序状态已变化")
+                return None
+
+        if scope == "control_action":
+            if action is InterventionAction.PAUSE:
+                if target.state is ExecutionState.PAUSED:
+                    answer = "目标任务已暂停，阶段快照已保存。"
+                elif target.state is ExecutionState.ENDED:
+                    answer = f"目标任务已结束，当前状态为 {target.outcome.value if target.outcome else 'unknown'}。"
+                else:
+                    answer = "目标任务已处于暂停状态。"
+            elif action is InterventionAction.CANCEL:
+                answer = (
+                    "目标任务已取消，阶段快照已保存。"
+                    if target.outcome is ExecutionOutcome.CANCELED
+                    else f"目标任务已结束，当前状态为 {target.outcome.value if target.outcome else 'unknown'}。"
+                )
+            else:
+                answer = "需要澄清后才能安全继续。"
+            await self._commit_control_delivery(execution, used, answer, target_id=target.execution_id)
+            return None
+
+        if self.yield_to_execution_slot:
+            # 协调阶段完成，先记录协调所耗步数并让渡协调槽位，由触发器切入业务槽位重新领取运行。
+            committed = await self.repository.commit_execution_step(
+                CommitStepCommand(
+                    execution.execution_id,
+                    execution.epoch,
+                    execution.intent_version,
+                    used,
+                    ExecutionState.RUNNING,
+                )
+            )
+            if committed.status.value != "committed":
+                return None
+            return None
+
+        if action is InterventionAction.INDEPENDENT:
+            return replace(
+                execution,
+                coordination_phase="executing",
+                completion_scope="goal_delivery",
+                used_model_steps=used,
+                source_snapshot_id=None,
+                cumulative_context={},
+            )
+
+        if scope == "stage_delivery":
+            return replace(
+                execution,
+                used_model_steps=used,
+                coordination_phase="executing",
+                completion_scope=scope,
+                source_snapshot_id=target_snapshot_id,
+                cumulative_context=cumulative,
+            )
+        return replace(
+            execution,
+            goal=f"{target.goal}\n\n本次追加要求：\n{execution.goal}",
+            used_model_steps=used,
+            coordination_phase="executing",
+            completion_scope="goal_delivery",
+            source_snapshot_id=target_snapshot_id,
+            cumulative_context=cumulative,
+        )
+
+    @staticmethod
+    def _predecessor_versions(predecessors):
+        return tuple(
+            (item.execution_id, item.state.value, item.outcome.value if item.outcome else None, item.intent_version)
+            for item in predecessors
+        )
+
+    async def _wait_for_handover(self, target, previous_snapshot_id):
+        """在一次排空宽限期内等待前序在安全停点提交阶段快照。"""
+        drain_window = self.drain_timeout_seconds if self.drain_timeout_seconds is not None else DRAIN_TIMEOUT_SECONDS
+        deadline = asyncio.get_running_loop().time() + drain_window
+        while asyncio.get_running_loop().time() < deadline:
+            current = await self.repository.get_execution_for_worker(target.execution_id)
+            if current is None:
+                return None
+            snapshot_id = current.latest_snapshot_id
+            if snapshot_id and snapshot_id != previous_snapshot_id:
+                return await self.repository.get_stage_snapshot(snapshot_id)
+            if current.state is ExecutionState.ENDED:
+                return None
+            await asyncio.sleep(min(0.1, max(0, deadline - asyncio.get_running_loop().time())))
+        return None
+
+    @staticmethod
+    def _fast_intervention_action(goal: str, target) -> InterventionAction | None:
+        normalized = "".join(goal.lower().split())
+        normalized = normalized.strip("，。！？,.!?;；:：、")
+        if normalized in {"暂停", "暂停一下", "先停一下", "pause"}:
+            return InterventionAction.PAUSE
+        if normalized in {"取消", "停止", "别跑了", "cancel", "stop"}:
+            return InterventionAction.CANCEL
+        if normalized in {"继续", "继续执行", "接着跑", "resume", "continue"}:
+            return InterventionAction.TAKEOVER_CONTINUE
+        return None
+
+    async def _finish_coordination_failure(self, execution, reason: str) -> None:
+        await self.repository.set_coordination_decision(
+            execution.execution_id, execution.epoch, execution.intent_version, (),
+            "completed_control", "control_action", None, {}, None,
+        )
+        await self.repository.commit_execution_step(CommitStepCommand(
+            execution.execution_id, execution.epoch, execution.intent_version,
+            execution.used_model_steps, ExecutionState.ENDED, ExecutionOutcome.FAILED,
+            failure_reason=reason,
+        ))
+
+    async def _abort_coordination(self, execution, predecessors, used: int, reason: str) -> None:
+        expected = tuple(
+            (item.execution_id, item.state.value, item.outcome.value if item.outcome else None, item.intent_version)
+            for item in predecessors
+        )
+        await self.repository.set_coordination_decision(
+            execution.execution_id, execution.epoch, execution.intent_version, expected,
+            "completed_control", "control_action", None, {}, None,
+        )
+        await self.repository.commit_execution_step(CommitStepCommand(
+            execution.execution_id, execution.epoch, execution.intent_version,
+            used, ExecutionState.ENDED, ExecutionOutcome.FAILED,
+            failure_reason=reason,
+        ))
+
+    async def _commit_control_delivery(
+        self, execution, used: int, answer: str, *, target_id: str | None = None
+    ) -> None:
+        """经服务侧完成门禁核验控制结果后，原子提交 control_action 终态。"""
+        control_applied = bool(answer.strip())
+        if target_id:
+            target = await self.repository.get_execution_for_worker(target_id)
+            control_applied = target is not None and target.state in (ExecutionState.PAUSED, ExecutionState.ENDED)
+        checks = [
+            CheckEvidence("control_applied", control_applied, detail="前序控制目标状态已落库确认"),
+            CheckEvidence("delivery_present", bool(answer.strip()), detail="已生成控制回执说明"),
+        ]
+        completion = evaluate_completion_gate(
+            checks, expected_required_checks=("control_applied", "delivery_present"),
+        )
+        transition = apply_terminal_transition(
+            execution.state,
+            ExecutionOutcome.COMPLETE if completion.is_allowed else ExecutionOutcome.FAILED,
+            completion if completion.is_allowed else None,
+        )
+        await self.repository.commit_execution_step(CommitStepCommand(
+            execution.execution_id, execution.epoch, execution.intent_version,
+            used, transition.state, transition.outcome,
+            final_answer=answer if transition.outcome is ExecutionOutcome.COMPLETE else None,
+            failure_reason=None if transition.outcome is ExecutionOutcome.COMPLETE else completion.reason,
+        ))
+
+    async def _persist_handover_snapshot(self, execution, result) -> None:
+        await self._persist_snapshot_payload(
+            execution,
+            handover_messages=result.handover_messages,
+            workspace_archive=result.workspace_archive,
+            stage_artifacts=result.stage_artifacts,
+            workspace_overflow=getattr(result, "workspace_overflow", False),
+            used_model_steps=result.used_model_steps,
+            force_keep_running=False,
+        )
+
+    async def _persist_snapshot_payload(
+        self,
+        execution,
+        *,
+        handover_messages: tuple[dict, ...],
+        workspace_archive: bytes | None,
+        stage_artifacts: tuple[dict, ...],
+        workspace_overflow: bool,
+        used_model_steps: int,
+        force_keep_running: bool,
+    ) -> None:
+        latest = await self.repository.get_execution_for_worker(execution.execution_id)
+        if latest is None:
+            raise RecoveryError("阶段交接目标已不可用")
+        command = getattr(latest, "handover_command", None)
+        pending_control = getattr(latest, "pending_control", None)
+        if command is None and pending_control is None:
+            raise RecoveryError("阶段交接目标已不可用")
+
+        # 若只是按钮控制且没有任何工作区或阶段文件且未配置对象存储，直接交由 _supervise apply_control 收口即可。
+        if command is None and pending_control is not None and self.store is None and not workspace_archive and not stage_artifacts:
+            return
+
+        workspace_key = None
+        workspace_sha = None
+        workspace_size = None
+        if workspace_archive:
+            if self.store is None:
+                raise RecoveryError("未配置对象存储，无法保存阶段工作区")
+            workspace_sha = digest(workspace_archive)
+            workspace_key = f"{execution.execution_id}/stage/{workspace_sha}"
+            await self.store.put_bytes(workspace_key, workspace_archive, "application/gzip")
+            if digest(await self.store.get_bytes(workspace_key)) != workspace_sha:
+                raise RecoveryError("阶段工作区上传校验失败")
+            workspace_size = len(workspace_archive)
+
+        artifacts = []
+        for artifact in stage_artifacts:
+            payload = artifact.get("content")
+            if not isinstance(payload, bytes) or self.store is None:
+                continue
+            if self.max_stage_artifact_bytes is not None and len(payload) > self.max_stage_artifact_bytes:
+                continue
+            checksum = digest(payload)
+            key = f"{execution.execution_id}/stage/{checksum}"
+            await self.store.put_bytes(key, payload, artifact.get("content_type", "application/octet-stream"))
+            if digest(await self.store.get_bytes(key)) != checksum:
+                raise RecoveryError("阶段产物上传校验失败")
+            artifacts.append({k: v for k, v in {
+                "object_key": key, "sha256": checksum, "size_bytes": len(payload),
+                "filename": artifact.get("filename"), "path": artifact.get("path"),
+                "content_type": artifact.get("content_type"), "is_verified": False,
+            }.items() if v is not None})
+
+        input_files = tuple(await self._collect_predecessor_inputs(latest))
+        trigger_reason = (
+            command.get("action", "intervention")
+            if command is not None
+            else f"button_{pending_control.value}"
+        )
+        snapshot = StageSnapshot(
+            snapshot_id=f"snap_{uuid4().hex}",
+            execution_id=execution.execution_id,
+            epoch=execution.epoch,
+            intent_version=execution.intent_version,
+            trigger_reason=trigger_reason,
+            input_files=input_files,
+            workspace_object_key=workspace_key,
+            workspace_sha256=workspace_sha,
+            workspace_size_bytes=workspace_size,
+            stage_artifacts=tuple(artifacts),
+            progress={
+                "handover_messages": list(handover_messages),
+                "used_model_steps": used_model_steps,
+                "has_unconfirmed_gap": bool(workspace_overflow),
+            },
+            created_at=datetime.now(timezone.utc),
+        )
+
+        if force_keep_running or (command is not None and command.get("target_state") == "running"):
+            target_state = None
+            outcome = None
+            successor = None
+        elif command is not None:
+            target_state = {
+                "paused": ExecutionState.PAUSED,
+                "ended_incomplete": ExecutionState.ENDED,
+                "ended_canceled": ExecutionState.ENDED,
+            }.get(command.get("target_state"), ExecutionState.ENDED)
+            outcome = {
+                "ended_incomplete": ExecutionOutcome.INCOMPLETE,
+                "ended_canceled": ExecutionOutcome.CANCELED,
+            }.get(command.get("target_state"))
+            successor = command.get("by_execution_id") if target_state is ExecutionState.ENDED else None
+        else:
+            # 显式 /controls 按钮控制：先写入不可变阶段快照，随后由 _supervise 调用 apply_control 更新最终状态与回执。
+            target_state = None
+            outcome = None
+            successor = None
+
+        if not await self.repository.commit_stage_snapshot_and_handover(
+            snapshot, target_state, outcome, successor, expected_intent_version=execution.intent_version,
+        ):
+            raise RecoveryError("阶段快照提交时前序状态已变化")
+
+    async def _load_snapshot_inputs(self, snapshot):
+        loaded, _ = await self._load_snapshot_objects(snapshot.input_files, "关联输入", prefix="")
+        return loaded
+
+    async def _load_snapshot_artifacts(self, snapshot):
+        return await self._load_snapshot_objects(snapshot.stage_artifacts, "关联阶段产物", prefix="stage_")
+
+    async def _load_snapshot_objects(self, objects, label, *, prefix: str = ""):
+        loaded = []
+        notes = []
+        for item in objects:
+            if not item.get("object_key"):
+                continue
+            if self.store is None:
+                raise RecoveryError("未配置对象存储，无法读取关联阶段对象")
+            payload = await self.store.get_bytes(item["object_key"])
+            if item.get("sha256") and digest(payload) != item["sha256"]:
+                raise RecoveryError(f"{label}哈希校验失败")
+            raw_name = item.get("filename") or item["object_key"].rsplit("/", 1)[-1]
+            mount_name = f"{prefix}{raw_name}" if prefix else raw_name
+            loaded.append((mount_name, payload))
+            if prefix:
+                notes.append(f"- `/inputs/{mount_name}`（{len(payload)} B）")
+        return loaded, notes
+
     async def _restore_result(self, record: dict, input_version: str, used: int) -> ExecutionGraphResult:
         """从阶段恢复记录与对象存储重建候选成果，并严格校验输入版本、步数和哈希。"""
         fields = dict(record)
         if fields.pop("input_version") != input_version or fields["used_model_steps"] != used:
             raise RecoveryError("恢复记录与业务账本不一致")
         reference = fields.pop("candidate_object", None)
-        if reference is None:
-            return ExecutionGraphResult(**fields)
-        if self.store is None:
-            raise RecoveryError("未配置对象存储，无法读取账本引用的恢复对象")
-        try:
-            candidate = await self.store.get_bytes(reference["key"])
-        except Exception as error:
-            raise RecoveryError("无法读取账本引用的文件恢复对象") from error
-        if digest(candidate) != reference["sha256"]:
-            raise RecoveryError("文件恢复对象哈希校验失败")
-        return ExecutionGraphResult(candidate=candidate, **fields)
+        delivered_refs = fields.pop("delivered_objects", None)
+        delivered_items: list[dict] = []
+        if delivered_refs:
+            if self.store is None:
+                raise RecoveryError("未配置对象存储，无法读取账本引用的恢复对象")
+            for ref in delivered_refs:
+                try:
+                    payload = await self.store.get_bytes(ref["key"])
+                except Exception as error:
+                    raise RecoveryError("无法读取账本引用的文件恢复对象") from error
+                if digest(payload) != ref["sha256"]:
+                    raise RecoveryError("文件恢复对象哈希校验失败")
+                delivered_items.append({
+                    "path": ref.get("path"),
+                    "filename": ref.get("filename"),
+                    "content": payload,
+                    "content_type": ref.get("content_type"),
+                    "role": ref.get("role", "primary"),
+                    "description": ref.get("description"),
+                })
+        candidate = None
+        if reference is not None:
+            if self.store is None:
+                raise RecoveryError("未配置对象存储，无法读取账本引用的恢复对象")
+            try:
+                candidate = await self.store.get_bytes(reference["key"])
+            except Exception as error:
+                raise RecoveryError("无法读取账本引用的文件恢复对象") from error
+            if digest(candidate) != reference["sha256"]:
+                raise RecoveryError("文件恢复对象哈希校验失败")
+        elif delivered_items:
+            primary_item = next((i for i in delivered_items if i.get("role") == "primary"), delivered_items[0])
+            candidate = primary_item["content"]
+        return ExecutionGraphResult(candidate=candidate, delivered_artifacts=tuple(delivered_items), **fields)
 
     async def run_batched_csv_append(
         self,

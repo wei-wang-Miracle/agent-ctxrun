@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 from typing import Any
 
@@ -114,7 +115,65 @@ BUILTIN_TOOLS: tuple[ToolDefinition, ...] = (
         },
         ["path", "old_str", "new_str"],
     ),
+    _build_tool(
+        "publish_artifacts",
+        "声明本次要正式交付给用户的 /work/ 文件清单：primary 为直接回答诉求的主交付产物（如分析报告、最终结果表），supporting 为供按需核对的辅助材料（如清洗后底表、提取图片）；纯问答无需交付文件时可传空数组。",
+        {
+            "artifacts": {
+                "type": "array",
+                "description": "拟交付的文件列表；无需交付文件时传 []",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "沙箱 /work/ 下的文件绝对路径"},
+                        "role": {"type": "string", "enum": ["primary", "supporting"], "description": "展示角色：primary（主交付）或 supporting（辅助材料）"},
+                        "description": {"type": "string", "description": "可选：面向用户的简短中文说明"},
+                    },
+                    "required": ["path", "role"],
+                    "additionalProperties": False,
+                },
+            },
+        },
+        ["artifacts"],
+    ),
 )
+
+
+def _validate_value_by_schema(key: str, value: Any, schema: dict[str, Any]) -> None:
+    """按 JSON Schema 递归校验单个字段类型、枚举与对象/数组元素结构。"""
+    expected_type = schema.get("type", "string")
+    if expected_type == "string":
+        if not isinstance(value, str):
+            raise ValueError(f"工具参数 {key} 必须为字符串")
+        enum_vals = schema.get("enum")
+        if enum_vals is not None and value not in enum_vals:
+            raise ValueError(f"工具参数 {key} 取值不合法")
+    elif expected_type == "integer":
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(f"工具参数 {key} 必须为整数")
+    elif expected_type == "boolean":
+        if not isinstance(value, bool):
+            raise ValueError(f"工具参数 {key} 必须为布尔值")
+    elif expected_type == "array":
+        if not isinstance(value, list):
+            raise ValueError(f"工具参数 {key} 必须为数组")
+        item_schema = schema.get("items")
+        if isinstance(item_schema, dict):
+            for idx, item in enumerate(value):
+                _validate_value_by_schema(f"{key}[{idx}]", item, item_schema)
+    elif expected_type == "object":
+        if not isinstance(value, dict):
+            raise ValueError(f"工具参数 {key} 必须为对象")
+        props = schema.get("properties", {})
+        req = set(schema.get("required", ()))
+        keys = set(value)
+        if not req.issubset(keys):
+            raise ValueError(f"工具参数 {key} 缺少必填字段")
+        if schema.get("additionalProperties") is False and not keys.issubset(set(props)):
+            raise ValueError(f"工具参数 {key} 包含未授权的额外字段")
+        for sub_key, sub_val in value.items():
+            if sub_key in props:
+                _validate_value_by_schema(f"{key}.{sub_key}", sub_val, props[sub_key])
 
 
 def validate_tool_batch(
@@ -145,13 +204,7 @@ def validate_tool_batch(
             raise ValueError("工具包含未授权的额外参数")
 
         for key, value in call.arguments.items():
-            expected_type = properties[key].get("type", "string")
-            if expected_type == "string" and not isinstance(value, str):
-                raise ValueError(f"工具参数 {key} 必须为字符串")
-            if expected_type == "integer" and (isinstance(value, bool) or not isinstance(value, int)):
-                raise ValueError(f"工具参数 {key} 必须为整数")
-            if expected_type == "boolean" and not isinstance(value, bool):
-                raise ValueError(f"工具参数 {key} 必须为布尔值")
+            _validate_value_by_schema(key, value, properties[key])
 
 
 _LS_SCRIPT = r"""
@@ -403,6 +456,27 @@ print(f"OK: 已在 {path} 完成 {count} 处替换")
 """
 
 
+async def _run_sandbox_tool(
+    sandbox: Any,
+    *args: str,
+    authorize: Any,
+    data: bytes | None = None,
+) -> tuple[int, bytes] | None:
+    """派发沙箱工具时按签名兼容传入 `truncate_on_limit=True`，避免超限管道直接抛错炸断执行。"""
+    kwargs: dict[str, Any] = {"authorize": authorize}
+    if data is not None:
+        kwargs["data"] = data
+    try:
+        params = inspect.signature(sandbox.run).parameters
+        if "truncate_on_limit" in params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        ):
+            kwargs["truncate_on_limit"] = True
+    except (TypeError, ValueError):
+        pass
+    return await sandbox.run(*args, **kwargs)
+
+
 async def run_builtin_sandbox_tool(
     sandbox: Any,
     call: ToolCallProposal,
@@ -418,12 +492,13 @@ async def run_builtin_sandbox_tool(
     name = call.tool_name
 
     if name == "bash":
-        return await sandbox.run("/bin/bash", "-c", args["command"], authorize=authorize)
+        return await _run_sandbox_tool(sandbox, "/bin/bash", "-c", args["command"], authorize=authorize)
 
     if name == "read":
         if "start_line" not in args and "end_line" not in args:
-            return await sandbox.run("/bin/cat", "--", args["path"], authorize=authorize)
-        return await sandbox.run(
+            return await _run_sandbox_tool(sandbox, "/bin/cat", "--", args["path"], authorize=authorize)
+        return await _run_sandbox_tool(
+            sandbox,
             "python3",
             "-c",
             _READ_RANGE_SCRIPT,
@@ -433,7 +508,8 @@ async def run_builtin_sandbox_tool(
 
     if name == "write":
         redirect = ">>" if args.get("append", False) else ">"
-        return await sandbox.run(
+        return await _run_sandbox_tool(
+            sandbox,
             "/bin/bash",
             "-c",
             f'mkdir -p "$(dirname "$1")" && cat {redirect} "$1"',
@@ -452,7 +528,8 @@ async def run_builtin_sandbox_tool(
     script = script_map.get(name)
     if script is None:
         raise ValueError(f"未知内置工具：{name}")
-    return await sandbox.run(
+    return await _run_sandbox_tool(
+        sandbox,
         "python3",
         "-c",
         script,

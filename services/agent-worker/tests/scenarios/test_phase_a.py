@@ -264,6 +264,7 @@ def test_file_budget_and_fixed_snapshot(
     repository, store, sandbox, model = Repository(), Store(), Sandbox(), Model()
     execution = SimpleNamespace(
         execution_id="job",
+        user_id="alice",
         epoch=0,
         intent_version=0,
         state=ExecutionState.RUNNING,
@@ -271,6 +272,11 @@ def test_file_budget_and_fixed_snapshot(
         system_prompt=None,
         used_model_steps=0,
         max_model_steps=last_budget,
+        context_execution_ids=(),
+        coordination_phase="none",
+        completion_scope="goal_delivery",
+        source_snapshot_id=None,
+        cumulative_context=None,
     )
     asyncio.run(
         AgentExecutionRunner(
@@ -280,7 +286,7 @@ def test_file_budget_and_fixed_snapshot(
     assert repository.committed.outcome.value == expected_outcome
     assert model.calls == expected_calls
     if valid:
-        artifact = repository.committed.artifact
+        artifact = repository.committed.artifacts[0]
         assert store.data[artifact["object_key"]] == EXPECTED
         assert sandbox.candidate == b"tampered"
         assert artifact["sha256"] == digest(EXPECTED)
@@ -315,13 +321,14 @@ def test_create_schema_builds_current_execution_tables_in_empty_database(tmp_pat
         table_names = set(inspect(connection).get_table_names())
         assert {
             "exec_executions",
-            "exec_file_jobs",
+            "exec_artifacts",
+            "exec_checkpoints",
             "exec_file_uploads",
             "exec_request_receipts",
             "sys_schema_migrations",
         } <= table_names
-        assert not {"executions", "file_jobs", "request_receipts", "schema_migrations"} & table_names
-        assert connection.scalar(text("SELECT MAX(version) FROM sys_schema_migrations")) == 12
+        assert not {"executions", "file_jobs", "exec_file_jobs", "exec_file_graph_checkpoints", "request_receipts", "schema_migrations"} & table_names
+        assert connection.scalar(text("SELECT MAX(version) FROM sys_schema_migrations")) == 14
     repository.close()
 
 
@@ -625,8 +632,8 @@ def test_takeover_restores_confirmed_file_candidate(tmp_path, monkeypatch, damag
         if damaged:
             assert "哈希" in result.failure_reason
         else:
-            _, manifest, _ = await repository.file_job("job")
-            assert store.data[manifest["object_key"]] == b"verified bytes"
+            artifacts = await repository.list_artifacts("job")
+            assert store.data[artifacts[0]["object_key"]] == b"verified bytes"
 
     try:
         asyncio.run(scenario())
@@ -785,8 +792,8 @@ def test_takeover_restores_workspace_and_messages_after_tool_turn(tmp_path, monk
         assert result.used_model_steps == model.calls == 2
         restored = await repository.get_file_graph_checkpoint(execution_id)
         assert restored["checkpoint"]["id"] != original["checkpoint"]["id"]
-        _, manifest, _ = await repository.file_job(execution_id)
-        assert await store.get_bytes(manifest["object_key"]) == b"saved"
+        artifacts = await repository.list_artifacts(execution_id)
+        assert await store.get_bytes(artifacts[0]["object_key"]) == b"saved"
 
     try:
         asyncio.run(scenario())

@@ -8,6 +8,7 @@ import {
   type Artifact,
   type Detail,
   type Execution,
+  type ExecutionControlAction,
   type InputFile,
   type Receipt,
   type Session,
@@ -16,7 +17,10 @@ import {
 import { ArtifactPreviewDrawer } from "./components/ArtifactPreviewDrawer";
 import { MarkdownView } from "./components/MarkdownView";
 import {
+  executionControlActions,
   executionDisplay,
+  focusedExecutionAfterReceipt,
+  executionsToRefresh,
   mergePendingFile,
   pollUntilEnded,
   requestId,
@@ -111,6 +115,7 @@ function Workspace({
   const [files, setFiles] = useState<InputFile[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
   const [inspector, setInspector] = useState(true);
   const [focusedId, setFocusedId] = useState("");
   const [advanced, setAdvanced] = useState(false);
@@ -118,6 +123,7 @@ function Workspace({
   const [customRequestId, setCustomRequestId] = useState("");
   const [lastRequestId, setLastRequestId] = useState("");
   const [replayedId, setReplayedId] = useState("");
+  const [controlPendingId, setControlPendingId] = useState("");
   const [revision, setRevision] = useState(0);
   const [previewTarget, setPreviewTarget] = useState<{
     executionId: string;
@@ -147,6 +153,7 @@ function Workspace({
     setGoal("");
     setFiles([]);
     setError("");
+    setNotice("");
     setSessionId(id);
   }
   useEffect(() => {
@@ -158,14 +165,18 @@ function Workspace({
       async () => {
         if (fresh)
           await Promise.all(
-            fresh.executions
-              .filter((row) => row.state === "running")
+            executionsToRefresh(fresh.executions)
               .map((row) =>
                 api<Execution>(`/executions/${row.execution_id}`, { signal }),
               ),
           );
         fresh = await api<Detail>(`/sessions/${sessionId}`, { signal });
-        return fresh.executions;
+        return {
+          executions: fresh.executions,
+          hasPendingDispatch: fresh.messages.some(
+            (message) => message.dispatch_state === "pending",
+          ),
+        };
       },
       () => setDetail(fresh),
       signal,
@@ -217,6 +228,7 @@ function Workspace({
     if (!goal.trim() || busy) return;
     setBusy(true);
     setError("");
+    setNotice("");
     try {
       const activeSession =
         sessionId ||
@@ -249,15 +261,41 @@ function Workspace({
       );
       setGoal("");
       setFiles([]);
-      setFocusedId(receipt.execution_id);
+      setFocusedId((current) => focusedExecutionAfterReceipt(current, receipt));
       setRevision((value) => value + 1);
-      if (receipt.replayed) setReplayedId(receipt.execution_id);
-      if (receipt.replayed)
+      if (receipt.execution_id && receipt.replayed) {
+        setReplayedId(receipt.execution_id);
+      }
+      if (receipt.state === "pending") {
+        setNotice("消息已保存，正在等待前序消息完成投递。");
+      } else if (receipt.replayed) {
         setError("已重放既有 request_id，没有创建重复执行。");
+      }
     } catch (reason) {
       setError(message(reason));
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function controlExecution(
+    executionId: string,
+    actionName: ExecutionControlAction,
+  ) {
+    setControlPendingId(executionId);
+    setError("");
+    try {
+      await post<Receipt>(`/executions/${executionId}/controls`, {
+        request_id: requestId(""),
+        action: actionName,
+      });
+      setFocusedId(executionId);
+      setRevision((value) => value + 1);
+    } catch (reason) {
+      setError(message(reason));
+      setRevision((value) => value + 1);
+    } finally {
+      setControlPendingId("");
     }
   }
 
@@ -385,11 +423,29 @@ function Workspace({
               </section>
             )}
             {detail?.messages.map((message) => {
-              const linkedExecution = message.execution_id
+              const executionId = message.execution_id;
+              const linkedExecution = executionId
                 ? detail.executions.find(
-                    (row) => row.execution_id === message.execution_id,
+                    (row) => row.execution_id === executionId,
                   )
                 : undefined;
+              const visibleArtifacts = linkedExecution?.artifacts.filter(
+                (artifact) =>
+                  artifact.artifact_kind ===
+                  (message.role === "user" ? "stage" : "final"),
+              ) ?? [];
+              const primaryArtifacts =
+                message.role === "user"
+                  ? visibleArtifacts
+                  : visibleArtifacts.filter(
+                      (artifact) => (artifact.role ?? "primary") === "primary",
+                    );
+              const supportingArtifacts =
+                message.role === "user"
+                  ? []
+                  : visibleArtifacts.filter(
+                      (artifact) => artifact.role === "supporting",
+                    );
               return (
                 <article
                   className={`message ${message.role}`}
@@ -420,6 +476,11 @@ function Workspace({
                     ) : (
                       message.content
                     )}
+                    {message.dispatch_state === "pending" && (
+                      <div className="dispatch-status" role="status">
+                        等待 Worker 接收
+                      </div>
+                    )}
                     {message.attachments?.length > 0 && (
                       <div className="attachment-list">
                         {message.attachments.map((file, index) => (
@@ -432,11 +493,10 @@ function Workspace({
                         ))}
                       </div>
                     )}
-                    {message.role === "assistant" &&
-                      linkedExecution &&
-                      linkedExecution.artifacts.length > 0 && (
+                    {(primaryArtifacts.length > 0 || supportingArtifacts.length > 0) &&
+                      linkedExecution && (
                         <div className="artifact-delivery-list">
-                          {linkedExecution.artifacts.map((artifact) => (
+                          {primaryArtifacts.map((artifact) => (
                             <div
                               className="artifact-delivery-card"
                               key={artifact.artifact_id}
@@ -445,9 +505,12 @@ function Workspace({
                               <div className="artifact-delivery-meta">
                                 <b>{artifact.filename}</b>
                                 <small>
-                                  VERIFIED ARTIFACT ·{" "}
-                                  {formatSize(artifact.size_bytes)} · SHA256{" "}
-                                  {artifact.sha256.slice(0, 12)}…
+                                  {artifact.artifact_kind === "stage"
+                                    ? "阶段材料 · "
+                                    : artifact.description
+                                      ? `${artifact.description} · `
+                                      : ""}
+                                  {formatSize(artifact.size_bytes)}
                                 </small>
                               </div>
                               <div className="artifact-delivery-actions">
@@ -475,36 +538,84 @@ function Workspace({
                               </div>
                             </div>
                           ))}
+                          {supportingArtifacts.length > 0 && (
+                            <details className="artifact-supporting-group">
+                              <summary className="artifact-supporting-summary">
+                                核验与辅助材料（{supportingArtifacts.length}）：
+                                {supportingArtifacts
+                                  .map((item) => item.filename)
+                                  .join("、")}
+                              </summary>
+                              <div className="artifact-supporting-list">
+                                {supportingArtifacts.map((artifact) => (
+                                  <div
+                                    className="artifact-supporting-row"
+                                    key={artifact.artifact_id}
+                                  >
+                                    <div className="artifact-supporting-meta">
+                                      <span>{artifact.filename}</span>
+                                      <small>
+                                        {artifact.description
+                                          ? `${artifact.description} · `
+                                          : ""}
+                                        {formatSize(artifact.size_bytes)}
+                                      </small>
+                                    </div>
+                                    <div className="artifact-delivery-actions">
+                                      <button
+                                        type="button"
+                                        className="artifact-action-btn"
+                                        onClick={() =>
+                                          setPreviewTarget({
+                                            executionId:
+                                              linkedExecution.execution_id,
+                                            artifact,
+                                          })
+                                        }
+                                      >
+                                        预览
+                                      </button>
+                                      <a
+                                        className="artifact-action-btn"
+                                        href={downloadUrl(
+                                          linkedExecution.execution_id,
+                                          artifact.artifact_id,
+                                        )}
+                                      >
+                                        ↓ 下载
+                                      </a>
+                                    </div>
+                                  </div>
+                                ))}
+                              </div>
+                            </details>
+                          )}
                         </div>
                       )}
-                    {message.role === "assistant" && message.execution_id && (
-                      <ExecutionBar
-                        execution={linkedExecution}
-                        onInspect={() => {
-                          setFocusedId(message.execution_id);
-                          setInspector(true);
-                        }}
-                      />
-                    )}
+                    {message.role === "user" &&
+                      executionId &&
+                      linkedExecution && (
+                        <ExecutionBar
+                          execution={linkedExecution}
+                          controlPending={
+                            controlPendingId === linkedExecution.execution_id
+                          }
+                          onControl={(actionName) =>
+                            void controlExecution(
+                              linkedExecution.execution_id,
+                              actionName,
+                            )
+                          }
+                          onInspect={() => {
+                            setFocusedId(executionId);
+                            setInspector(true);
+                          }}
+                        />
+                      )}
                   </div>
                 </article>
               );
             })}
-            {focused?.state === "running" && (
-              <div className="live-status">
-                <span className="spinner" /> 正在执行{" "}
-                <code>{focused.execution_id.slice(0, 18)}…</code>
-                <span>·</span> 第 {focused.progress.used_model_steps} 步
-              </div>
-            )}
-            {focused?.state === "paused" && (
-              <div className="live-status paused">
-                <span className="status-dot paused" /> 已暂停{" "}
-                <code>{focused.execution_id.slice(0, 18)}…</code>
-                <span>·</span>{" "}
-                {focused.pause_reason || "等待控制指令恢复执行"}
-              </div>
-            )}
             {currentError && (
               <div
                 className={`notice ${currentError.startsWith("已重放") ? "info" : ""}`}
@@ -512,6 +623,12 @@ function Workspace({
               >
                 {currentError}
                 <button onClick={() => setError("")}>×</button>
+              </div>
+            )}
+            {notice && (
+              <div className="notice info" role="status">
+                {notice}
+                <button onClick={() => setNotice("")}>×</button>
               </div>
             )}
             <div className="composer-wrap">
@@ -655,6 +772,10 @@ function Workspace({
               }
             }
             onClose={() => setInspector(false)}
+            controlPending={controlPendingId === focused?.execution_id}
+            onControl={(actionName) =>
+              focused && void controlExecution(focused.execution_id, actionName)
+            }
             onPreview={(artifact) =>
               focused &&
               setPreviewTarget({
@@ -676,9 +797,13 @@ function Workspace({
 
 function ExecutionBar({
   execution,
+  controlPending,
+  onControl,
   onInspect,
 }: {
   execution?: Execution;
+  controlPending: boolean;
+  onControl: (actionName: ExecutionControlAction) => void;
   onInspect: () => void;
 }) {
   if (!execution) return null;
@@ -702,7 +827,25 @@ function ExecutionBar({
           {execution.progress.used_model_steps}/
           {execution.progress.max_model_steps || "—"} steps
         </code>
+        {execution.coordination_phase !== "none" && (
+          <span className="execution-tag">
+            {coordinationLabel(execution.coordination_phase)}
+          </span>
+        )}
+        <span className="execution-tag">
+          {completionScopeLabel(execution.completion_scope)}
+        </span>
+        {execution.superseded_by_execution_id && (
+          <span className="execution-tag">
+            SUPERSEDED → {execution.superseded_by_execution_id.slice(0, 12)}
+          </span>
+        )}
       </button>
+      <ExecutionControls
+        execution={execution}
+        pending={controlPending}
+        onControl={onControl}
+      />
       <button className="inspect-link" onClick={onInspect}>
         查看检查台 ↗
       </button>
@@ -712,10 +855,14 @@ function ExecutionBar({
 
 function Inspector({
   execution,
+  controlPending,
+  onControl,
   onClose,
   onPreview,
 }: {
   execution?: Execution;
+  controlPending: boolean;
+  onControl: (actionName: ExecutionControlAction) => void;
   onClose: () => void;
   onPreview: (artifact: Artifact) => void;
 }) {
@@ -757,6 +904,16 @@ function Inspector({
                 {execution.state}
                 {execution.outcome ? ` / ${execution.outcome}` : ""}
               </dd>
+              <dt>coordination_phase</dt>
+              <dd>{coordinationLabel(execution.coordination_phase) || "NONE"}</dd>
+              <dt>completion_scope</dt>
+              <dd>{completionScopeLabel(execution.completion_scope)}</dd>
+              {execution.superseded_by_execution_id && (
+                <>
+                  <dt>superseded_by_execution_id</dt>
+                  <dd>{execution.superseded_by_execution_id}</dd>
+                </>
+              )}
               <dt>replayed</dt>
               <dd>{execution.replayed ? "是 · 幂等重放" : "否 · 新执行"}</dd>
             </dl>
@@ -782,6 +939,11 @@ function Inspector({
             <div className="card-heading">
               <span>03 / INPUTS & ARTIFACTS</span>
             </div>
+            <ExecutionControls
+              execution={execution}
+              pending={controlPending}
+              onControl={onControl}
+            />
             {execution.verification?.inputs?.map((file) => (
               <Resource
                 key={file.sha256}
@@ -795,7 +957,7 @@ function Inspector({
               <Resource
                 key={artifact.sha256}
                 title={artifact.filename}
-                subtitle={`VERIFIED · ${formatSize(artifact.size_bytes)}`}
+                subtitle={`${artifactLabel(artifact)} · ${formatSize(artifact.size_bytes)}`}
                 digest={artifact.sha256}
                 href={downloadUrl(execution.execution_id, artifact.artifact_id)}
                 onPreview={() => onPreview(artifact)}
@@ -860,6 +1022,63 @@ function Inspector({
       )}
     </aside>
   );
+}
+
+function ExecutionControls({
+  execution,
+  pending,
+  onControl,
+}: {
+  execution: Execution;
+  pending: boolean;
+  onControl: (actionName: ExecutionControlAction) => void;
+}) {
+  const actions = executionControlActions(execution);
+  if (!actions.length) return null;
+  const labels: Record<ExecutionControlAction, string> = {
+    pause: "暂停",
+    resume: "继续",
+    cancel: "取消",
+  };
+  return (
+    <div className="execution-controls" aria-label="执行控制">
+      {actions.map((actionName) => (
+        <button
+          key={actionName}
+          type="button"
+          disabled={pending}
+          onClick={() => onControl(actionName)}
+        >
+          {pending ? "处理中" : labels[actionName]}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+function coordinationLabel(phase: Execution["coordination_phase"]): string {
+  const labels = {
+    none: "",
+    pending_intent: "COORDINATING",
+    waiting_handover: "WAITING HANDOVER",
+    executing: "EXECUTING",
+    completed_control: "CONTROL",
+  };
+  return labels[phase];
+}
+
+function completionScopeLabel(scope: Execution["completion_scope"]): string {
+  const labels = {
+    goal_delivery: "GOAL DELIVERY",
+    stage_delivery: "STAGE DELIVERY",
+    control_action: "CONTROL",
+  };
+  return labels[scope];
+}
+
+function artifactLabel(artifact: Artifact): string {
+  const kind = artifact.artifact_kind === "stage" ? "STAGE" : "FINAL";
+  return `${kind} · ${artifact.is_verified ? "VERIFIED" : "UNVERIFIED"}`;
 }
 
 function Resource({

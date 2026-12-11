@@ -97,33 +97,57 @@ def create_application(
     if resolved_sandbox is not None:
         from adapters.sandbox.session import SandboxSession
 
-        session_factory = (
-            lambda inputs, *, skill_files=None: SandboxSession(
+        def create_sandbox_session(inputs, *, skill_files=None):
+            """按已校验的文件配置为工作区快照设置归档上限。"""
+            options = {"skill_files": skill_files}
+            if settings.files is not None:
+                options["max_workspace_archive_bytes"] = (
+                    settings.files.max_workspace_archive_bytes
+                )
+            return SandboxSession(
                 resolved_sandbox.provider,
                 inputs,
                 resolved_sandbox.image,
-                skill_files=skill_files,
+                **options,
             )
-        )
+
+        session_factory = create_sandbox_session
 
     unified_graph = UnifiedExecutionGraph(
         session_factory,
         model,
         settings.budget.max_output_tokens,
         max_input_chars=settings.budget.max_input_chars,
+        max_stage_artifact_bytes=(
+            settings.files.max_stage_artifact_bytes if settings.files else None
+        ),
     )
     runner = AgentExecutionRunner(
         repository,
         unified_graph,
         store=store,
+        model=model,
+        intent_timeout_seconds=settings.worker.intent_timeout_seconds,
+        drain_timeout_seconds=settings.worker.drain_timeout_seconds,
+        yield_to_execution_slot=True,
+        max_stage_artifact_bytes=(
+            settings.files.max_stage_artifact_bytes if settings.files else None
+        ),
         skill_registry=resolved_skill_registry,
         external_tools=resolved_external_tools,
     )
 
-    # 第五步：装配进程内并发限制（max_concurrent_executions）与步数预算上限（max_model_steps）。
+    async def get_coordination_phase(execution_id: str) -> str | None:
+        """读取账本协调阶段，供触发器选择独立协调并发槽。"""
+        execution = await repository.get_execution_for_worker(execution_id)
+        return execution.coordination_phase if execution is not None else None
+
+    # 第五步：装配独立协调/业务并发限制与步数预算上限。
     trigger = InProcessExecutionTrigger(
         runner.run_execution,
         max_concurrent=settings.worker.max_concurrent_executions,
+        max_concurrent_coordination=settings.worker.max_concurrent_coordinations,
+        get_coordination_phase=get_coordination_phase,
         list_claimable=repository.list_claimable_executions,
     )
     control = ExecutionControl(

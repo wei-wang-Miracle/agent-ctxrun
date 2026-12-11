@@ -1,5 +1,16 @@
 /** 无框架状态规则与状态映射供工作台与单测共用。 */
-import type { Execution, InputFile } from "../api/client";
+import type {
+  Execution,
+  ExecutionControlAction,
+  InputFile,
+} from "../api/client";
+
+export function focusedExecutionAfterReceipt(
+  currentExecutionId: string,
+  receipt: { execution_id: string | null },
+): string {
+  return receipt.execution_id ?? currentExecutionId;
+}
 
 export type ExecutionTone = "running" | "paused" | "complete" | "failed";
 
@@ -7,6 +18,16 @@ export interface ExecutionDisplay {
   label: string;
   badge: string;
   tone: ExecutionTone;
+}
+
+export function executionControlActions(
+  execution: Pick<Execution, "state" | "superseded_by_execution_id">,
+): ExecutionControlAction[] {
+  if (execution.state === "running") return ["pause", "cancel"];
+  if (execution.state === "paused" && !execution.superseded_by_execution_id) {
+    return ["resume", "cancel"];
+  }
+  return [];
 }
 
 /** 将执行生命周期 state 与终态 outcome 映射为明确文案与色阶，不把暂停或未完误判为已完成。 */
@@ -58,8 +79,9 @@ export function mergePendingFile(
   return [...current.filter((item) => item.file_id !== uploaded.file_id), uploaded];
 }
 
-export function runningExecutions(executions: Execution[]): Execution[] {
-  // 仅在状态到达终态 ended 时停止轮询，paused 期间保持跟踪以便恢复后自动同步终态
+export function executionsToRefresh(executions: Execution[]): Execution[] {
+  // 暂停任务只需在同会话还有运行任务时刷新，避免稳定 paused 会话永久轮询。
+  if (!executions.some((execution) => execution.state === "running")) return [];
   return executions.filter((execution) => execution.state !== "ended");
 }
 
@@ -75,19 +97,19 @@ export function workspaceKey(userId: string): string {
 }
 
 export async function pollUntilEnded(
-  read: () => Promise<Execution[]>,
+  read: () => Promise<{ executions: Execution[]; hasPendingDispatch: boolean }>,
   publish: (executions: Execution[]) => void,
   signal: AbortSignal,
   wait: (signal: AbortSignal, delayMs?: number) => Promise<void> = waitForPoll,
 ): Promise<void> {
   while (!signal.aborted) {
-    const executions = await read();
+    const { executions, hasPendingDispatch } = await read();
     if (signal.aborted) return;
     publish(executions);
-    const active = runningExecutions(executions);
-    if (!active.length) return;
+    const active = executionsToRefresh(executions);
+    if (!active.length && !hasPendingDispatch) return;
     const hasRunning = active.some((item) => item.state === "running");
-    await wait(signal, hasRunning ? 750 : 2000);
+    await wait(signal, hasRunning ? 750 : hasPendingDispatch ? 5000 : 2000);
   }
 }
 

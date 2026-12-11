@@ -36,6 +36,51 @@ class ExecutionOutcome(StrEnum):
     CANCELED = "canceled"
 
 
+class CoordinationPhase(StrEnum):
+    """描述一个 execution 当前处于意图协调还是业务交付阶段。"""
+
+    NONE = "none"
+    PENDING_INTENT = "pending_intent"
+    WAITING_HANDOVER = "waiting_handover"
+    EXECUTING = "executing"
+    COMPLETED_CONTROL = "completed_control"
+
+
+class CompletionScope(StrEnum):
+    """限定本次 execution 需要完成的结果范围。"""
+
+    GOAL_DELIVERY = "goal_delivery"
+    STAGE_DELIVERY = "stage_delivery"
+    CONTROL_ACTION = "control_action"
+
+
+class InterventionAction(StrEnum):
+    """结构化表示新消息对关联前序执行提出的处理方式。"""
+
+    PAUSE = "pause"
+    CANCEL = "cancel"
+    STAGE_PAUSE = "stage_pause"
+    STAGE_CONTINUE = "stage_continue"
+    TAKEOVER_CONTINUE = "takeover_continue"
+    TAKEOVER_MODIFY = "takeover_modify"
+    CLARIFY = "clarify"
+    INDEPENDENT = "independent"
+
+
+def parse_intervention_action(content: str) -> InterventionAction:
+    """解析意图模型的严格 JSON 输出，只接受已定义的介入动作。"""
+    try:
+        payload = json.loads(content)
+    except json.JSONDecodeError as error:
+        raise ValueError("意图判定必须返回 JSON 对象") from error
+    if not isinstance(payload, dict) or set(payload) != {"action"}:
+        raise ValueError("意图判定 JSON 必须只包含 action 字段")
+    try:
+        return InterventionAction(payload["action"])
+    except (TypeError, ValueError) as error:
+        raise ValueError("意图判定 action 无效") from error
+
+
 class ExecutionRuleError(Exception):
     """
     功能：core 层执行规则违规的基础异常。

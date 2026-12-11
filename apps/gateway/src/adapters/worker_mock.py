@@ -61,7 +61,11 @@ class MockPhaseAWorkerClient:
     async def create(self, user_id: str, body: dict) -> dict:
         """同一用户请求号只绑定一种完整输入。"""
         digest = hashlib.sha256(
-            json.dumps(body, sort_keys=True, ensure_ascii=False).encode()
+            json.dumps(
+                {name: value for name, value in body.items() if name != "context_execution_ids"},
+                sort_keys=True,
+                ensure_ascii=False,
+            ).encode()
         ).hexdigest()
         key = (user_id, body["request_id"])
         if key in self.requests:
@@ -131,6 +135,20 @@ class MockPhaseAWorkerClient:
             else:
                 self.finish_general_files(record)
         return result
+
+    async def control(self, user_id: str, execution_id: str, body: dict) -> dict:
+        record = self.owned(user_id, execution_id)
+        result = record["result"]
+        action = body.get("action")
+        if action == "pause" and result["state"] == "running":
+            result.update(state="paused", pause_reason="用户请求暂停")
+        elif action == "cancel" and result["state"] != "ended":
+            result.update(state="ended", outcome="canceled", final_answer="已取消")
+        elif action == "resume" and result["state"] == "paused":
+            result.update(state="running", pause_reason=None)
+        else:
+            raise WorkerError(409, "control_conflict")
+        return {"execution_id": execution_id, "accepted": True, "request_id": body["request_id"]}
 
     def finish_general_files(self, record: dict):
         """模拟通用文件解析与总结问答（不强制要求合并成 CSV）。"""
@@ -220,6 +238,10 @@ class MockPhaseAWorkerClient:
                 "size_bytes": len(data),
                 "sha256": digest,
                 "object_key": f"mock/artifacts/{digest}",
+                "artifact_kind": "final",
+                "role": "primary",
+                "is_verified": True,
+                "description": "合并结果文件",
             }
         ]
         result["final_answer"] = (

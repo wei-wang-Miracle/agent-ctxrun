@@ -11,7 +11,8 @@ import tempfile
 from pathlib import Path
 from uuid import uuid4
 
-LIMIT = 2 * 1024 * 1024
+LIMIT = 10 * 1024 * 1024
+DEFAULT_MAX_WORKSPACE_ARCHIVE_BYTES = 64 * 1024 * 1024
 
 
 def _sanitize_input_names(inputs) -> list[tuple[str, bytes]]:
@@ -42,7 +43,32 @@ def _sanitize_input_names(inputs) -> list[tuple[str, bytes]]:
     return normalized
 
 
-async def command(*argv, data=b"", timeout=30, authorize=None):
+def _trim_trailing_partial_utf8(data: bytes) -> bytes:
+    """裁掉字节切片末尾被截断的不完整 UTF-8 多字节序列。"""
+    if not data:
+        return data
+    tail_len = len(data)
+    cont = 0
+    while cont < 3 and cont < tail_len and 0x80 <= data[tail_len - 1 - cont] <= 0xBF:
+        cont += 1
+    lead_idx = tail_len - 1 - cont
+    if lead_idx < 0:
+        return data
+    lead = data[lead_idx]
+    if 0xC2 <= lead <= 0xDF:
+        expected = 2
+    elif 0xE0 <= lead <= 0xEF:
+        expected = 3
+    elif 0xF0 <= lead <= 0xF7:
+        expected = 4
+    else:
+        return data
+    if tail_len - lead_idx < expected:
+        return data[:lead_idx]
+    return data
+
+
+async def command(*argv, data=b"", timeout=30, authorize=None, max_output_bytes=LIMIT, truncate_on_limit: bool = False):
     """以独立进程组运行基础设施命令，限制时长与合并输出大小。"""
     stopping = False
 
@@ -86,9 +112,25 @@ async def command(*argv, data=b"", timeout=30, authorize=None):
     async def collect():
         """限制实际读取字节，防止工具输出耗尽服务内存。"""
         output = bytearray()
-        while chunk := await proc.stdout.read(65536):
+        total_bytes = 0
+        if truncate_on_limit:
+            while chunk := await proc.stdout.read(65536):
+                total_bytes += len(chunk)
+                if len(output) < max_output_bytes:
+                    remaining = max_output_bytes - len(output)
+                    output.extend(chunk[:remaining])
+            if total_bytes > max_output_bytes:
+                trimmed = _trim_trailing_partial_utf8(bytes(output))
+                notice = (
+                    f"\n... [沙箱单次输出已超过 {max_output_bytes} 字节上限，"
+                    f"已保留前 {len(trimmed)} 字节并丢弃其余输出（总输出约 {total_bytes} 字节）；"
+                    "如需处理完整结果，请将输出重定向写入 /work/ 下的文件，再用 read/grep/bash 分段检索] ..."
+                ).encode("utf-8")
+                return trimmed + notice
+            return bytes(output)
+        while chunk := await proc.stdout.read(min(65536, max_output_bytes - len(output) + 1)):
             output.extend(chunk)
-            if len(output) > LIMIT:
+            if len(output) > max_output_bytes:
                 raise ValueError("工具输出超限")
         return bytes(output)
 
@@ -127,12 +169,15 @@ async def _stop_process_group(proc: asyncio.subprocess.Process) -> None:
 
 class SandboxSession:
     """独占的任务隔离上下文，异常和正常退出均释放资源。"""
-    def __init__(self, provider, inputs, image="python:3.12-slim", *, skill_files: dict[str, bytes] | None = None):
+    def __init__(self, provider, inputs, image="python:3.12-slim", *, skill_files: dict[str, bytes] | None = None, max_workspace_archive_bytes=DEFAULT_MAX_WORKSPACE_ARCHIVE_BYTES):
         """保存已固定的输入字节、可选只读 Skill 文件映射与受信镜像配置。"""
         self.provider, self.image = provider, image
         self.named_inputs = _sanitize_input_names(inputs)
         self.inputs = [payload for _, payload in self.named_inputs]
         self.skill_files = dict(skill_files or {})
+        if max_workspace_archive_bytes < 1:
+            raise ValueError("工作目录快照上限必须为正数")
+        self.max_workspace_archive_bytes = max_workspace_archive_bytes
         self.name = "ctxrun-" + uuid4().hex
 
     async def __aenter__(self):
@@ -260,19 +305,26 @@ class SandboxSession:
             await self.__aexit__(None, None, None)
             raise
 
-    async def run(self, *args, data=b"", authorize=None):
+    async def run(self, *args, data=b"", authorize=None, max_output_bytes=LIMIT, truncate_on_limit: bool = False):
         """所有工具和候选读取共享相同隔离入口。"""
-        return await command(*self.prefix, *args, data=data, authorize=authorize)
+        return await command(
+            *self.prefix, *args, data=data, authorize=authorize,
+            max_output_bytes=max_output_bytes,
+            truncate_on_limit=truncate_on_limit,
+        )
 
     async def snapshot_workspace(self) -> bytes:
-        code, archive = await self.run("/bin/tar", "-cf", "-", "-C", "/work", ".")
+        code, archive = await self.run(
+            "/bin/tar", "-cf", "-", "-C", "/work", ".",
+            max_output_bytes=self.max_workspace_archive_bytes,
+        )
         if code:
             raise RuntimeError("无法保存沙箱工作目录")
-        self._validate_workspace(archive)
+        self._validate_workspace(archive, max_bytes=self.max_workspace_archive_bytes)
         return archive
 
     async def restore_workspace(self, archive: bytes) -> None:
-        self._validate_workspace(archive)
+        self._validate_workspace(archive, max_bytes=self.max_workspace_archive_bytes)
         code, _ = await self.run(
             "python3", "-c",
             "import sys, tarfile\n"
@@ -284,11 +336,11 @@ class SandboxSession:
             raise RuntimeError("无法恢复沙箱工作目录")
 
     @staticmethod
-    def _validate_workspace(archive: bytes) -> None:
+    def _validate_workspace(archive: bytes, max_bytes=LIMIT) -> None:
         import io
         import tarfile
 
-        if len(archive) > LIMIT:
+        if len(archive) > max_bytes:
             raise ValueError("工作目录快照超限")
         with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as bundle:
             for entry in bundle:

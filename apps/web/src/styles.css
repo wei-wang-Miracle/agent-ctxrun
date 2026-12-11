@@ -716,6 +716,14 @@ button:disabled {
   line-height: 22px;
 }
 
+.dispatch-status {
+  margin-top: 8px;
+  color: var(--ink-subtle);
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 16px;
+}
+
 /* 助手长阅读内容严格使用 Serif，提升长篇可读性；排版交由 MarkdownView 控制 */
 .message.assistant .message-content {
   white-space: normal;
@@ -829,6 +837,50 @@ button:disabled {
   border: 1px solid var(--hairline);
   color: var(--charcoal);
   text-decoration: none !important;
+}
+
+.execution-tag {
+  min-height: 22px;
+  padding: 2px 6px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-xs);
+  background: var(--surface-card);
+  color: var(--ink-muted);
+  font-family: var(--mono);
+  font-size: 10px;
+  letter-spacing: 0.2px;
+  white-space: nowrap;
+}
+
+.execution-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.execution-controls button {
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-sm);
+  background: var(--surface-card);
+  color: var(--charcoal);
+  font-family: var(--sans);
+  font-size: 12px;
+}
+
+.execution-controls button:hover:not(:disabled) {
+  background: var(--surface-strong);
+}
+
+.execution-controls button:disabled {
+  color: var(--ink-subtle);
+  cursor: wait;
+}
+
+.trace-card > .execution-controls {
+  margin-bottom: 12px;
 }
 
 .live-status {
@@ -2313,6 +2365,57 @@ button:disabled {
 .artifact-action-btn.primary:hover {
   background: var(--charcoal);
   border-color: var(--charcoal);
+}
+
+.artifact-supporting-group {
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-md);
+  background: var(--surface);
+  padding: 8px 12px;
+}
+
+.artifact-supporting-summary {
+  cursor: pointer;
+  font-size: 13px;
+  color: var(--ink-muted);
+  user-select: none;
+}
+
+.artifact-supporting-summary:hover {
+  color: var(--ink);
+}
+
+.artifact-supporting-list {
+  display: grid;
+  gap: 8px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--hairline);
+}
+
+.artifact-supporting-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.artifact-supporting-meta {
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+}
+
+.artifact-supporting-meta span {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.artifact-supporting-meta small {
+  font-size: 12px;
+  color: var(--ink-muted);
 }
 
 .md-code-block {

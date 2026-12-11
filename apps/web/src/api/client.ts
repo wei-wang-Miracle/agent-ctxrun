@@ -5,6 +5,11 @@ export interface Artifact {
   size_bytes: number;
   sha256: string;
   object_key: string;
+  artifact_kind: "final" | "stage";
+  role?: "primary" | "supporting";
+  is_verified: boolean;
+  description?: string | null;
+  content_type?: string;
 }
 export interface InputFile {
   file_id: string;
@@ -33,6 +38,14 @@ export interface Execution {
   request_id: string;
   state: "running" | "paused" | "ended";
   outcome: "complete" | "incomplete" | "failed" | "canceled" | null;
+  coordination_phase:
+    | "none"
+    | "pending_intent"
+    | "waiting_handover"
+    | "executing"
+    | "completed_control";
+  completion_scope: "goal_delivery" | "stage_delivery" | "control_action";
+  superseded_by_execution_id: string | null;
   progress: { used_model_steps: number; max_model_steps: number };
   final_answer: string | null;
   failure_reason: string | null;
@@ -52,8 +65,11 @@ export interface Message {
   message_id: string;
   role: "user" | "assistant";
   content: string;
-  execution_id: string;
+  execution_id: string | null;
   attachments: InputFile[];
+  request_id?: string;
+  dispatch_state?: "pending";
+  session_seq?: number;
 }
 export interface Detail extends Session {
   messages: Message[];
@@ -65,10 +81,12 @@ export interface SystemStatus {
   capabilities: { chat: boolean; files: boolean; verification: boolean };
 }
 export interface Receipt {
-  execution_id: string;
+  execution_id: string | null;
   state: string;
   replayed: boolean;
 }
+
+export type ExecutionControlAction = "pause" | "resume" | "cancel";
 
 export class ApiError extends Error {
   constructor(
@@ -92,12 +110,15 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   });
   if (!response.ok) {
     const body = await response.json().catch(() => ({}));
-    const message =
-      response.status === 409 && !path.startsWith("/skills") && !path.startsWith("/groups")
-        ? "request_id 已绑定另一份输入，请更换请求号后重试。"
-        : typeof body.detail === "string"
-          ? body.detail
-          : `请求失败（${response.status}）`;
+    const isMessageConflict =
+      response.status === 409 &&
+      path.includes("/messages") &&
+      (typeof body.detail !== "string" || body.detail === "request_conflict");
+    const message = isMessageConflict
+      ? "request_id 已绑定另一份输入，请更换请求号后重试。"
+      : typeof body.detail === "string"
+        ? body.detail
+        : `请求失败（${response.status}）`;
     throw new ApiError(response.status, message);
   }
   return response.json() as Promise<T>;

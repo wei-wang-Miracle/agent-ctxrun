@@ -20,6 +20,7 @@ from core.capabilities import (
     wrap_untrusted_external_text,
 )
 from core.context_budget import (
+    DEFAULT_TOOL_OUTPUT_CHAR_LIMIT,
     ContextItem,
     fit_context_items,
     format_tool_output_with_external_ref,
@@ -125,6 +126,15 @@ def test_context_budget_pins_required_items_and_formats_external_tool_output() -
     fallback = format_tool_output_with_external_ref(long_raw, char_limit=8192, external_path=None)
     assert fallback.was_truncated and "首尾截断" in fallback.text
     assert "HEAD_" in fallback.text and "_TAIL" in fallback.text
+
+    assert DEFAULT_TOOL_OUTPUT_CHAR_LIMIT == 12_000
+    long_13k = ("A" * 2500) + ("M" * 8000) + ("Z" * 2500)
+    default_ext = format_tool_output_with_external_ref(
+        long_13k, external_path="/work/.tool_outputs/default.txt"
+    )
+    assert default_ext.was_truncated
+    assert "头部预览 (2000 字符)" in default_ext.text
+    assert "尾部预览 (1000 字符)" in default_ext.text
 
 
 def test_loop_guard_allows_progressing_batches_and_stops_stagnant_repeats() -> None:

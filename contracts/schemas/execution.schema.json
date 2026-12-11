@@ -1,12 +1,15 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "A 阶段执行状态",
+  "title": "Worker execution 状态与阶段交付",
   "type": "object",
   "required": [
     "execution_id",
     "state",
     "outcome",
-    "progress"
+    "progress",
+    "coordination_phase",
+    "completion_scope",
+    "superseded_by_execution_id"
   ],
   "properties": {
     "execution_id": {
@@ -33,6 +36,29 @@
         "failed",
         "canceled"
       ]
+    },
+    "coordination_phase": {
+      "type": "string",
+      "description": "Worker 内部进展阶段。pending_intent 与 waiting_handover 使用协调并发槽，executing 使用业务执行并发槽。",
+      "enum": [
+        "none",
+        "pending_intent",
+        "waiting_handover",
+        "executing",
+        "completed_control"
+      ]
+    },
+    "completion_scope": {
+      "type": "string",
+      "description": "本次 execution 的完成范围。阶段交付完成不代表更早的目标 execution 已完成。",
+      "enum": [
+        "goal_delivery",
+        "stage_delivery",
+        "control_action"
+      ]
+    },
+    "superseded_by_execution_id": {
+      "type": ["string", "null"]
     },
     "progress": {
       "type": "object",
@@ -72,7 +98,9 @@
           "filename",
           "object_key",
           "sha256",
-          "size_bytes"
+          "size_bytes",
+          "artifact_kind",
+          "is_verified"
         ],
         "properties": {
           "artifact_id": {
@@ -91,6 +119,13 @@
           "size_bytes": {
             "type": "integer",
             "minimum": 0
+          },
+          "artifact_kind": {
+            "type": "string",
+            "enum": ["final", "stage"]
+          },
+          "is_verified": {
+            "type": "boolean"
           }
         }
       }

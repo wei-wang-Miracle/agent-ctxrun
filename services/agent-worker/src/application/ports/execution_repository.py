@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime
 from enum import StrEnum
 from typing import Protocol
 
@@ -90,6 +91,37 @@ class ExecutionSnapshot:
     authorized_tools: tuple[str, ...] = ()
     skill_bindings: tuple[dict[str, str], ...] = ()
     pause_reason: str | None = None
+    context_execution_ids: tuple[str, ...] = ()
+    coordination_phase: str = "none"
+    completion_scope: str = "goal_delivery"
+    superseded_by_execution_id: str | None = None
+    barrier_by_execution_id: str | None = None
+    barrier_expires_at: float | None = None
+    handover_command: dict | None = None
+    source_snapshot_id: str | None = None
+    latest_snapshot_id: str | None = None
+    cumulative_context: dict | None = None
+    input_files: tuple[dict[str, str], ...] = ()
+    verification_rule: str | None = None
+    verification: dict | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class StageSnapshot:
+    """一个可跨 execution 继承的不可变阶段现场与产物清单。"""
+
+    snapshot_id: str
+    execution_id: str
+    epoch: int
+    intent_version: int
+    trigger_reason: str
+    input_files: tuple[dict, ...]
+    workspace_object_key: str | None
+    workspace_sha256: str | None
+    workspace_size_bytes: int | None
+    stage_artifacts: tuple[dict, ...]
+    progress: dict
+    created_at: datetime
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,6 +143,7 @@ class CreateExecutionCommand:
     dependencies: tuple[str, ...] = ()
     authorized_tools: tuple[str, ...] = ()
     skill_bindings: tuple[dict[str, str], ...] = ()
+    context_execution_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,6 +176,8 @@ class CommitStepCommand:
     final_answer: str | None = None
     failure_reason: str | None = None
     artifact: dict | None = None
+    artifacts: tuple[dict, ...] = ()
+    verification: dict | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -181,6 +216,46 @@ class ExecutionRepositoryPort(Protocol):
         返回：
             ExecutionSnapshot | None：归属匹配的执行快照；不存在或无权访问时返回 None。
         """
+        ...
+
+    async def get_context_executions(
+        self, user_id: str, execution_ids: tuple[str, ...]
+    ) -> tuple[ExecutionSnapshot, ...] | None:
+        """按传入顺序读取同一用户的关联执行；缺失或归属不符时返回 None。"""
+        ...
+
+    async def set_coordination_decision(
+        self,
+        execution_id: str,
+        expected_epoch: int,
+        expected_intent_version: int,
+        expected_predecessors: tuple[tuple[str, str, str | None, int], ...],
+        coordination_phase: str,
+        completion_scope: str,
+        handover_command: dict | None,
+        cumulative_context: dict,
+        target_snapshot_id: str | None,
+    ) -> bool:
+        """复核前序状态版本并原子保存协调裁决及屏障/接棒命令。"""
+        ...
+
+    async def commit_stage_snapshot_and_handover(
+        self,
+        snapshot: StageSnapshot,
+        target_state: ExecutionState | None,
+        target_outcome: ExecutionOutcome | None = None,
+        successor_execution_id: str | None = None,
+        expected_intent_version: int | None = None,
+    ) -> bool:
+        """原子固化阶段快照、引用对象并按需收口来源执行和绑定后继。"""
+        ...
+
+    async def get_stage_snapshot(self, snapshot_id: str) -> StageSnapshot | None:
+        """按稳定标识读取一个阶段快照。"""
+        ...
+
+    async def list_stage_snapshots(self, execution_id: str) -> tuple[StageSnapshot, ...]:
+        """按提交时间读取某执行的阶段快照列表。"""
         ...
 
     async def get_file_graph_checkpoint(self, execution_id: str) -> dict | None:
@@ -290,4 +365,8 @@ class ExecutionRepositoryPort(Protocol):
 
     async def list_batch_shards(self, execution_id: str) -> list[dict]:
         """按批次序号读取某次执行已持久化的全部新增分片记录。"""
+        ...
+
+    async def list_artifacts(self, execution_id: str) -> list[dict]:
+        """按展示顺序读取某次执行已登记的全部产物元数据。"""
         ...

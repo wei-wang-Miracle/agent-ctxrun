@@ -139,7 +139,7 @@ def test_unified_loop_zero_sandbox_on_direct_answer_and_lazy_sandbox_on_tool_use
         assert s1["outcome"] == "complete"
         assert s1["final_answer"] == "我是直接文字答复"
         assert sandbox_creations == []
-        assert asyncio.run(repository.file_job(eid1)) is None
+        assert asyncio.run(repository.list_artifacts(eid1)) == []
 
         # 2. 无附件但按需调用沙箱工具：延迟启动 1 次沙箱，写出产物并开放 HTTP 下载
         r2 = client.post("/v1/executions", headers=headers, json={"request_id": "u-tool", "goal": "无附件生成一份报告文件"})
@@ -158,6 +158,79 @@ def test_unified_loop_zero_sandbox_on_direct_answer_and_lazy_sandbox_on_tool_use
         dl = client.get(f"/v1/executions/{eid2}/artifacts/result/download", headers=headers)
         assert dl.status_code == 200
         assert dl.content == b"hello unified\n"
+
+
+def test_dispatch_barrier_returns_frozen_handover_state_without_another_model_call() -> None:
+    """派发屏障应返回已完成工具的现场，且不得开始下一轮模型调用。"""
+    from application.ports.execution_repository import ExecutionSnapshot
+    from application.verification import prepare_file_task
+
+    class HandoverSandbox:
+        def __init__(self, inputs, *, skill_files=None):
+            self.named_inputs = []
+            self.files: dict[str, bytes] = {}
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return None
+
+        async def snapshot_workspace(self) -> bytes:
+            return b"workspace-archive"
+
+        async def run(self, *args, data=b"", authorize=None):
+            if authorize is not None and not await authorize():
+                return None
+            if args and args[0] == "/bin/bash" and len(args) > 3 and args[3] == "write":
+                self.files[args[4]] = data
+                return 0, b""
+            if "find /work" in " ".join(args):
+                return 0, b"summary.md\n"
+            if args and args[0] == "/bin/cat":
+                return (0, self.files[args[-1]]) if args[-1] in self.files else (1, b"")
+            return 0, b""
+
+    class OneToolModel:
+        def __init__(self):
+            self.calls = 0
+
+        async def generate(self, messages, tools, max_output_tokens):
+            self.calls += 1
+            return ModelTurnResult(
+                content="",
+                finish_reason=ModelFinishReason.TOOL_CALLS,
+                tool_calls=(ToolCallProposal("call-1", "write", {"path": "/work/summary.md", "content": "partial result"}, True),),
+            )
+
+    model = OneToolModel()
+    finished: list[int] = []
+    dispatches = 0
+
+    async def allow_first_dispatch(used_steps):
+        nonlocal dispatches
+        dispatches += 1
+        return dispatches == 1
+
+    async def begin_tool(action_id, name):
+        return True
+
+    async def finish_tool(action_id, exit_code):
+        finished.append(exit_code)
+
+    graph = UnifiedExecutionGraph(HandoverSandbox, model, 500, max_stage_artifact_bytes=5)
+    execution = ExecutionSnapshot("exec-handover", "alice", ExecutionState.RUNNING, None, 1, 0, 0, 5, "生成阶段报告")
+    result = asyncio.run(
+        graph.invoke(execution, [], prepare_file_task([], None), allow_first_dispatch, begin_tool, finish_tool)
+    )
+
+    assert result.handover_requested is True
+    assert result.used_model_steps == 1
+    assert model.calls == 1
+    assert finished == [0]
+    assert result.workspace_archive == b"workspace-archive"
+    assert result.handover_messages
+    assert result.stage_artifacts == ()
 
 
 @pytest.mark.skipif(not os.getenv("RUN_SANDBOX_TESTS"), reason="需要真实 Docker 沙箱")

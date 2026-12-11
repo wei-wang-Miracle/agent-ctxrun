@@ -51,6 +51,8 @@ def create_app(settings: Settings, worker=None) -> FastAPI:
         # 第三步：装配应用层会话协调服务并等待 ASGI 生命周期结束。
         app.state.service = ChatService(app.state.repository, app.state.worker)
         try:
+            # 启动时补发上次进程中已落账、尚未取得 Worker 回执的消息。
+            await app.state.service.recover_pending()
             yield
         finally:
             await app.state.worker.close()

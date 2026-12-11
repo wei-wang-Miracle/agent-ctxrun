@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
+  executionControlActions,
   executionDisplay,
+  focusedExecutionAfterReceipt,
+  executionsToRefresh,
   mergePendingFile,
   pollUntilEnded,
   requestId,
@@ -13,19 +16,83 @@ const execution = (state: Execution["state"], outcome: Execution["outcome"] = nu
   ({ execution_id: "e", state, outcome }) as Execution;
 
 describe("执行状态", () => {
+  it("pending 回执没有 execution_id 时保留当前焦点", () => {
+    expect(
+      focusedExecutionAfterReceipt("exec_current", {
+        execution_id: null,
+      }),
+    ).toBe("exec_current");
+    expect(
+      focusedExecutionAfterReceipt("exec_current", {
+        execution_id: "exec_new",
+      }),
+    ).toBe("exec_new");
+  });
   it("轮询经过 paused 并到终态才收敛", async () => {
     let reads = 0;
     const seen: string[] = [];
     await pollUntilEnded(
-      async () => [
-        execution(++reads === 1 ? "running" : reads === 2 ? "paused" : "ended", reads >= 3 ? "complete" : null),
-      ],
-      (rows) => seen.push(rows[0].state),
+      async () => ({
+        executions:
+          ++reads >= 3
+            ? [execution("ended", "complete"), execution("ended", "complete")]
+            : [execution("running"), execution("paused")],
+        hasPendingDispatch: false,
+      }),
+      (rows) => seen.push(rows.map((row) => row.state).join(",")),
       new AbortController().signal,
       async () => {},
     );
-    expect(seen).toEqual(["running", "paused", "ended"]);
+    expect(seen).toEqual([
+      "running,paused",
+      "running,paused",
+      "ended,ended",
+    ]);
     expect(reads).toBe(3);
+  });
+  it("仅在会话仍有运行任务时刷新暂停执行", () => {
+    const paused = execution("paused");
+    const running = execution("running");
+    const ended = execution("ended", "incomplete");
+    expect(executionsToRefresh([paused])).toEqual([]);
+    expect(executionsToRefresh([paused, ended])).toEqual([]);
+    expect(executionsToRefresh([paused, running, ended])).toEqual([paused, running]);
+  });
+  it("同一会话中的多个运行执行都会继续轮询", () => {
+    const first = { ...execution("running"), execution_id: "exec_first" };
+    const second = { ...execution("running"), execution_id: "exec_second" };
+
+    expect(executionsToRefresh([first, second])).toEqual([first, second]);
+  });
+  it("只有稳定暂停执行时结束后台轮询", async () => {
+    let reads = 0;
+    await pollUntilEnded(
+      async () => {
+        reads += 1;
+        return { executions: [execution("paused")], hasPendingDispatch: false };
+      },
+      () => {},
+      new AbortController().signal,
+      async () => {},
+    );
+    expect(reads).toBe(1);
+  });
+  it("仅有待投递消息时持续轮询并在投递完成后停止", async () => {
+    let reads = 0;
+    const delays: number[] = [];
+    await pollUntilEnded(
+      async () => ({
+        executions: [],
+        hasPendingDispatch: ++reads === 1,
+      }),
+      () => {},
+      new AbortController().signal,
+      async (_signal, delayMs) => {
+        delays.push(delayMs ?? 0);
+      },
+    );
+    expect(reads).toBe(2);
+    expect(delays).toEqual([5000]);
   });
 
   it("准确区分 paused/incomplete/canceled/failed/complete 文案与圆点，不误标为已完成", () => {
@@ -58,13 +125,33 @@ describe("执行状态", () => {
     expect(sessionDotClass({ state: "ended", outcome: "incomplete" })).toBe("mini-dot paused");
     expect(sessionDotClass({ state: "ended", outcome: "canceled" })).toBe("mini-dot failed");
   });
+  it("接棒后的暂停执行不再提供继续按钮", () => {
+    expect(
+      executionControlActions({
+        state: "paused",
+        superseded_by_execution_id: "exec_next",
+      }),
+    ).toEqual([]);
+    expect(
+      executionControlActions({
+        state: "paused",
+        superseded_by_execution_id: null,
+      }),
+    ).toEqual(["resume", "cancel"]);
+    expect(
+      executionControlActions({
+        state: "running",
+        superseded_by_execution_id: null,
+      }),
+    ).toEqual(["pause", "cancel"]);
+  });
   it("用户切换后取消的请求不会发布过期结果", async () => {
     const controller = new AbortController();
     let published = false;
     await pollUntilEnded(
       async () => {
         controller.abort();
-        return [execution("ended")];
+        return { executions: [execution("ended")], hasPendingDispatch: false };
       },
       () => {
         published = true;

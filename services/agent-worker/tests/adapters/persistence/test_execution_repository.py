@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 
 import pytest
 from sqlalchemy import create_engine, text
@@ -16,6 +17,7 @@ from application.ports.execution_repository import (
     CommitStatus,
     CommitStepCommand,
     CreateExecutionCommand,
+    StageSnapshot,
 )
 from core.execution import ExecutionOutcome, ExecutionState, RequestConflictError
 
@@ -419,7 +421,7 @@ def test_collect_unreferenced_objects_skips_analysis_manifest_without_object_key
 
 
 def test_schema_migration_renames_legacy_lease_until_to_lease_expires_at(tmp_path) -> None:
-    """验证 v10 历史库的 lease_until 列在升级到 v11 时自动迁移为 lease_expires_at。"""
+    """验证旧版历史库升级至 v13 时保留租约并增加介入账本结构。"""
     from sqlalchemy import inspect
 
     db_path = tmp_path / "legacy_v10.db"
@@ -476,6 +478,446 @@ def test_schema_migration_renames_legacy_lease_until_to_lease_expires_at(tmp_pat
             ))
             latest_version = connection.scalar(text("SELECT MAX(version) FROM sys_schema_migrations"))
         assert migrated_value == 123.0
-        assert latest_version == 12
+        assert latest_version == 14
+        migrated_columns = {col["name"] for col in inspect(engine).get_columns("exec_executions")}
+        assert {
+            "context_execution_ids_json",
+            "coordination_phase",
+            "completion_scope",
+            "superseded_by_execution_id",
+            "barrier_by_execution_id",
+            "barrier_expires_at",
+            "handover_command_json",
+            "source_snapshot_id",
+            "latest_snapshot_id",
+            "cumulative_context_json",
+            "input_files_json",
+            "verification_rule",
+            "verification_json",
+        } <= migrated_columns
+        assert inspect(engine).has_table("exec_stage_snapshots")
+        assert inspect(engine).has_table("exec_artifacts")
+        assert inspect(engine).has_table("exec_checkpoints")
+        assert not inspect(engine).has_table("exec_file_jobs")
+        assert not inspect(engine).has_table("exec_file_graph_checkpoints")
+    finally:
+        repository.close()
+
+
+def test_v13_to_v14_migration_preserves_artifacts_inputs_checkpoints_and_drops_legacy_tables(tmp_path) -> None:
+    """v13 -> v14 迁移完整保留输入附件、核验规则、恢复现场、图检查点与产物记录，并删除旧表。"""
+    import json
+    from sqlalchemy import create_engine, inspect, text
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'v13_to_v14.db'}")
+    with engine.begin() as conn:
+        conn.execute(text("CREATE TABLE sys_schema_migrations (version INTEGER PRIMARY KEY, applied_at TIMESTAMP NOT NULL)"))
+        conn.execute(text("INSERT INTO sys_schema_migrations (version, applied_at) VALUES (13, '2026-01-01T00:00:00Z')"))
+        conn.execute(text(
+            "CREATE TABLE exec_executions ("
+            "execution_id VARCHAR(64) PRIMARY KEY, user_id VARCHAR(255) NOT NULL, state VARCHAR(16) NOT NULL, "
+            "outcome VARCHAR(16), epoch INTEGER NOT NULL, pending_control VARCHAR(16), "
+            "lease_holder VARCHAR(64), lease_expires_at FLOAT(53), dependencies_json JSON, "
+            "context_execution_ids_json JSON, coordination_phase VARCHAR(32) NOT NULL DEFAULT 'none', "
+            "completion_scope VARCHAR(32) NOT NULL DEFAULT 'goal_delivery', superseded_by_execution_id VARCHAR(64), "
+            "barrier_by_execution_id VARCHAR(64), barrier_expires_at FLOAT(53), handover_command_json JSON, "
+            "source_snapshot_id VARCHAR(64), latest_snapshot_id VARCHAR(64), cumulative_context_json JSON, "
+            "authorized_tools_json JSON, skill_bindings_json JSON, pause_reason TEXT, "
+            "intent_version INTEGER NOT NULL, used_model_steps INTEGER NOT NULL, max_model_steps INTEGER NOT NULL, "
+            "goal TEXT NOT NULL, system_prompt TEXT, final_answer TEXT, failure_reason TEXT, "
+            "created_at TIMESTAMP NOT NULL, updated_at TIMESTAMP NOT NULL)"
+        ))
+        conn.execute(text(
+            "INSERT INTO exec_executions ("
+            "execution_id, user_id, state, outcome, epoch, intent_version, used_model_steps, max_model_steps, goal, created_at, updated_at"
+            ") VALUES ('e1', 'alice', 'ended', 'complete', 1, 0, 2, 10, 'goal', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')"
+        ))
+        conn.execute(text(
+            "CREATE TABLE exec_file_jobs ("
+            "execution_id VARCHAR(64) PRIMARY KEY, input_file_ids JSON NOT NULL, "
+            "recovery_record JSON, artifact_manifest JSON)"
+        ))
+        conn.execute(
+            text("INSERT INTO exec_file_jobs VALUES (:eid, :inp, :rec, :man)"),
+            {
+                "eid": "e1",
+                "inp": json.dumps({"inputs": [{"object_key": "inputs/a.csv", "filename": "a.csv"}], "rule": "r1"}),
+                "rec": json.dumps({"workspace": {"key": "ws/e1.tar"}}),
+                "man": json.dumps({
+                    "object_key": "e1/sha1", "filename": "out.md", "size": 42,
+                    "sha256": "sha1", "rule": "general.file_execution.v1", "inputs": ["h1"], "checks": [],
+                }),
+            },
+        )
+        conn.execute(text(
+            "CREATE TABLE exec_file_graph_checkpoints (execution_id VARCHAR(64) PRIMARY KEY, snapshot JSON NOT NULL)"
+        ))
+        conn.execute(
+            text("INSERT INTO exec_file_graph_checkpoints VALUES ('e1', :snap)"),
+            {"snap": json.dumps({"version": 2, "checkpoint": {"id": "cp-1"}})},
+        )
+
+    repository = SqlAlchemyExecutionRepository(engine)
+    repository.create_schema()
+    try:
+        assert not inspect(engine).has_table("exec_file_jobs")
+        assert not inspect(engine).has_table("exec_file_graph_checkpoints")
+        snap = asyncio.run(repository.get_execution("e1", "alice"))
+        assert snap is not None
+        assert snap.input_files == ({"object_key": "inputs/a.csv", "filename": "a.csv"},)
+        assert snap.verification_rule == "r1"
+        assert snap.verification is not None and snap.verification["artifact_version"] == "sha1"
+        arts = asyncio.run(repository.list_artifacts("e1"))
+        assert len(arts) == 1 and arts[0]["artifact_id"] == "result" and arts[0]["filename"] == "out.md"
+        cp = asyncio.run(repository.get_file_graph_checkpoint("e1"))
+        assert cp == {"version": 2, "checkpoint": {"id": "cp-1"}}
+    finally:
+        repository.close()
+
+
+def test_context_execution_can_be_running_without_changing_dependency_contract(tmp_path) -> None:
+    """关联上下文允许运行中前序，历史 dependencies 仍只接受 ended。"""
+    repository = SqlAlchemyExecutionRepository.from_dsn(f"sqlite:///{tmp_path / 'context.db'}")
+    repository.start()
+    try:
+        async def scenario() -> None:
+            await repository.create_execution(
+                CreateExecutionCommand("prior", "alice", "prior-request", "p", "long task", 20)
+            )
+            prior_lease = await repository.claim_execution("prior", "worker", 45)
+            assert prior_lease is not None
+
+            follow_up = await repository.create_execution(
+                CreateExecutionCommand(
+                    "follow-up", "alice", "follow-up-request", "f", "continue", 20,
+                    context_execution_ids=("prior",),
+                )
+            )
+            assert follow_up.execution.context_execution_ids == ("prior",)
+            assert follow_up.execution.coordination_phase == "pending_intent"
+            linked = await repository.get_context_executions("alice", ("prior",))
+            assert linked is not None and linked[0].barrier_by_execution_id == "follow-up"
+
+            with pytest.raises(RequestConflictError, match="依赖执行不可用"):
+                await repository.create_execution(
+                    CreateExecutionCommand(
+                        "legacy-dependent", "alice", "legacy-request", "l", "legacy", 2,
+                        dependencies=("prior",),
+                    )
+                )
+
+        asyncio.run(scenario())
+    finally:
+        repository.close()
+
+
+def test_barrier_blocks_dispatch_but_allows_inflight_result_and_recovery(tmp_path) -> None:
+    """后继屏障阻止新工具派发，但不阻断已开始工具的真实结果与恢复记录。"""
+    from adapters.persistence.execution_repository import _CheckpointRow, _ToolActionRow
+
+    repository = SqlAlchemyExecutionRepository.from_dsn(f"sqlite:///{tmp_path / 'barrier.db'}")
+    repository.start()
+    try:
+        async def scenario() -> None:
+            await repository.create_execution(
+                CreateExecutionCommand("prior", "alice", "prior-request", "p", "long task", 20)
+            )
+            prior = await repository.claim_execution("prior", "worker", 45)
+            assert prior is not None
+            assert await repository.begin_tool_action(prior, "write-1", "bash")
+            await repository.create_execution(
+                CreateExecutionCommand(
+                    "follow-up", "alice", "follow-up-request", "f", "summarize", 5,
+                    context_execution_ids=("prior",),
+                )
+            )
+
+            assert not await repository.begin_tool_action(prior, "write-2", "bash")
+            await repository.finish_tool_action(prior, "write-1", 0)
+            assert await repository.save_file_recovery(prior, {"workspace": {"key": "work/prior.tar.gz"}})
+            with repository._sessions() as session:
+                action = session.get(_ToolActionRow, "write-1")
+                assert action.status == "checkpointed" and action.exit_code == 0
+                recovery = session.get(_CheckpointRow, "prior")
+                assert recovery.recovery_record["workspace"]["key"] == "work/prior.tar.gz"
+
+        asyncio.run(scenario())
+    finally:
+        repository.close()
+
+
+def test_stage_snapshot_commit_binds_successor_and_protects_objects(tmp_path) -> None:
+    """阶段快照、前序接棒收口、后继绑定与 GC 引用在同一事务提交。"""
+    from adapters.persistence.execution_repository import _ObjectUpload
+
+    repository = SqlAlchemyExecutionRepository.from_dsn(f"sqlite:///{tmp_path / 'snapshot.db'}")
+    repository.start()
+
+    class Store:
+        def __init__(self) -> None:
+            self.removed = []
+
+        def remove_object(self, key: str) -> None:
+            self.removed.append(key)
+
+    try:
+        async def scenario() -> None:
+            await repository.create_execution(
+                CreateExecutionCommand("prior", "alice", "prior-request", "p", "long task", 20)
+            )
+            prior = await repository.claim_execution("prior", "worker", 45)
+            assert prior is not None
+            await repository.create_execution(
+                CreateExecutionCommand(
+                    "successor", "alice", "successor-request", "s", "continue", 20,
+                    context_execution_ids=("prior",),
+                )
+            )
+            snapshot = StageSnapshot(
+                snapshot_id="snap_1",
+                execution_id="prior",
+                epoch=prior.epoch,
+                intent_version=prior.intent_version,
+                trigger_reason="intervention_takeover",
+                input_files=({"object_key": "inputs/a.txt"},),
+                workspace_object_key="work/prior.tar.gz",
+                workspace_sha256="abc",
+                workspace_size_bytes=12,
+                stage_artifacts=({"object_key": "artifacts/report.txt"},),
+                progress={"completed_summary": "done so far"},
+                created_at=datetime.now(timezone.utc),
+            )
+            assert not await repository.commit_stage_snapshot_and_handover(
+                snapshot,
+                ExecutionState.ENDED,
+                ExecutionOutcome.INCOMPLETE,
+                "successor",
+                expected_intent_version=999,
+            )
+
+            rejected_source = await repository.get_execution("prior", "alice")
+            rejected_successor = await repository.get_execution("successor", "alice")
+            assert await repository.get_stage_snapshot("snap_1") is None
+            assert await repository.list_stage_snapshots("prior") == ()
+            assert rejected_source.state is ExecutionState.RUNNING
+            assert rejected_source.latest_snapshot_id is None
+            assert rejected_source.superseded_by_execution_id is None
+            assert rejected_successor.source_snapshot_id is None
+
+            assert await repository.commit_stage_snapshot_and_handover(
+                snapshot,
+                ExecutionState.ENDED,
+                ExecutionOutcome.INCOMPLETE,
+                "successor",
+                expected_intent_version=prior.intent_version,
+            )
+
+            saved = await repository.get_stage_snapshot("snap_1")
+            assert saved is not None and saved.snapshot_id == snapshot.snapshot_id
+            assert saved.input_files == snapshot.input_files
+            assert saved.stage_artifacts == snapshot.stage_artifacts
+            assert saved.progress == snapshot.progress
+            assert len(await repository.list_stage_snapshots("prior")) == 1
+            prior_after = await repository.get_execution("prior", "alice")
+            successor = await repository.get_execution("successor", "alice")
+            assert prior_after.latest_snapshot_id == "snap_1"
+            assert prior_after.superseded_by_execution_id == "successor"
+            assert prior_after.state is ExecutionState.ENDED
+            assert prior_after.outcome is ExecutionOutcome.INCOMPLETE
+            assert successor.source_snapshot_id == "snap_1"
+
+        asyncio.run(scenario())
+        with repository._write_transaction() as session:
+            session.add_all([
+                _ObjectUpload(upload_id=f"protect-{index}", object_key=key, stopped_at=1)
+                for index, key in enumerate(("inputs/a.txt", "work/prior.tar.gz", "artifacts/report.txt"))
+            ])
+            session.add(_ObjectUpload(upload_id="orphan", object_key="orphan", stopped_at=1))
+        store = Store()
+        assert repository.collect_unreferenced_objects(store) == 1
+        assert store.removed == ["orphan"]
+        assert repository.list_referenced_object_keys() >= {
+            "inputs/a.txt", "work/prior.tar.gz", "artifacts/report.txt",
+        }
+    finally:
+        repository.close()
+
+
+def test_stage_snapshot_without_target_state_keeps_source_running_and_releases_barrier(tmp_path) -> None:
+    """只读阶段快照保持前序 running，并解除等待本次介入的屏障。"""
+    repository = SqlAlchemyExecutionRepository.from_dsn(f"sqlite:///{tmp_path / 'read-only-stage.db'}")
+    repository.start()
+    try:
+        async def scenario() -> None:
+            await repository.create_execution(
+                CreateExecutionCommand("prior", "alice", "prior-request", "p", "long task", 20)
+            )
+            prior = await repository.claim_execution("prior", "worker", 45)
+            assert prior is not None
+            await repository.create_execution(
+                CreateExecutionCommand(
+                    "follow-up", "alice", "follow-up-request", "f", "report progress", 5,
+                    context_execution_ids=("prior",),
+                )
+            )
+            snapshot = StageSnapshot(
+                snapshot_id="snap_read_only",
+                execution_id="prior",
+                epoch=prior.epoch,
+                intent_version=prior.intent_version,
+                trigger_reason="intervention_stage",
+                input_files=(),
+                workspace_object_key=None,
+                workspace_sha256=None,
+                workspace_size_bytes=None,
+                stage_artifacts=(),
+                progress={"completed_summary": "progress"},
+                created_at=datetime.now(timezone.utc),
+            )
+            assert await repository.commit_stage_snapshot_and_handover(snapshot, None)
+            prior_after = await repository.get_execution("prior", "alice")
+            assert prior_after.state is ExecutionState.RUNNING
+            assert prior_after.barrier_by_execution_id is None
+            assert prior_after.latest_snapshot_id == "snap_read_only"
+
+        asyncio.run(scenario())
+    finally:
+        repository.close()
+
+
+def test_stage_snapshot_commit_allows_intent_version_change_during_drain(tmp_path) -> None:
+    """排空期间控制递增意图版本，不应阻断旧版本现场快照的提交。"""
+    from application.ports.execution_repository import ControlAction, ControlCommand
+
+    repository = SqlAlchemyExecutionRepository.from_dsn(f"sqlite:///{tmp_path / 'snapshot-intent-version.db'}")
+    repository.start()
+    try:
+        async def scenario() -> None:
+            await repository.create_execution(
+                CreateExecutionCommand("prior", "alice", "prior-request", "p", "long task", 20)
+            )
+            prior = await repository.claim_execution("prior", "worker", 45)
+            assert prior is not None
+
+            control = await repository.accept_control(
+                ControlCommand("prior", "alice", "pause-request", ControlAction.PAUSE)
+            )
+            assert control is not None and control.intent_version == prior.intent_version + 1
+
+            snapshot = StageSnapshot(
+                snapshot_id="snap_old_intent",
+                execution_id="prior",
+                epoch=prior.epoch,
+                intent_version=prior.intent_version,
+                trigger_reason="button_control",
+                input_files=(),
+                workspace_object_key=None,
+                workspace_sha256=None,
+                workspace_size_bytes=None,
+                stage_artifacts=(),
+                progress={"completed_summary": "drained"},
+                created_at=datetime.now(timezone.utc),
+            )
+
+            assert await repository.commit_stage_snapshot_and_handover(
+                snapshot,
+                ExecutionState.PAUSED,
+                expected_intent_version=prior.intent_version,
+            )
+            saved = await repository.get_stage_snapshot("snap_old_intent")
+            current = await repository.get_execution("prior", "alice")
+            assert saved is not None and saved.intent_version == prior.intent_version
+            assert current.state is ExecutionState.PAUSED
+
+        asyncio.run(scenario())
+    finally:
+        repository.close()
+
+
+def test_stage_snapshot_commit_rejects_source_intent_version_drift_without_control(tmp_path) -> None:
+    """快照版本必须对应当前前序要求版本，控制排空以外的漂移不得提交。"""
+    from adapters.persistence.execution_repository import _ExecutionRow
+
+    repository = SqlAlchemyExecutionRepository.from_dsn(f"sqlite:///{tmp_path / 'snapshot-stale-version.db'}")
+    repository.start()
+    try:
+        async def scenario() -> None:
+            await repository.create_execution(
+                CreateExecutionCommand("prior", "alice", "prior-request", "p", "long task", 20)
+            )
+            prior = await repository.claim_execution("prior", "worker", 45)
+            assert prior is not None
+            snapshot = StageSnapshot(
+                snapshot_id="snap_stale_version",
+                execution_id="prior",
+                epoch=prior.epoch,
+                intent_version=prior.intent_version,
+                trigger_reason="intervention_takeover",
+                input_files=(),
+                workspace_object_key=None,
+                workspace_sha256=None,
+                workspace_size_bytes=None,
+                stage_artifacts=(),
+                progress={},
+                created_at=datetime.now(timezone.utc),
+            )
+
+            with repository._write_transaction() as session:
+                row = session.get(_ExecutionRow, "prior")
+                row.intent_version += 1
+
+            assert not await repository.commit_stage_snapshot_and_handover(
+                snapshot,
+                ExecutionState.ENDED,
+                ExecutionOutcome.INCOMPLETE,
+                expected_intent_version=prior.intent_version,
+            )
+            current = await repository.get_execution("prior", "alice")
+            assert current.state is ExecutionState.RUNNING
+            assert current.latest_snapshot_id is None
+            assert await repository.get_stage_snapshot("snap_stale_version") is None
+
+        asyncio.run(scenario())
+    finally:
+        repository.close()
+
+
+def test_stage_snapshot_commit_rejects_stale_source_epoch(tmp_path) -> None:
+    """快照必须来自当前持有租约的执行代次。"""
+    repository = SqlAlchemyExecutionRepository.from_dsn(f"sqlite:///{tmp_path / 'snapshot-stale-epoch.db'}")
+    repository.start()
+    try:
+        async def scenario() -> None:
+            await repository.create_execution(
+                CreateExecutionCommand("prior", "alice", "prior-request", "p", "long task", 20)
+            )
+            prior = await repository.claim_execution("prior", "worker", 45)
+            assert prior is not None
+            snapshot = StageSnapshot(
+                snapshot_id="snap_stale_epoch",
+                execution_id="prior",
+                epoch=prior.epoch - 1,
+                intent_version=prior.intent_version,
+                trigger_reason="intervention_takeover",
+                input_files=(),
+                workspace_object_key=None,
+                workspace_sha256=None,
+                workspace_size_bytes=None,
+                stage_artifacts=(),
+                progress={},
+                created_at=datetime.now(timezone.utc),
+            )
+
+            assert not await repository.commit_stage_snapshot_and_handover(
+                snapshot,
+                ExecutionState.ENDED,
+                ExecutionOutcome.INCOMPLETE,
+            )
+            current = await repository.get_execution("prior", "alice")
+            assert current.state is ExecutionState.RUNNING
+            assert current.latest_snapshot_id is None
+            assert await repository.get_stage_snapshot("snap_stale_epoch") is None
+
+        asyncio.run(scenario())
     finally:
         repository.close()

@@ -41,6 +41,7 @@ class CreateExecutionBody(BaseModel):
     dependencies: list[str] = Field(default_factory=list, max_length=16)
     authorized_tools: list[str] = Field(default_factory=list, max_length=16)
     skills: list[SkillRefBody] = Field(default_factory=list, max_length=8)
+    context_execution_ids: list[str] = Field(default_factory=list, max_length=32)
 
     @field_validator("request_id", "goal")
     @classmethod
@@ -102,6 +103,9 @@ class ExecutionResponse(BaseModel):
     pause_reason: str | None = None
     authorized_tools: list[str] = Field(default_factory=list)
     skills: list[dict[str, str]] = Field(default_factory=list)
+    coordination_phase: str = "none"
+    completion_scope: str = "goal_delivery"
+    superseded_by_execution_id: str | None = None
 
 
 def create_app(control: ExecutionControl, *, trigger: ExecutionTriggerPort) -> FastAPI:
@@ -173,6 +177,7 @@ def create_app(control: ExecutionControl, *, trigger: ExecutionTriggerPort) -> F
                 dependencies=tuple(body.dependencies),
                 authorized_tools=tuple(body.authorized_tools),
                 skills=tuple(item.model_dump(exclude_none=True) for item in body.skills),
+                context_execution_ids=tuple(body.context_execution_ids),
             )
         except RequestConflictError as error:
             raise HTTPException(status_code=409, detail=str(error)) from None
@@ -210,6 +215,9 @@ def create_app(control: ExecutionControl, *, trigger: ExecutionTriggerPort) -> F
             pause_reason=execution.pause_reason,
             authorized_tools=list(execution.authorized_tools),
             skills=[dict(item) for item in execution.skill_bindings],
+            coordination_phase=execution.coordination_phase,
+            completion_scope=execution.completion_scope,
+            superseded_by_execution_id=execution.superseded_by_execution_id,
         )
 
     @app.post("/v1/executions/{execution_id}/controls", status_code=202)
