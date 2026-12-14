@@ -11,10 +11,11 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+import ipaddress
 import socket
 import time
 from typing import Any, Awaitable, Callable, Mapping, Sequence
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
@@ -64,6 +65,21 @@ async def _default_dns_resolver(hostname: str, port: int) -> list[str]:
     return ips
 
 
+def pin_request_to_ip(url: str, hostname: str, pinned_ip: str) -> tuple[str, str, bytes | None]:
+    """
+    功能：将目标 URL 钉死到已通过 SSRF 校验的解析 IP，消除真实建连时的 DNS Rebinding（TOCTOU）窗口。
+    返回：`(pinned_url, host_header, sni_hostname_bytes)`；HTTPS 场景下返回原始域名的 ASCII SNI 字节。
+    """
+    parsed = urlsplit(url)
+    ip_obj = ipaddress.ip_address(pinned_ip)
+    ip_host = f"[{ip_obj.compressed}]" if ip_obj.version == 6 else ip_obj.compressed
+    pinned_netloc = f"{ip_host}:{parsed.port}" if parsed.port is not None else ip_host
+    pinned_url = urlunsplit((parsed.scheme, pinned_netloc, parsed.path, parsed.query, ""))
+    host_header = parsed.netloc
+    sni_bytes = hostname.encode("ascii") if parsed.scheme.lower() == "https" else None
+    return pinned_url, host_header, sni_bytes
+
+
 class HttpRegisteredToolExecutor:
     """安全执行已注册 HTTP API Tool 的适配器。"""
 
@@ -97,6 +113,7 @@ class HttpRegisteredToolExecutor:
                 url_template=spec.url_template,
                 param_bindings=spec.param_bindings,
                 arguments=arguments,
+                parameters_schema=spec.input_schema,
                 static_headers=spec.static_headers,
                 auth_headers=spec.auth_headers,
                 auth_query=spec.auth_query,
@@ -143,6 +160,17 @@ class HttpRegisteredToolExecutor:
         if operation_id and "Idempotency-Key" not in req_headers:
             req_headers["Idempotency-Key"] = operation_id
 
+        # 真实网络传输时钉死已校验 IP 并保留 Host 与 TLS SNI，防止 DNS Rebinding（TOCTOU）
+        request_url = rendered.url
+        request_extensions: dict[str, Any] = {}
+        if self._transport is None:
+            request_url, host_header, sni_bytes = pin_request_to_ip(
+                rendered.url, hostname, resolved_ips[0]
+            )
+            req_headers["Host"] = host_header
+            if sni_bytes is not None:
+                request_extensions["sni_hostname"] = sni_bytes
+
         # 写操作非幂等严禁重试；仅只读或显式幂等允许瞬时故障重试
         can_retry = spec.side_effect == "read" or spec.idempotent
         max_attempts = 1 + (self._max_transient_retries if can_retry else 0)
@@ -154,11 +182,19 @@ class HttpRegisteredToolExecutor:
                     timeout=spec.timeout_seconds,
                     transport=self._transport,
                 ) as client:
-                    async with client.stream(
+                    req = client.build_request(
                         method=rendered.method,
-                        url=rendered.url,
+                        url=request_url,
                         headers=req_headers,
                         json=rendered.json_body,
+                        extensions=request_extensions or None,
+                    )
+                    async with client.stream(
+                        method=req.method,
+                        url=req.url,
+                        headers=req.headers,
+                        content=req.content,
+                        extensions=req.extensions,
                     ) as resp:
                         if 300 <= resp.status_code < 400:
                             return HttpToolExecutionResult(

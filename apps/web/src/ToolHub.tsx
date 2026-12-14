@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from "react";
 import {
+  buildDefaultSchemaAndBindings,
   createTool,
   deleteTool,
   grantToolToUser,
@@ -33,6 +34,8 @@ export function ToolHub({ currentUser }: { currentUser: string }) {
     auth_header_val: "",
     auth_query_key: "",
     auth_query_val: "",
+    parameters_schema_text: "",
+    param_bindings_text: "",
   });
 
   const reload = useCallback(async () => {
@@ -61,11 +64,20 @@ export function ToolHub({ currentUser }: { currentUser: string }) {
     e.preventDefault();
     setError("");
     try {
-      const auth_headers =
+      const defaults = buildDefaultSchemaAndBindings(form.url_template.trim());
+      let parameters_schema_json = defaults.parameters_schema_json;
+      let param_bindings_json = defaults.param_bindings_json;
+      if (form.parameters_schema_text.trim()) {
+        parameters_schema_json = JSON.parse(form.parameters_schema_text);
+      }
+      if (form.param_bindings_text.trim()) {
+        param_bindings_json = JSON.parse(form.param_bindings_text);
+      }
+      const auth_headers_json =
         form.auth_header_key.trim() && form.auth_header_val
           ? { [form.auth_header_key.trim()]: form.auth_header_val }
           : undefined;
-      const auth_query =
+      const auth_query_json =
         form.auth_query_key.trim() && form.auth_query_val
           ? { [form.auth_query_key.trim()]: form.auth_query_val }
           : undefined;
@@ -75,13 +87,15 @@ export function ToolHub({ currentUser }: { currentUser: string }) {
         description: form.description.trim(),
         http_method: form.http_method,
         url_template: form.url_template.trim(),
+        parameters_schema_json,
+        param_bindings_json,
         visibility: form.visibility,
         side_effect: form.side_effect,
         idempotent: form.side_effect === "read",
         require_confirmation:
           form.side_effect === "write" ? form.require_confirmation : false,
-        auth_headers,
-        auth_query,
+        auth_headers_json,
+        auth_query_json,
       });
       setCreating(false);
       await reload();
@@ -297,6 +311,28 @@ export function ToolHub({ currentUser }: { currentUser: string }) {
                   }
                 />
               </label>
+              <div className="tool-hub-row">
+                <label>
+                  参数 Schema JSON（留空则按 URL 占位符自动生成）
+                  <input
+                    value={form.parameters_schema_text}
+                    onChange={(e) =>
+                      setForm({ ...form, parameters_schema_text: e.target.value })
+                    }
+                    placeholder='{"type":"object","properties":{}}'
+                  />
+                </label>
+                <label>
+                  参数绑定 JSON（留空则按 path 自动绑定）
+                  <input
+                    value={form.param_bindings_text}
+                    onChange={(e) =>
+                      setForm({ ...form, param_bindings_text: e.target.value })
+                    }
+                    placeholder='{"order_id":"path"}'
+                  />
+                </label>
+              </div>
               {form.side_effect === "write" && (
                 <label className="tool-hub-check">
                   <input

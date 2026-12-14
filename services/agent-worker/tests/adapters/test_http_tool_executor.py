@@ -8,7 +8,7 @@ import httpx
 import pytest
 
 from adapters.skills.tool_registry_client import HttpToolRegistryClient
-from adapters.tools.http_tool_executor import HttpRegisteredToolExecutor
+from adapters.tools.http_tool_executor import HttpRegisteredToolExecutor, pin_request_to_ip
 from application.ports.tool_registry import RegisteredToolSpec, ToolUnavailableError
 from core.capabilities import ExternalErrorKind
 
@@ -159,9 +159,16 @@ def test_tool_registry_client_maps_403_404_410() -> None:
                         "description": "查订单",
                         "status": "active",
                         "http_method": "GET",
-                        "url_template": "https://api.example.com/orders",
-                        "auth_headers": {"Authorization": "Bearer abc"},
-                        "auth_query": {},
+                        "url_template": "https://api.example.com/orders/{order_id}",
+                        "parameters_schema_json": {
+                            "type": "object",
+                            "properties": {"order_id": {"type": "string"}},
+                            "required": ["order_id"],
+                        },
+                        "param_bindings_json": {"order_id": "path"},
+                        "static_headers_json": {"Accept": "application/json"},
+                        "auth_headers_json": {"Authorization": "Bearer abc"},
+                        "auth_query_json": {"k": "v"},
                         "side_effect": "read",
                         "idempotent": True,
                         "require_confirmation": False,
@@ -182,7 +189,11 @@ def test_tool_registry_client_maps_403_404_410() -> None:
         )
         spec = await client.load_runtime_tool(user_id="alice", tool_id="ok")
         assert spec.tool_id == "ok"
+        assert spec.input_schema["required"] == ["order_id"]
+        assert spec.param_bindings == {"order_id": "path"}
+        assert spec.static_headers == {"Accept": "application/json"}
         assert spec.auth_headers["Authorization"] == "Bearer abc"
+        assert spec.auth_query == {"k": "v"}
 
         for bad_id, expected_code in (("forbidden", 403), ("missing", 404), ("disabled", 410)):
             with pytest.raises(ToolUnavailableError) as exc_info:
@@ -191,3 +202,20 @@ def test_tool_registry_client_maps_403_404_410() -> None:
             assert exc_info.value.is_revoked_or_offline is True
 
     asyncio.run(_run())
+
+
+def test_pin_request_to_ip_preserves_host_port_and_sni() -> None:
+    """验证真实建连前钉死 IPv4/IPv6 与保留 Host 头及 HTTPS SNI，防止 DNS Rebinding。"""
+    u4, h4, sni4 = pin_request_to_ip(
+        "https://api.example.com:8443/v1/orders?x=1", "api.example.com", "93.184.216.34"
+    )
+    assert u4 == "https://93.184.216.34:8443/v1/orders?x=1"
+    assert h4 == "api.example.com:8443"
+    assert sni4 == b"api.example.com"
+
+    u6, h6, sni6 = pin_request_to_ip(
+        "http://api.example.com/v1/ping", "api.example.com", "2606:2800:220:1:248:1893:25c8:1946"
+    )
+    assert u6 == "http://[2606:2800:220:1:248:1893:25c8:1946]/v1/ping"
+    assert h6 == "api.example.com"
+    assert sni6 is None

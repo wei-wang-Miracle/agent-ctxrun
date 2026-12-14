@@ -730,6 +730,7 @@ class UnifiedExecutionGraph:
                                             url_template=latest_spec.url_template,
                                             param_bindings=latest_spec.param_bindings,
                                             arguments=dict(c.arguments),
+                                            parameters_schema=latest_spec.input_schema,
                                             static_headers=latest_spec.static_headers,
                                             auth_headers=latest_spec.auth_headers,
                                             auth_query=latest_spec.auth_query,

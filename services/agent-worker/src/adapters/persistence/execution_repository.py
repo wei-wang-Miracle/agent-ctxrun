@@ -161,7 +161,7 @@ class _ToolActionRow(_Base):
     execution_id: Mapped[str] = mapped_column(String(64), index=True, comment="所属执行的唯一标识。")
     epoch: Mapped[int] = mapped_column(comment="发起该工具动作时的执行代次。")
     intent_version: Mapped[int] = mapped_column(comment="发起该工具动作时对应的要求版本。")
-    tool: Mapped[str] = mapped_column(String(32), comment="工具名称。")
+    tool: Mapped[str] = mapped_column(String(128), comment="工具名称（含已注册工具及同名消歧后缀）。")
     status: Mapped[str] = mapped_column(String(16), comment="动作执行状态。")
     exit_code: Mapped[int | None] = mapped_column(comment="工具进程的退出码，适用时记录。")
 
@@ -523,6 +523,8 @@ class SqlAlchemyExecutionRepository:
             ):
                 if column_name not in ctrl_cols:
                     connection.execute(text(f"ALTER TABLE exec_controls ADD COLUMN {column_name} {column_type}"))
+        if connection.dialect.name == "postgresql" and db_inspector.has_table("exec_tool_actions"):
+            connection.execute(text("ALTER TABLE exec_tool_actions ALTER COLUMN tool TYPE VARCHAR(128)"))
 
     def _migrate_to_v14(self, connection) -> None:
         """将旧版 exec_file_jobs 与 exec_file_graph_checkpoints 数据迁移至 exec_artifacts / exec_checkpoints / exec_executions 并清理旧表。"""

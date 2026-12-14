@@ -117,3 +117,36 @@ def test_registered_tool_authorization_decisions() -> None:
         check_registered_tool_authorization("tool_123", active_set, False, True).code
         == "tool_disabled"
     )
+
+
+def test_render_supports_skill_hub_string_param_bindings_and_required_schema() -> None:
+    """验证 render_safe_http_request 原生支持 skill-hub 字符串形态的 param_bindings_json 与 required 校验。"""
+    rendered = render_safe_http_request(
+        method="POST",
+        url_template="https://api.example.com/v1/orders/{order_id}",
+        param_bindings={"order_id": "path", "tag": "query", "amount": "body"},
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "order_id": {"type": "string"},
+                "tag": {"type": "string"},
+                "amount": {"type": "number"},
+            },
+            "required": ["order_id", "tag"],
+        },
+        arguments={"order_id": "ORD 1", "tag": "vip", "amount": 99},
+        auth_headers={"Authorization": "Bearer secret"},
+        auth_query={"api_key": "q-secret"},
+    )
+    assert rendered.preview_url == "https://api.example.com/v1/orders/ORD%201?tag=vip"
+    assert "api_key=q-secret" in rendered.url
+    assert rendered.json_body == {"amount": 99}
+
+    with pytest.raises(InvalidToolRequestError):
+        render_safe_http_request(
+            method="GET",
+            url_template="https://api.example.com/v1/orders/{order_id}",
+            param_bindings={"order_id": "path", "tag": "query"},
+            parameters_schema={"type": "object", "required": ["order_id", "tag"]},
+            arguments={"order_id": "ORD-1"},
+        )

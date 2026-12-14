@@ -115,8 +115,9 @@ def render_safe_http_request(
     *,
     method: str,
     url_template: str,
-    param_bindings: Mapping[str, Mapping[str, Any]] | None,
+    param_bindings: Mapping[str, str | Mapping[str, Any]] | None,
     arguments: Mapping[str, Any] | None,
+    parameters_schema: Mapping[str, Any] | None = None,
     static_headers: Mapping[str, str] | None = None,
     auth_headers: Mapping[str, str] | None = None,
     auth_query: Mapping[str, str] | None = None,
@@ -188,15 +189,23 @@ def render_safe_http_request(
             raise InvalidToolRequestError(f"static_headers 不允许覆盖受保护请求头: {sk}")
         headers[sk] = sv
 
-    # 3. 分类分发参数到 query / header / body
+    # 3. 分类分发参数到 query / header / body（同时支持 skill-hub 字符串契约与字典形态）
     path_placeholders = set(_PATH_PLACEHOLDER_RE.findall(base_parsed.path))
+    schema_required = set((parameters_schema or {}).get("required") or ())
     query_params: dict[str, str] = {}
     json_body: dict[str, Any] = {}
 
     for param_name, spec in bindings.items():
-        location = str((spec or {}).get("in") or "query").strip().lower()
-        field_name = str((spec or {}).get("name") or param_name).strip()
-        required = bool((spec or {}).get("required", False))
+        if isinstance(spec, str):
+            location = spec.strip().lower() or "query"
+            field_name = param_name
+            required = param_name in schema_required
+        elif isinstance(spec, Mapping):
+            location = str(spec.get("in") or "query").strip().lower()
+            field_name = str(spec.get("name") or param_name).strip()
+            required = bool(spec.get("required", param_name in schema_required))
+        else:
+            raise InvalidToolRequestError(f"参数绑定 {param_name} 类型非法")
         has_val = param_name in args and args[param_name] is not None
         if not has_val:
             if required and location != "path":

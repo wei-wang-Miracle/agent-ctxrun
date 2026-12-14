@@ -662,6 +662,13 @@ class AgentExecutionRunner:
                                         has_registry_access=True,
                                     )
                             if not auth_decision.is_allowed:
+                                # 二次复核失败时立即作废本次批准，禁止后续工具恢复后在无重新确认下静默执行
+                                if hasattr(self.repository, "mark_confirmation_handled"):
+                                    await self.repository.mark_confirmation_handled(
+                                        execution_id=execution.execution_id,
+                                        operation_id=op_id,
+                                        handled_status="blocked_on_recheck",
+                                    )
                                 await self.repository.pause_execution(
                                     execution_id=execution.execution_id,
                                     expected_epoch=execution.epoch,

@@ -45,6 +45,31 @@ class HttpToolRegistryClient:
 
     @staticmethod
     def _parse_spec(data: dict[str, Any]) -> RegisteredToolSpec:
+        raw_schema = (
+            data.get("parameters_schema_json")
+            if data.get("parameters_schema_json") is not None
+            else (data.get("input_schema_json") or data.get("input_schema") or {})
+        )
+        raw_bindings = (
+            data.get("param_bindings_json")
+            if data.get("param_bindings_json") is not None
+            else (data.get("param_bindings") or {})
+        )
+        raw_static_headers = (
+            data.get("static_headers_json")
+            if data.get("static_headers_json") is not None
+            else (data.get("headers_json") or data.get("static_headers") or {})
+        )
+        raw_auth_headers = (
+            data.get("auth_headers_json")
+            if data.get("auth_headers_json") is not None
+            else (data.get("auth_headers") or {})
+        )
+        raw_auth_query = (
+            data.get("auth_query_json")
+            if data.get("auth_query_json") is not None
+            else (data.get("auth_query") or {})
+        )
         return RegisteredToolSpec(
             tool_id=str(data["tool_id"]),
             name=str(data["name"]),
@@ -53,13 +78,11 @@ class HttpToolRegistryClient:
             status="disabled" if data.get("status") == "disabled" else "active",
             http_method=str(data["http_method"]).upper(),
             url_template=str(data["url_template"]),
-            input_schema=dict(data.get("input_schema_json") or data.get("input_schema") or {}),
-            param_bindings=dict(data.get("param_bindings_json") or data.get("param_bindings") or {}),
-            static_headers={
-                str(k): str(v) for k, v in (data.get("headers_json") or data.get("static_headers") or {}).items()
-            },
-            auth_headers={str(k): str(v) for k, v in (data.get("auth_headers") or {}).items()},
-            auth_query={str(k): str(v) for k, v in (data.get("auth_query") or {}).items()},
+            input_schema=dict(raw_schema),
+            param_bindings=dict(raw_bindings),
+            static_headers={str(k): str(v) for k, v in raw_static_headers.items()},
+            auth_headers={str(k): str(v) for k, v in raw_auth_headers.items()},
+            auth_query={str(k): str(v) for k, v in raw_auth_query.items()},
             side_effect="write" if data.get("side_effect") == "write" else "read",
             idempotent=bool(data.get("idempotent", False)),
             require_confirmation=bool(data.get("require_confirmation", False)),

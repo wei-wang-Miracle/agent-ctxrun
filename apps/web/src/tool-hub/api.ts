@@ -12,9 +12,9 @@ export interface ToolRecord {
   status: "active" | "disabled";
   http_method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
   url_template: string;
-  input_schema_json?: Record<string, unknown>;
-  param_bindings_json?: Record<string, { in: string; name?: string; required?: boolean }>;
-  headers_json?: Record<string, string>;
+  parameters_schema_json?: Record<string, unknown>;
+  param_bindings_json?: Record<string, string>;
+  static_headers_json?: Record<string, string>;
   auth_headers_masked?: Record<string, string>;
   auth_query_masked?: Record<string, string>;
   side_effect: "read" | "write";
@@ -33,13 +33,14 @@ export interface ToolCreateInput {
   visibility: "private" | "protected" | "public";
   http_method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
   url_template: string;
+  parameters_schema_json: Record<string, unknown>;
+  param_bindings_json: Record<string, string>;
+  static_headers_json?: Record<string, string>;
+  auth_headers_json?: Record<string, string>;
+  auth_query_json?: Record<string, string>;
   side_effect: "read" | "write";
   idempotent: boolean;
   require_confirmation: boolean;
-  input_schema_json?: Record<string, unknown>;
-  param_bindings_json?: Record<string, { in: string; name?: string; required?: boolean }>;
-  auth_headers?: Record<string, string>;
-  auth_query?: Record<string, string>;
 }
 
 export interface ToolTestRunResult {
@@ -53,6 +54,33 @@ export interface ToolTestRunResult {
   truncated: boolean;
   error_kind: string | null;
   error_message: string;
+}
+
+/** 按 URL 模板中的 `{param}` 自动推导合法默认 `parameters_schema_json` 与 `param_bindings_json`。 */
+export function buildDefaultSchemaAndBindings(urlTemplate: string): {
+  parameters_schema_json: Record<string, unknown>;
+  param_bindings_json: Record<string, string>;
+} {
+  const properties: Record<string, { type: string }> = {};
+  const required: string[] = [];
+  const bindings: Record<string, string> = {};
+  const matches = urlTemplate.matchAll(/\{([a-zA-Z_][a-zA-Z0-9_]*)\}/g);
+  for (const m of matches) {
+    const key = m[1];
+    if (!(key in properties)) {
+      properties[key] = { type: "string" };
+      required.push(key);
+      bindings[key] = "path";
+    }
+  }
+  return {
+    parameters_schema_json: {
+      type: "object",
+      properties,
+      ...(required.length ? { required } : {}),
+    },
+    param_bindings_json: bindings,
+  };
 }
 
 export async function listTools(

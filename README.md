@@ -6,11 +6,11 @@
 
 | 目录 | 定位 | 当前状态与核心能力 |
 | --- | --- | --- |
-| [`services/agent-worker`](services/agent-worker/README.md) | Runtime 执行内核 | 统一 Agent 执行图、Docker / Linux bubblewrap 沙箱隔离、执行账本与断点恢复、运行控制（暂停/恢复/取消/纠偏/补充）、导向完成介入与单向接力、有界输出与上下文预算治理、v14 多产物分层交付（`primary` / `supporting`）与独立核验、可选 Skill Hub 版本锁定与外部工具 |
-| [`services/skill-hub`](services/skill-hub/README.md) | Skill 注册与分发服务 | 独立 Skill 编目、不可变版本管理、ZIP 包校验与文件树在线预览、用户与群组授权分发（PostgreSQL `skill_*` 表前缀 + MinIO `skill-hub/` 前缀隔离） |
-| [`apps/gateway`](apps/gateway/README.md) | 统一接入网关 | 开发态签名 Cookie 会话、会话与执行映射、按序消息补发与关联上下文自动装配、文件流式上传（默认 64 MiB）与产物授权下载、Skill Hub 反向代理，支持 `mock` / `real` 双模式 |
-| [`apps/web`](apps/web/DESIGN.md) | Web 工作台 | 对话与附件上传、执行状态与介入/控制交互、主产物突出展示与辅助材料/核验折叠预览、Skill Hub 广场/发布/群组管理界面 |
-| [`contracts/`](contracts/api/web-gateway.md) | 跨服务契约 | `web ↔ gateway`、`gateway ↔ worker`、`skill-hub` HTTP 契约与执行响应 Schema |
+| [`services/agent-worker`](services/agent-worker/README.md) | Runtime 执行内核 | 统一 Agent 执行图、Docker / Linux bubblewrap 沙箱隔离、执行账本与断点恢复、运行控制（暂停/恢复/取消/纠偏/补充/写操作人工确认）、导向完成介入与单向接力、有界输出与上下文预算治理、v15 多产物分层交付与独立核验、可选 Skill Hub 版本锁定与已注册 HTTP Tool（API as Tool）安全执行器 |
+| [`services/skill-hub`](services/skill-hub/README.md) | Skill & Tool 注册与分发服务 | 独立 Skill 编目/不可变版本/群组分发 + 已注册 HTTP API Tool 目录（`tool_*` 表域、鉴权 KV 脱敏与个人/群组授权，PostgreSQL + MinIO 前缀隔离） |
+| [`apps/gateway`](apps/gateway/README.md) | 统一接入网关 | 开发态签名 Cookie 会话、会话与执行投影（含写确认持久化）、按序消息补发与关联上下文自动装配、文件流式上传（默认 64 MiB）与产物授权下载、Skill/Tool Hub 反向代理（屏蔽 `/runtime-spec`）与 `/api/tools/{id}/test-run` 试调转发，支持 `mock` / `real` 双模式 |
+| [`apps/web`](apps/web/DESIGN.md) | Web 工作台 | 对话与附件上传、会话级 Tool 勾选胶囊、写操作人工确认交互、执行状态与介入/控制、主产物突出展示与辅助材料/核验折叠预览、Skill Hub & Tool Hub 管理界面 |
+| [`contracts/`](contracts/api/web-gateway.md) | 跨服务契约 | `web ↔ gateway`、`gateway ↔ worker`、`skill-hub`、`tool-hub` HTTP 契约与执行响应 Schema |
 | [`scripts/dev.sh`](scripts/dev.sh) | 本地联调脚本 | 一键启动、重启、停止、状态探测与日志查看，自动识别 `real` / `mock` 模式并安全清理同类残留进程 |
 
 > 规划中的其余周边能力服务（`services/memory-service`、`services/knowledge-service`）在进入真实实施前仍保持“不建空壳目录或占位服务”原则。

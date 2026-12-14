@@ -405,6 +405,20 @@ def test_disabled_or_revoked_tool_blocks_even_after_approval(tmp_path) -> None:
         assert "停用" in (after["pause_reason"] or "")
         assert http_calls == 0
 
+        # 即使后续重新启用该工具并普通 resume，也不应静默复用已作废的过期批准
+        registry.specs["tool_dis01"] = replace(write_spec, status="active")
+        assert (
+            client.post(
+                f"/v1/executions/{eid}/controls",
+                headers={"X-User-ID": "alice"},
+                json={"request_id": "ctrl-resume-after-reenable", "action": "resume"},
+            ).status_code
+            == 202
+        )
+        ended = _wait_state(client, eid, {"ended"})
+        assert ended["outcome"] == "complete"
+        assert http_calls == 0
+
 
 def test_same_name_tools_from_different_owners_disambiguated(tmp_path) -> None:
     """同时授权两个同名不同 tool_id 的工具时，确定性消歧并分别路由到各自目标。"""
@@ -540,3 +554,100 @@ def test_large_api_response_externalized_and_test_run_endpoint(tmp_path) -> None
         tool_msgs = [txt for role, txt in model.seen_messages[1] if role == "tool"]
         assert tool_msgs
         assert len(tool_msgs[0]) < 15000
+
+
+def test_real_skill_hub_contract_roundtrip(tmp_path) -> None:
+    """跨服务真实契约联调：真实 Skill Hub create_app <-> HttpToolRegistryClient <-> HttpRegisteredToolExecutor。"""
+    import sys
+    from pathlib import Path
+
+    hub_src = Path(__file__).resolve().parents[3] / "skill-hub" / "src"
+    if str(hub_src) not in sys.path:
+        sys.path.insert(0, str(hub_src))
+
+    from adapters.skills.tool_registry_client import HttpToolRegistryClient
+    from skill_hub.adapters.persistence.repository import SqlSkillHubRepository
+    from skill_hub.bootstrap.composition import create_app as create_hub_app
+
+    class _MemStore:
+        def put_bytes(self, key: str, data: bytes) -> None:
+            pass
+
+        def get_bytes(self, key: str) -> bytes:
+            return b""
+
+        def ping(self) -> bool:
+            return True
+
+    hub_repo = SqlSkillHubRepository(f"sqlite:///{tmp_path}/hub.db")
+    hub_app = create_hub_app(service_token="cross-svc-tok", repository=hub_repo, object_store=_MemStore())
+
+    with TestClient(hub_app) as hub_client:
+        create_resp = hub_client.post(
+            "/tools",
+            headers={"Authorization": "Bearer cross-svc-tok", "X-User-Id": "alice"},
+            json={
+                "name": "real_order_query",
+                "display_name": "真实契约订单查询",
+                "description": "验证跨服务契约字段零漂移",
+                "visibility": "private",
+                "http_method": "GET",
+                "url_template": "https://api.example.com/v1/orders/{order_id}",
+                "parameters_schema_json": {
+                    "type": "object",
+                    "properties": {
+                        "order_id": {"type": "string"},
+                        "region": {"type": "string"},
+                    },
+                    "required": ["order_id"],
+                },
+                "param_bindings_json": {"order_id": "path", "region": "query"},
+                "static_headers_json": {"Accept": "application/json"},
+                "auth_headers_json": {"Authorization": "Bearer REAL_HUB_HDR"},
+                "auth_query_json": {"api_key": "REAL_HUB_Q"},
+                "side_effect": "read",
+                "idempotent": True,
+            },
+        )
+        assert create_resp.status_code == 201, create_resp.text
+        tool_id = create_resp.json()["tool_id"]
+        assert create_resp.json()["auth_headers_masked"] == {"Authorization": "****"}
+        assert "REAL_HUB_HDR" not in create_resp.text
+        assert "REAL_HUB_Q" not in create_resp.text
+
+    async def _run_worker_side() -> None:
+        reg_client = HttpToolRegistryClient(
+            base_url="http://skill-hub.local",
+            service_token="cross-svc-tok",
+            transport=httpx.ASGITransport(app=hub_app),
+        )
+        spec = await reg_client.load_runtime_tool(user_id="alice", tool_id=tool_id)
+        assert spec.input_schema["required"] == ["order_id"]
+        assert spec.param_bindings == {"order_id": "path", "region": "query"}
+        assert spec.static_headers == {"Accept": "application/json"}
+        assert spec.auth_headers == {"Authorization": "Bearer REAL_HUB_HDR"}
+        assert spec.auth_query == {"api_key": "REAL_HUB_Q"}
+
+        seen_req: dict[str, str] = {}
+
+        def upstream(req: httpx.Request) -> httpx.Response:
+            seen_req["url"] = str(req.url)
+            seen_req["auth"] = req.headers.get("authorization", "")
+            seen_req["accept"] = req.headers.get("accept", "")
+            return httpx.Response(200, json={"ok": True})
+
+        executor = HttpRegisteredToolExecutor(
+            dns_resolver=_public_dns,
+            transport=httpx.MockTransport(upstream),
+        )
+        res = await executor.execute(spec, {"order_id": "ORD-88", "region": "cn"})
+        assert res.ok is True
+        assert seen_req["auth"] == "Bearer REAL_HUB_HDR"
+        assert seen_req["accept"] == "application/json"
+        assert "region=cn" in seen_req["url"]
+        assert "api_key=REAL_HUB_Q" in seen_req["url"]
+        assert "REAL_HUB_Q" not in res.preview_url
+        assert res.preview_url == "https://api.example.com/v1/orders/ORD-88?region=cn"
+
+    asyncio.run(_run_worker_side())
+    hub_repo.close()
