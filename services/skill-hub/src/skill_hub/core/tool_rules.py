@@ -298,7 +298,17 @@ def _extract_and_validate_url_template(raw_url: Any) -> tuple[str, set[str]]:
             error_code="INVALID_URL_TEMPLATE",
         )
 
-    parsed = urlsplit(cleaned)
+    try:
+        parsed = urlsplit(cleaned)
+        hostname = parsed.hostname
+        _ = parsed.port
+    except ValueError as exc:
+        raise SkillDomainError(
+            422,
+            f"url_template 格式不合法，无法解析主机或端口: {exc}",
+            error_code="INVALID_URL_TEMPLATE",
+        ) from exc
+
     scheme = parsed.scheme.lower()
     if scheme not in {"http", "https"} or "{" in parsed.scheme or "}" in parsed.scheme:
         raise SkillDomainError(
@@ -306,7 +316,7 @@ def _extract_and_validate_url_template(raw_url: Any) -> tuple[str, set[str]]:
             "url_template 仅支持 http:// 或 https:// 协议且协议段禁止占位符",
             error_code="INVALID_URL_SCHEME",
         )
-    if not parsed.netloc or not parsed.hostname:
+    if not parsed.netloc or not hostname:
         raise SkillDomainError(
             422,
             "url_template 必须包含合法的主机名（hostname）",

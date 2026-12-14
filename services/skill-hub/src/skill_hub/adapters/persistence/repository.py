@@ -2627,6 +2627,7 @@ class SqlSkillHubRepository:
                     .where(
                         tool_group_grants.c.group_id == group_id,
                         tool_group_grants.c.status == target_status,
+                        self._visible_tool_filter(viewer_user_id),
                     )
                     .order_by(tool_group_grants.c.updated_at.desc())
                 )

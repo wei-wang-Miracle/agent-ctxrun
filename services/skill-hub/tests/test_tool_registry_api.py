@@ -639,3 +639,83 @@ def test_schema_v1_to_v2_incremental_migration(tmp_path):
             assert versions == [1, 2]
     finally:
         repo.close()
+
+
+def test_tool_invalid_url_port_and_group_grant_visibility_downgrade():
+    """验证非法 URL/端口返回 422 而非 500，且 Tool 降级为 private 后群成员无法在群授权列表中看到。"""
+    repo = SqlSkillHubRepository("sqlite://")
+    store = InMemoryObjectStore()
+    with TestClient(
+        create_app(service_token="test-token", repository=repo, object_store=store)
+    ) as client:
+        for bad_url in (
+            "https://[bad/orders",
+            "https://api.example.com:abc/orders",
+            "https://api.example.com:99999/orders",
+        ):
+            bad_resp = client.post(
+                "/tools",
+                json=_sample_tool_payload(name="bad_url_tool", url_template=bad_url),
+                headers=_headers("alice"),
+            )
+            assert bad_resp.status_code == 422
+
+        # 创建群组并加入 bob
+        grp = client.post(
+            "/groups",
+            json={"name": "vis-grp", "description": "vis", "visibility": "listed"},
+            headers=_headers("charlie"),
+        )
+        assert grp.status_code == 201
+        group_id = grp.json()["group_id"]
+        assert (
+            client.put(
+                f"/groups/{group_id}/members",
+                json={"user_id": "bob", "role": "member"},
+                headers=_headers("charlie"),
+            ).status_code
+            == 200
+        )
+
+        # alice 创建 protected 工具并授权给群组（charlie 审批通过），然后降级为 private
+        tool = client.post(
+            "/tools",
+            json=_sample_tool_payload(name="downgrade_tool", visibility="protected"),
+            headers=_headers("alice"),
+        )
+        assert tool.status_code == 201
+        tool_id = tool.json()["tool_id"]
+        assert (
+            client.post(
+                f"/groups/{group_id}/tool-grants",
+                json={"tool_id": tool_id},
+                headers=_headers("alice"),
+            ).status_code
+            == 201
+        )
+        assert (
+            client.post(
+                f"/groups/{group_id}/tool-grants/{tool_id}/decision",
+                json={"status": "approved"},
+                headers=_headers("charlie"),
+            ).status_code
+            == 200
+        )
+
+        # 降级前 bob 可在群组授权列表看到
+        before = client.get(f"/groups/{group_id}/tool-grants", headers=_headers("bob"))
+        assert before.status_code == 200
+        assert [item["tool_id"] for item in before.json()] == [tool_id]
+
+        # 降级为 private 后 bob 不应再看到该工具元数据
+        assert (
+            client.patch(
+                f"/tools/{tool_id}",
+                json={"visibility": "private"},
+                headers=_headers("alice"),
+            ).status_code
+            == 200
+        )
+        after = client.get(f"/groups/{group_id}/tool-grants", headers=_headers("bob"))
+        assert after.status_code == 200
+        assert after.json() == []
