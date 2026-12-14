@@ -37,6 +37,11 @@
    - 交付核验由沙箱外的服务侧代码（`application/verification.py`）独立执行，绝不把模型口头回复或沙箱自检脚本的 `exit 0` 当成通过证据。
 4. **控制与凭据不越界**
    - 控制指令与执行状态严格分离；`*_env` 配置只保存环境变量名，凭据不得写入数据库检查点、日志、模型上下文、沙箱环境或下游 `dependencies`。
+   - **受限例外登记（`tool_assets` 静态 API 凭据）**：因业务 HTTP API 的鉴权前缀与键值对位置多变，首期允许在 `services/skill-hub` 的 `tool_assets` 表中以 JSON 明文保存 `auth_headers_json` 与 `auth_query_json`（结构保留在存储层原位升级为加密列而不变更 API 契约的能力），但**以下四条下游红线绝不放宽**：
+     1. 面向用户/前端的 `GET /tools`、`GET /tools/{tool_id}` 等公共接口强制脱敏，只返回键名与掩码（`****`），永不回传明文值；
+     2. 仅内部受控端点 `GET /tools/{tool_id}/runtime-spec`（需校验 `Authorization: Bearer <SKILL_HUB_TOKEN>` + 合法 `X-User-Id` + 调用权 + `status == "active"`）向 `services/agent-worker` 返回完整鉴权 KV；
+     3. `services/agent-worker` 仅在内存短生命周期内组装 `httpx` 请求头与查询串，**严禁写入** `exec_executions`、`exec_tool_actions`、`pending_confirmation_json`、LangGraph checkpoint、沙箱环境变量、日志输出、模型上下文/工具返回文本或下游 `dependencies`；
+     4. 对外返回或展示给用户确认的参数摘要（含 `pending_confirmation`）仅包含模型传入的业务参数，不含任何静态 `auth_headers` / `auth_query`。
 
 ---
 
@@ -142,7 +147,7 @@ def commit_artifact_manifest(
 3. **表名按职能归属加前缀（禁止项目名或服务/模块名）**：
    - 新建数据库表必须使用小写下划线**职能域前缀**，明确标明该表所属的业务职能，而非项目名称或部署服务/模块名称。
    - **禁止使用**：项目名（如 `ctxrun_*`）或服务/模块名（如 `gateway_*`、`worker_*`、`api_*`）。
-   - **推荐职能前缀**：对话会话域 `chat_*`（如 `chat_sessions`、`chat_messages`、`chat_executions`）、执行调度域 `exec_*`、记忆域 `mem_*`、知识域 `kb_*`、技能域 `skill_*`、系统元数据域 `sys_*`（如 `sys_schema_migrations`）。（存量已建表后续按版本迁移平滑演进，不破坏既有基线。）
+   - **推荐职能前缀**：对话会话域 `chat_*`（如 `chat_sessions`、`chat_messages`、`chat_executions`）、执行调度域 `exec_*`、记忆域 `mem_*`、知识域 `kb_*`、技能域 `skill_*`、工具域 `tool_*`（如 `tool_assets`、`tool_user_grants`、`tool_group_grants`）、系统元数据域 `sys_*`（如 `sys_schema_migrations`）。（存量已建表后续按版本迁移平滑演进，不破坏既有基线。）
 
 | 统一字段名 | 固定含义与枚举/类型 | 禁止再起的别名 |
 | --- | --- | --- |
