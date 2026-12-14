@@ -192,6 +192,7 @@ class ChatService:
                 "pause_reason": result.get("pause_reason"),
                 "authorized_tools": result.get("authorized_tools") or [],
                 "skills": result.get("skills") or [],
+                "pending_confirmation": result.get("pending_confirmation"),
             }
         return synced
 

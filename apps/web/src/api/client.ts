@@ -33,6 +33,17 @@ export interface Verification {
   inputs?: InputFile[];
   checks: Check[];
 }
+export interface PendingConfirmation {
+  operation_id: string;
+  tool_id: string;
+  tool_name: string;
+  display_name: string;
+  method: string;
+  preview_url: string;
+  arguments: Record<string, unknown>;
+  side_effect: "read" | "write";
+  summary: string;
+}
 export interface Execution {
   execution_id: string;
   request_id: string;
@@ -50,6 +61,7 @@ export interface Execution {
   final_answer: string | null;
   failure_reason: string | null;
   pause_reason?: string | null;
+  pending_confirmation?: PendingConfirmation | null;
   authorized_tools?: string[];
   skills?: Array<{ skill_id: string; version?: string; sha256?: string; display_name?: string }>;
   artifacts: Artifact[];

@@ -145,10 +145,39 @@ class MockPhaseAWorkerClient:
         elif action == "cancel" and result["state"] != "ended":
             result.update(state="ended", outcome="canceled", final_answer="已取消")
         elif action == "resume" and result["state"] == "paused":
-            result.update(state="running", pause_reason=None)
+            confirm_op = body.get("confirm_operation_id")
+            confirm_decision = body.get("confirm_decision")
+            pending_conf = result.get("pending_confirmation")
+            if pending_conf is not None and not confirm_op:
+                raise WorkerError(409, "confirmation_required")
+            if confirm_op is not None:
+                if pending_conf is None or pending_conf.get("operation_id") != confirm_op:
+                    raise WorkerError(409, "confirmation_mismatch")
+                result["pending_confirmation"] = None
+                if confirm_decision == "reject":
+                    result.update(state="ended", outcome="complete", pause_reason=None, final_answer="已拒绝写操作（Mock 模式）")
+                else:
+                    result.update(state="running", pause_reason=None)
+            else:
+                result.update(state="running", pause_reason=None)
         else:
             raise WorkerError(409, "control_conflict")
         return {"execution_id": execution_id, "accepted": True, "request_id": body["request_id"]}
+
+    async def test_run_tool(self, user_id: str, tool_id: str, body: dict) -> dict:
+        """Mock 模式试调返回脱敏演练结果。"""
+        return {
+            "tool_id": tool_id,
+            "ok": True,
+            "status_code": 200,
+            "elapsed_ms": 12,
+            "preview_url": f"https://mock.example.com/tools/{tool_id}",
+            "payload": f"[Mock 试调] 已收到参数：{body.get('arguments') or {}}",
+            "raw_bytes_len": 32,
+            "truncated": False,
+            "error_kind": None,
+            "error_message": "",
+        }
 
     def finish_general_files(self, record: dict):
         """模拟通用文件解析与总结问答（不强制要求合并成 CSV）。"""

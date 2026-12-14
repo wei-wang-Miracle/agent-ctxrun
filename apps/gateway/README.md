@@ -1,6 +1,6 @@
 # Gateway 与 Web 本地运行
 
-Gateway 使用独立 Python 3.12 环境，支持 SQLite WAL 与独立 PostgreSQL 账本，负责开发态签名会话、会话与执行投影、导向完成介入的关联上下文自动装配、文件流式上传（默认单件上限 64 MiB）与阶段/最终产物下载代理，以及面向独立 Skill Hub 的 `/api/skills*`、`/api/groups*` 反向代理。开发登录仅用于本机联调。
+Gateway 使用独立 Python 3.12 环境，支持 SQLite WAL 与独立 PostgreSQL 账本，负责开发态签名会话、会话与执行投影、导向完成介入的关联上下文自动装配、文件流式上传（默认单件上限 64 MiB）与阶段/最终产物下载代理，面向独立 Skill Hub 的 `/api/skills*`、`/api/groups*`、`/api/tools*` 反向代理，以及转发至 Worker 的 `POST /api/tools/{tool_id}/test-run` 在线试调入口。开发登录仅用于本机联调。
 
 ## 方式一：一键联调脚本（推荐）
 

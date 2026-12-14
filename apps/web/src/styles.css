@@ -3083,3 +3083,223 @@ button:disabled {
     padding: 20px 16px;
   }
 }
+
+/* Tool Hub & 写确认条（严格遵循 DESIGN.md：零阴影、1px 细线分割） */
+.tool-hub-shell {
+  display: flex;
+  flex-direction: column;
+  height: calc(100vh - 52px);
+  padding: 16px 24px;
+  gap: 12px;
+}
+.tool-hub-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  border-bottom: 1px solid var(--hairline);
+  padding-bottom: 10px;
+}
+.tool-hub-tabs {
+  display: flex;
+  gap: 6px;
+}
+.tool-hub-tab,
+.tool-hub-action {
+  height: 28px;
+  padding: 0 12px;
+  border: 1px solid var(--hairline);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink);
+  font-size: 13px;
+  cursor: pointer;
+}
+.tool-hub-tab.active {
+  border-color: var(--ink);
+  font-weight: 600;
+}
+.tool-hub-action.danger {
+  color: #b42318;
+  border-color: #f3c4c0;
+}
+.tool-hub-error {
+  border: 1px solid #f3c4c0;
+  padding: 8px 12px;
+  border-radius: 6px;
+  font-size: 13px;
+  color: #b42318;
+}
+.tool-hub-body {
+  display: grid;
+  grid-template-columns: 300px 1fr;
+  gap: 16px;
+  min-height: 0;
+  flex: 1;
+}
+.tool-hub-list {
+  display: flex;
+  flex-direction: column;
+  border-right: 1px solid var(--hairline);
+  padding-right: 12px;
+  overflow-y: auto;
+  gap: 6px;
+}
+.tool-hub-item {
+  text-align: left;
+  padding: 10px;
+  border: 1px solid var(--hairline);
+  border-radius: 6px;
+  background: transparent;
+  cursor: pointer;
+}
+.tool-hub-item.selected {
+  border-color: var(--ink);
+}
+.tool-hub-item-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+}
+.tool-hub-item-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+.tool-hub-method {
+  font-family: var(--mono);
+  font-size: 11px;
+  padding: 1px 6px;
+  border: 1px solid var(--hairline);
+  border-radius: 4px;
+}
+.tool-hub-detail {
+  overflow-y: auto;
+}
+.tool-hub-card,
+.tool-hub-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-width: 720px;
+}
+.tool-hub-form label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 13px;
+}
+.tool-hub-form input,
+.tool-hub-form select,
+.tool-hub-testrun textarea,
+.tool-hub-grant input {
+  border: 1px solid var(--hairline);
+  border-radius: 6px;
+  padding: 6px 10px;
+  font-size: 13px;
+  background: transparent;
+  color: var(--ink);
+}
+.tool-hub-check {
+  flex-direction: row !important;
+  align-items: center;
+  gap: 8px !important;
+}
+.tool-hub-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 10px;
+}
+.tool-hub-detail-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+}
+.tool-hub-actions {
+  display: flex;
+  gap: 6px;
+}
+.tool-hub-kv {
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--hairline);
+}
+.tool-hub-kv > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--hairline);
+  font-size: 13px;
+}
+.tool-hub-grant {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+.tool-hub-testrun {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.tool-hub-result {
+  border: 1px solid var(--hairline);
+  border-radius: 6px;
+  padding: 10px;
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.tool-hub-empty,
+.tool-hub-muted {
+  color: var(--ink-muted);
+  font-size: 13px;
+}
+.tool-chip-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 0 2px;
+}
+.tool-chip {
+  height: 24px;
+  padding: 0 10px;
+  border: 1px solid var(--hairline);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ink-muted);
+  font-size: 12px;
+  cursor: pointer;
+}
+.tool-chip.active {
+  border-color: var(--ink);
+  color: var(--ink);
+  font-weight: 500;
+}
+.confirm-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 6px;
+  padding: 8px 12px;
+  border: 1px solid var(--hairline);
+  border-radius: 6px;
+  font-size: 13px;
+}
+.confirm-banner-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  overflow-wrap: anywhere;
+}
+.confirm-banner-actions {
+  display: flex;
+  gap: 6px;
+  flex-shrink: 0;
+}
