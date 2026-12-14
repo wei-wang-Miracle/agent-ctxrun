@@ -18,7 +18,7 @@
 - **里程碑与施工清单**：[交付路线图](services/agent-worker/docs/roadmap.md) · [A 阶段分步搭建清单](services/agent-worker/docs/superpowers/plans/2026-12-08-phase-a-steps.md)
 
 **推进纪律：**
-1. Worker 代码直接落在 `services/agent-worker/` 下（避免后续搬迁路径），但**禁止提前创建 `apps/` 和其他周边能力服务的空壳目录或占位文件**；按当前所处台阶（如 `A0 → A1 → A2 → A3 → A4 → B → C1/C2 → D`）只创建当下有职责、有验收手段的模块。
+1. Worker 代码直接落在 `services/agent-worker/` 下（避免后续搬迁路径）；`apps/gateway/`、`apps/web/` 与 `services/skill-hub/` 已按阶段落地，但仍**禁止提前为尚未实施的周边能力服务（如 `memory-service`、`knowledge-service`）创建空壳目录或占位文件**；按当前所处台阶只创建当下有职责、有验收手段的模块。
 2. 任何会改变对外状态机、权限边界、恢复方式或交付语义的设计调整，必须先改设计文档与验收场景，再动代码。
 
 ---
@@ -27,7 +27,7 @@
 
 1. **洋葱依赖只向内，框架绝不入侵核心**
    - 依赖方向严格为：`bootstrap → adapters → application → core`，且 `adapters → application.ports`。
-   - `services/agent-worker/src/agent_worker/core/` 只能依赖 Python 标准库与纯值对象，**禁止导入 LangChain、LangGraph、SQLAlchemy/psycopg、MinIO SDK 或容器库**。
+   - `services/agent-worker/src/core/` 只能依赖 Python 标准库与纯值对象，**禁止导入 LangChain、LangGraph、SQLAlchemy/psycopg、MinIO SDK 或容器库**。
    - LangGraph 节点只能通过 `ExecutionGraphPort` 和应用层步骤契约推进，不允许在图节点或中间件里私自决定任务终态、跳过权限或绕过提交流程。
 2. **业务数据库是唯一权威账本**
    - LangGraph checkpoint 只作步进参考；重启或恢复时，一律以业务数据库里的 `epoch`、有效要求、动作记录和产物清单为准去校准图状态。

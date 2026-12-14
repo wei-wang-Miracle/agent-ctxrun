@@ -1,8 +1,62 @@
 # agent-ctxrun
 
-`agent-ctxrun` 是面向智能体执行的单仓库平台。当前只建设底层执行服务 **Agent Worker**；Gateway、Web、Memory、Knowledge 和 Skill Hub 在各自进入实施阶段前不创建空壳目录或占位服务。
+`agent-ctxrun` 是面向智能体执行的单仓库平台（**Harness = Runtime + Context**），将执行内核（Runtime）与上下文/接入层解耦建设。
 
-- [平台架构](docs/design/platform-architecture.md)：仓库结构、服务职责边界与跨服务调用链。
-- [Agent Worker 项目](services/agent-worker/README.md)：Worker 当前设计与实现入口。
+## 当前已落地模块
 
-平台目标目录不要求一次性建齐。每项跨服务契约、部署配置和运维脚本在首次被真实实现需要时再建立。
+| 目录 | 定位 | 当前状态与核心能力 |
+| --- | --- | --- |
+| [`services/agent-worker`](services/agent-worker/README.md) | Runtime 执行内核 | 统一 Agent 执行图、Docker / Linux bubblewrap 沙箱隔离、执行账本与断点恢复、运行控制（暂停/恢复/取消/纠偏/补充）、导向完成介入与单向接力、有界输出与上下文预算治理、v14 多产物分层交付（`primary` / `supporting`）与独立核验、可选 Skill Hub 版本锁定与外部工具 |
+| [`services/skill-hub`](services/skill-hub/README.md) | Skill 注册与分发服务 | 独立 Skill 编目、不可变版本管理、ZIP 包校验与文件树在线预览、用户与群组授权分发（PostgreSQL `skill_*` 表前缀 + MinIO `skill-hub/` 前缀隔离） |
+| [`apps/gateway`](apps/gateway/README.md) | 统一接入网关 | 开发态签名 Cookie 会话、会话与执行映射、按序消息补发与关联上下文自动装配、文件流式上传（默认 64 MiB）与产物授权下载、Skill Hub 反向代理，支持 `mock` / `real` 双模式 |
+| [`apps/web`](apps/web/DESIGN.md) | Web 工作台 | 对话与附件上传、执行状态与介入/控制交互、主产物突出展示与辅助材料/核验折叠预览、Skill Hub 广场/发布/群组管理界面 |
+| [`contracts/`](contracts/api/web-gateway.md) | 跨服务契约 | `web ↔ gateway`、`gateway ↔ worker`、`skill-hub` HTTP 契约与执行响应 Schema |
+| [`scripts/dev.sh`](scripts/dev.sh) | 本地联调脚本 | 一键启动、重启、停止、状态探测与日志查看，自动识别 `real` / `mock` 模式并安全清理同类残留进程 |
+
+> 规划中的其余周边能力服务（`services/memory-service`、`services/knowledge-service`）在进入真实实施前仍保持“不建空壳目录或占位服务”原则。
+
+## 本地快速启动
+
+推荐使用根目录脚本一键启动（默认端口：Web `5178`、Gateway `8100`、Worker `8101`、Skill Hub `8012`）：
+
+```sh
+# 自动检测模式：存在 services/agent-worker/worker.yaml 与 .env 时走 real，否则走 mock
+./scripts/dev.sh start
+
+# 显式指定 mock 模式（无需 Worker / PostgreSQL / MinIO / 模型密钥，仅启动 Gateway + Web）
+./scripts/dev.sh start --mode mock
+
+# 常用维护命令
+./scripts/dev.sh status
+./scripts/dev.sh logs gateway   # 可选: worker | skill-hub | gateway | web
+./scripts/dev.sh stop
+```
+
+首次使用 `real` 模式前，先参考 [`services/agent-worker/README.md`](services/agent-worker/README.md) 复制并配置 `services/agent-worker/worker.yaml` 与 `.env`，脚本会自动检查并拉起本地 Docker PostgreSQL 与 MinIO 容器；各模块单独启动方式见对应子目录 README。
+
+## 测试与构建
+
+```sh
+# Agent Worker
+(cd services/agent-worker && uv run --locked pytest -q)
+
+# Skill Hub
+(cd services/skill-hub && .venv/bin/pytest -q)
+
+# Gateway
+(cd apps/gateway && uv run --locked pytest -q)
+
+# Web 前端构建与单测
+(cd apps/web && npm run build && npm test)
+```
+
+真实 PostgreSQL / MinIO / 沙箱集成测试默认跳过，按各子目录 README 中的环境变量开启。
+
+## 核心文档导航
+
+- [开发与协作规范（AGENT.md）](AGENT.md)：架构红线、注释规范、数据库命名与配置模板同步要求。
+- [平台架构设计](docs/design/platform-architecture.md)：单仓库结构、服务职责边界与跨服务调用链。
+- [导向完成介入设计规格](docs/superpowers/specs/2026-12-10-completion-oriented-intervention-design.md)：运行中介入、双槽位防死锁、阶段快照与单向接力设计。
+- [Web 视觉与设计规范](apps/web/DESIGN.md)：前端配色、排版与控件尺度基准。
+- 服务文档：[Agent Worker](services/agent-worker/README.md) · [Gateway 与 Web](apps/gateway/README.md) · [Skill Hub](services/skill-hub/README.md)
+- 跨服务契约：[Web ↔ Gateway](contracts/api/web-gateway.md) · [Gateway ↔ Worker](contracts/api/gateway-worker-a-stage.md) · [Skill Hub](contracts/api/skill-hub.md) · [Execution Schema](contracts/schemas/execution.schema.json)

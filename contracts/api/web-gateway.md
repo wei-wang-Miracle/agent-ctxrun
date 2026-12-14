@@ -14,7 +14,7 @@
 | `POST /api/sessions/{session_id}/messages` | `request_id`、`goal` 及可选 `system_prompt`、`input_file_ids`。Gateway 按会话顺序自动构建关联上下文，不接受客户端传入 `context_execution_ids`。返回 202、`execution_id`（字符串或 `null`）、`state`、`replayed`。当前序消息仍待投递时，返回 `execution_id: null`、`state: "pending"`、`replayed: true`，表示本条消息已持久化并等待按序补发。客户端保留现有执行焦点，并将其显示为待投递状态。同号异内容或跨会话重用返回 409。 |
 | `GET /api/executions/{execution_id}` | [执行响应](../schemas/execution.schema.json)。运行时同步上游，终态持久化，包含协调阶段、完成范围、接棒关系及阶段/最终产物元数据。 |
 | `POST /api/executions/{execution_id}/controls` | JSON `request_id`、`action`（`pause`/`resume`/`cancel`/`correct`/`supplement`）及对应可选控制字段。透传 Worker 控制回执。 |
-| `POST /api/files` | multipart `file`，返回文件元数据，单件上限 256 KiB。 |
+| `POST /api/files` | multipart `file`，返回文件元数据，默认单件上限 64 MiB（超限返回 413）。 |
 | `GET /api/executions/{execution_id}/artifacts/{artifact_id}/download` | 按执行的正式产物清单授权下载阶段或最终产物，包含已提交阶段快照中的产物。 |
 
 不存在及跨用户访问统一返回 404。错误响应以 `detail` 提供错误码或参数校验详情。文件能力未开启返回 501。

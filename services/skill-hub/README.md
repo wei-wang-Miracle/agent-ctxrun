@@ -1,6 +1,6 @@
 # Skill Hub 独立服务
 
-面向 `agent-ctxrun` 的独立 Skill 编目、不可变版本治理、在线预览与群组分发服务（核心规则与交互设计迁移并适配自开源项目 `openJiuwen-ai/skillhub`，当前阶段保持与 `services/agent-worker` 完全解耦）。
+面向 `agent-ctxrun` 的独立 Skill 编目、不可变版本治理、在线预览与群组分发服务（核心规则与交互设计迁移并适配自开源项目 `openJiuwen-ai/skillhub`）。服务本身与 `services/agent-worker` 保持独立部署与数据隔离，通过 HTTP 契约支持 `apps/gateway` 的管理/UI 代理，以及 `services/agent-worker` 在显式启用 `skill_hub` 配置时的授权拉包与版本锁定。
 
 ## 1. 基础设施复用与隔离边界
 

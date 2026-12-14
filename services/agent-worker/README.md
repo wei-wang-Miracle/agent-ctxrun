@@ -1,6 +1,6 @@
-# Agent Worker A 阶段
+# Agent Worker
 
-Agent Worker 提供执行创建、后台对话、CSV 文件处理、独立核验和固定版本产物下载。首发模型适配为 OpenAI-compatible LangChain 客户端，可接 DeepSeek 公域 API 或兼容该协议的私有模型服务。
+Agent Worker 是 `agent-ctxrun` 的唯一运行时执行内核，提供统一 Agent 执行循环（纯文本对话、通用文件/脚本处理与 CSV 专项核验）、隔离沙箱、执行账本与断点恢复、运行中控制与导向完成介入（阶段快照、单向接力与工作区继承）、有界输出与上下文预算治理、v14 多产物分层交付（`primary` / `supporting`）以及可选的 Skill Hub 与外部工具能力。首发模型适配为 OpenAI-compatible LangChain 客户端，可接 DeepSeek 公域 API 或兼容该协议的私有模型服务。
 
 ## 本地启动
 
@@ -22,26 +22,33 @@ curl -X POST http://127.0.0.1:8000/v1/executions \
 
 把 `model.provider` 改为 `openai_compatible`，设置服务端兼容 `/chat/completions` 的 `model.base_url`、模型名 `model.name` 和 `model.api_key_env`。DeepSeek 公域配置固定使用 `https://api.deepseek.com`，避免将其 API Key 意外发送到自定义服务。
 
-`X-User-ID` 是受信入口注入的身份标识，不是认证机制。生产反向代理必须先完成身份认证并覆盖该请求头；不要直接把此 A1 开发入口暴露到不受信网络。
+`X-User-ID` 是受信入口注入的身份标识，不是认证机制。生产反向代理必须先完成身份认证并覆盖该请求头；不要直接把此开发入口暴露到不受信网络。
 
 ## 设计与阶段
 
 - [技术总设计](docs/design/architecture.md)
 - [系统架构](docs/design/system-architecture.md)
 - [代码结构与配置](docs/design/code-structure.md)
-- [A 阶段职责契约](docs/superpowers/specs/2026-12-07-agent-worker-design.md)
+- [Agent Worker 职责契约](docs/superpowers/specs/2026-12-07-agent-worker-design.md)
+- [交付路线图](docs/roadmap.md)
 - [A 阶段分步清单](docs/superpowers/plans/2026-12-08-phase-a-steps.md)
 
 
-## 文件任务与沙箱
+## 控制指令与导向完成介入
 
-在配置中启用示例的 `files` 段，并通过环境变量提供 MinIO 访问凭据。部署方预先创建 Bucket。服务端上传后回读对象并核对摘要，单个输入上限 256 KiB、每次最多 8 个文件，产物上限 2 MiB。
+- **运行中控制**：通过 `POST /v1/executions/{execution_id}/controls` 提交 `pause`、`resume`、`cancel`、`correct` 或 `supplement` 指令（带幂等 `request_id`），可通过 `GET /v1/executions/{execution_id}/controls/{request_id}` 查询回执。
+- **导向完成介入与接力**：`POST /v1/executions` 支持传入有序 `context_execution_ids`（可关联运行中/暂停/已结束前序）与 `dependencies`（要求已结束前序）；Worker 通过双槽位触发器（`worker.max_concurrent_coordinations`）先执行前置协调，按意图单向接棒收口前序并安全继承阶段快照、工作区与输入附件。详细设计见 [导向完成介入设计规格](../../docs/superpowers/specs/2026-12-10-completion-oriented-intervention-design.md)。
 
-- `docker` 为默认后端。预先执行 `docker pull python:3.12-slim`，每个执行独占一个无网络、只读根文件系统的非 root 容器。
-- `local` 使用 Linux bubblewrap 的用户、挂载、进程和网络命名空间。需要非 root 用户及允许创建用户命名空间的内核。macOS、缺少 bubblewrap 或权限不足时拒绝执行。容器中运行 Local 验收时，外层容器需要允许嵌套命名空间与 proc 挂载。
-- 输入按顺序挂载为 `/inputs/0.csv` 等路径，成品路径为 `/work/result.csv`。三个内置工具都在隔离边界内部执行。服务端从原始输入先计算期望，再对候选字节独立解析，核验后上传固定对象。
+## 文件任务、沙箱与多产物交付
 
-可直接提交文件任务。
+- **沙箱可独立开启**：配置示例中的 `sandbox` 段可在不启用 MinIO `files` 的情况下独立提供隔离沙箱；当配置了 `files` 或 `skill_hub` 时也会启用隔离沙箱。
+- **文件上传与产物治理**：启用示例的 `files` 段并通过环境变量提供 MinIO 访问凭据（部署方预先创建 Bucket）。`POST /v1/files` 流式接收任意格式文件，默认单文件上限 **64 MiB**（由 `files.max_input_bytes` 控制）；阶段产物默认上限 **16 MiB**，工作区快照归档默认上限 **64 MiB**。服务端上传后回读对象并核对摘要。
+- **隔离后端**：
+  - `docker` 为默认后端。预先执行 `docker pull python:3.12-slim`，每个执行独占一个无网络、只读根文件系统的非 root 容器。
+  - `local` 使用 Linux bubblewrap 的用户、挂载、进程和网络命名空间。需要非 root 用户及允许创建用户命名空间的内核。macOS、缺少 bubblewrap 或权限不足时拒绝执行。容器中运行 Local 验收时，外层容器需要允许嵌套命名空间与 proc 挂载。
+- **沙箱内置工具与分层交付**：输入挂载在只读 `/inputs/` 目录，任务工作目录为 `/work/`。内置工具包括 `ls`、`glob`、`grep`、`read`、`write`、`str_replace`、`bash` 与 `publish_artifacts`，均在隔离边界与有界输出/上下文预算治理下运行。模型通过 `publish_artifacts` 显式区分 `primary`（主交付产物）与 `supporting`（可选核验/辅助材料）；CSV 有序追加任务继续由服务侧独立解析原件并核验后锁版上传。
+
+可直接提交 CSV 专项文件任务：
 
 ```sh
 curl -X POST http://127.0.0.1:8000/v1/file-executions \
@@ -51,9 +58,15 @@ curl -X POST http://127.0.0.1:8000/v1/file-executions \
   -F 'files=@first.csv' -F 'files=@second.csv'
 ```
 
-也可通过 `POST /v1/files` 的 `file` 字段逐个上传，将返回的有序 `file_id` 列表作为 `POST /v1/executions` 的 `input_file_ids`。目标需明确“按输入顺序追加 CSV，保留重复行和一个表头”。文件标识按用户隔离。
+也可通过 `POST /v1/files` 的 `file` 字段逐个上传，将返回的有序 `file_id` 列表作为 `POST /v1/executions` 的 `input_file_ids`（同时支持通用文件分析/生成任务与 CSV 有序追加任务）。文件标识按用户隔离。
 
-轮询 `GET /v1/executions/{execution_id}` 获取 `artifacts` 和 `verification`。完成后通过 `GET /v1/executions/{execution_id}/artifacts/result/download` 下载已核验的字节，也支持 `/artifact` 简短入口。下载前会核对摘要和大小。
+轮询 `GET /v1/executions/{execution_id}` 获取 `artifacts`（区分 `primary` / `supporting` 及 `final` / `stage`）和 `verification`。完成后通过 `GET /v1/executions/{execution_id}/artifacts/{artifact_id}/download` 下载已核验/已发布的字节，兼容 `/artifact` 简短入口。下载前会核对归属、摘要和大小。
+
+## 可选扩展配置（Skill Hub 与外部工具）
+
+- **`skill_hub`**：取消 `config/worker.example.yaml` 中 `skill_hub` 段注释并配置 `SKILL_HUB_TOKEN` 后，Worker 可按调用方身份向独立 `services/skill-hub` 拉取并锁定不可变 Skill 版本，在暂停恢复或接管时重新核验权限与版本可用性。
+- **`external_tools`**：显式配置 `external_tools.enabled: true` 后启用受控外部网络工具（`web_search`、`web_read`、`file_download`、`api_request`），仍受每次执行逐项授权与不可信边界约束。
+- 所有配置项与环境变量说明详见 [worker.example.yaml](config/worker.example.yaml) 与 [.env.example](.env.example)。
 
 ## 验证
 

@@ -178,7 +178,9 @@ sequenceDiagram
 
 ## 3. 写给实现者的落地纪律（目录一步到位，服务分步建）
 
-现在就按本规划确定 `agent-ctxrun` Monorepo 根目录结构并把 Worker 直接落在 `services/agent-worker/`，**但严禁提前创建 `apps/` 和其余三个 `services/` 的空壳目录或占位服务**，避免未来搬迁改路径，也避免被空服务拖慢节奏：
+> **当前落地进展：** 第一阶段（`services/agent-worker/`）、第二阶段（`contracts/`、`apps/gateway/`、`apps/web/`、`scripts/dev.sh`）以及第三阶段的 `services/skill-hub/` 均已按本规范落地；`services/memory-service/` 与 `services/knowledge-service/` 尚未进入实施，继续遵守“进入实施前不建空壳目录”的纪律。
+
+按本规划确定 `agent-ctxrun` Monorepo 根目录结构并分阶段落地各服务，严禁提前创建尚未进入实施的周边服务空壳目录或占位服务，避免未来搬迁改路径，也避免被空服务拖慢节奏：
 
 | 阶段 | 本阶段只落哪些真实目录 | 可判定出口与验收前提 |
 | --- | --- | --- |
