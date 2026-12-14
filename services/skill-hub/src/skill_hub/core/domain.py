@@ -11,6 +11,11 @@ from dataclasses import dataclass
 from typing import Literal
 
 Visibility = Literal["public", "protected", "private"]
+ToolStatus = Literal["active", "disabled"]
+ToolHttpMethod = Literal["GET", "POST", "PUT", "PATCH", "DELETE"]
+ToolParamBindingLocation = Literal["path", "query", "header", "body"]
+ToolSideEffect = Literal["read", "write"]
+ToolScope = Literal["all", "mine", "group", "usable"]
 GroupVisibility = Literal["listed", "private"]
 GroupRole = Literal["owner", "member"]
 DecisionStatus = Literal["approved", "rejected"]

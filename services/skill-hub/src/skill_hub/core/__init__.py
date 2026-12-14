@@ -9,6 +9,11 @@ from .categories import SKILL_CATEGORIES, category_label, normalize_category_id
 from .domain import (
     DEFAULT_CATEGORY_ID,
     SkillDomainError,
+    ToolHttpMethod,
+    ToolParamBindingLocation,
+    ToolScope,
+    ToolSideEffect,
+    ToolStatus,
     Visibility,
 )
 from .rules import (
@@ -20,19 +25,40 @@ from .rules import (
     validate_skill_slug,
     validate_user_id,
 )
+from .tool_rules import (
+    RESERVED_TOOL_NAMES,
+    ToolAccessDecision,
+    ValidatedToolSpec,
+    evaluate_tool_access,
+    mask_auth_kv,
+    merge_auth_kv,
+    validate_tool_definition,
+)
 
 __all__ = [
     "DEFAULT_CATEGORY_ID",
     "RECENT_DOWNLOAD_WINDOW_DAYS",
+    "RESERVED_TOOL_NAMES",
     "SKILL_CATEGORIES",
     "SkillDomainError",
+    "ToolAccessDecision",
+    "ToolHttpMethod",
+    "ToolParamBindingLocation",
+    "ToolScope",
+    "ToolSideEffect",
+    "ToolStatus",
+    "ValidatedToolSpec",
     "Visibility",
     "category_label",
     "compute_hot_score",
     "evaluate_skill_access",
+    "evaluate_tool_access",
+    "mask_auth_kv",
+    "merge_auth_kv",
     "normalize_category_id",
     "normalize_tags",
     "validate_semver",
     "validate_skill_slug",
+    "validate_tool_definition",
     "validate_user_id",
 ]
