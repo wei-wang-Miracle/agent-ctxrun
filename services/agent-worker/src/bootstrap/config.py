@@ -142,13 +142,15 @@ class SkillHubConfig(_StrictModel):
 
 
 class ExternalToolsConfig(_StrictModel):
-    """描述 C2 标准部署下的受控外部 HTTP 工具传输参数。"""
+    """描述 C2 标准部署下的受控外部 HTTP 工具与已注册 Tool 的网络传输与 SSRF 白名单参数。"""
 
     enabled: bool = False
     timeout_seconds: Annotated[float, Field(gt=0)] = 10.0
     max_transient_retries: Annotated[int, Field(ge=0, le=5)] = 2
     search_endpoint: str | None = None
     status_endpoint: str | None = None
+    allowed_hosts: list[str] = Field(default_factory=list)
+    allow_private_networks: bool = False
 
 
 class WorkerSettings(_StrictModel):

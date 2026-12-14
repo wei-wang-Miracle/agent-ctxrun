@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
-from typing import Protocol
+from typing import Any, Literal, Protocol
 
 from core.execution import ExecutionOutcome, ExecutionState, RequestReceipt
 
@@ -55,6 +55,8 @@ class ControlCommand:
     revoke_tools: tuple[str, ...] = ()
     file_inputs: tuple[dict[str, str], ...] = ()
     skill_version_overrides: tuple[tuple[str, str], ...] = ()
+    confirm_operation_id: str | None = None
+    confirm_decision: Literal["approve", "reject"] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,6 +106,8 @@ class ExecutionSnapshot:
     input_files: tuple[dict[str, str], ...] = ()
     verification_rule: str | None = None
     verification: dict | None = None
+    pending_confirmation: dict[str, Any] | None = None
+    confirmed_operations: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -347,8 +351,19 @@ class ExecutionRepositoryPort(Protocol):
         expected_intent_version: int,
         used_model_steps: int,
         reason: str,
+        pending_confirmation: dict[str, Any] | None = None,
     ) -> CommitOutcome:
-        """当缺少权限或锁定 Skill 不可用时，原子将运行中执行推入 `paused` 并记录阻断原因。"""
+        """当缺少权限、锁定 Skill 不可用或等待写操作确认时，原子将运行中执行推入 `paused` 并记录阻断原因。"""
+        ...
+
+    async def mark_confirmation_handled(
+        self,
+        *,
+        execution_id: str,
+        operation_id: str,
+        handled_status: str,
+    ) -> None:
+        """将已批准或已拒绝的写操作确认记录标记为已处理，避免恢复重放。"""
         ...
 
     async def resolve_dependencies(

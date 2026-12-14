@@ -30,6 +30,7 @@ from application.ports.model import ModelMessage, ModelRole
 from application.ports.external_tools import ExternalToolsPort
 from application.ports.object_store import ObjectStorePort
 from application.ports.skill_registry import LoadedSkillPackage, SkillRegistryPort
+from application.ports.tool_registry import RegisteredToolSpec, ToolRegistryPort, ToolUnavailableError
 from application.verification import (
     RULE,
     digest,
@@ -38,6 +39,10 @@ from application.verification import (
 from core.batching import CoverageRange, merge_coverage_ranges, split_complete_records
 from core.budget import BudgetUsage, StepBudgetPolicy, evaluate_step_budget_exit
 from core.capabilities import ExternalToolPermission, SkillBinding, check_external_tool_authorization
+from core.http_tool_safety import (
+    check_registered_tool_authorization,
+    parse_registered_tool_token,
+)
 from core.execution import (
     CheckEvidence,
     ExecutionOutcome,
@@ -132,6 +137,8 @@ class AgentExecutionRunner:
         *,
         skill_registry: SkillRegistryPort | None = None,
         external_tools: ExternalToolsPort | None = None,
+        tool_registry: ToolRegistryPort | None = None,
+        http_tool_executor: Any = None,
         model=None,
         intent_timeout_seconds: float = 15.0,
         drain_timeout_seconds: float | None = None,
@@ -146,6 +153,8 @@ class AgentExecutionRunner:
         self.store = store
         self.skill_registry = skill_registry
         self.external_tools = external_tools
+        self.tool_registry = tool_registry
+        self.http_tool_executor = http_tool_executor
         self.model = model or getattr(graph, "model", None)
         self.intent_timeout_seconds = intent_timeout_seconds
         self.drain_timeout_seconds = drain_timeout_seconds
@@ -603,6 +612,175 @@ class AgentExecutionRunner:
                             messages = channels["messages"]
                     resume = (messages, archive)
 
+                # 处理已消费但尚未执行的写操作确认（批准前必须实时二次复核；拒绝则零请求注入回执）
+                confirmed_ops = getattr(execution, "confirmed_operations", {}) or {}
+                unhandled_confirmations = [
+                    (op_id, dict(entry))
+                    for op_id, entry in confirmed_ops.items()
+                    if not entry.get("handled", False)
+                ]
+                if unhandled_confirmations:
+                    injected_msgs: list[dict[str, Any]] = []
+                    for op_id, entry in unhandled_confirmations:
+                        decision = entry.get("decision")
+                        tool_id = str(entry.get("tool_id") or "")
+                        tool_name = str(entry.get("tool_name") or tool_id)
+                        if decision == "approved":
+                            if self.tool_registry is None or self.http_tool_executor is None:
+                                await self.repository.pause_execution(
+                                    execution_id=execution.execution_id,
+                                    expected_epoch=execution.epoch,
+                                    expected_intent_version=execution.intent_version,
+                                    used_model_steps=execution.used_model_steps,
+                                    reason="当前 Worker 未配置 Tool Registry 或 HTTP 执行器",
+                                )
+                                return
+                            active_tokens = frozenset(getattr(execution, "authorized_tools", ()))
+                            try:
+                                latest_spec = await self.tool_registry.load_runtime_tool(
+                                    user_id=execution.user_id,
+                                    tool_id=tool_id,
+                                )
+                                auth_decision = check_registered_tool_authorization(
+                                    tool_id,
+                                    active_tokens,
+                                    is_tool_active=(latest_spec.status == "active"),
+                                    has_registry_access=True,
+                                )
+                            except ToolUnavailableError as exc:
+                                auth_decision = check_registered_tool_authorization(
+                                    tool_id,
+                                    active_tokens,
+                                    is_tool_active=False,
+                                    has_registry_access=False,
+                                )
+                                if exc.status_code == 410:
+                                    auth_decision = check_registered_tool_authorization(
+                                        tool_id,
+                                        active_tokens,
+                                        is_tool_active=False,
+                                        has_registry_access=True,
+                                    )
+                            if not auth_decision.is_allowed:
+                                await self.repository.pause_execution(
+                                    execution_id=execution.execution_id,
+                                    expected_epoch=execution.epoch,
+                                    expected_intent_version=execution.intent_version,
+                                    used_model_steps=execution.used_model_steps,
+                                    reason=auth_decision.reason or f"二次复核未通过：{tool_id}",
+                                )
+                                return
+                            if hasattr(self.repository, "mark_confirmation_handled"):
+                                await self.repository.mark_confirmation_handled(
+                                    execution_id=execution.execution_id,
+                                    operation_id=op_id,
+                                    handled_status="executed",
+                                )
+                            exec_res = await self.http_tool_executor.execute(
+                                latest_spec,
+                                dict(entry.get("arguments") or {}),
+                                operation_id=op_id,
+                            )
+                            body_text = exec_res.payload or exec_res.error_message
+                            if len(body_text) > 12000:
+                                body_text = (
+                                    body_text[:4800]
+                                    + f"\n...（响应共 {len(body_text)} 字符，已截断中间内容）...\n"
+                                    + body_text[-4800:]
+                                )
+                            status_tag = "成功" if exec_res.ok else f"失败（{exec_res.error_kind.value if exec_res.error_kind else 'error'}）"
+                            injected_msgs.append(
+                                {
+                                    "role": "user",
+                                    "content": f"[已批准并执行写操作 {tool_name}（operation_id={op_id}，结果={status_tag}）]\n{body_text}",
+                                    "tool_calls": [],
+                                    "tool_call_id": None,
+                                    "name": None,
+                                }
+                            )
+                        else:
+                            if hasattr(self.repository, "mark_confirmation_handled"):
+                                await self.repository.mark_confirmation_handled(
+                                    execution_id=execution.execution_id,
+                                    operation_id=op_id,
+                                    handled_status="rejected",
+                                )
+                            injected_msgs.append(
+                                {
+                                    "role": "user",
+                                    "content": f"[用户已拒绝写操作 {tool_name}（operation_id={op_id}），请不要重试该操作，直接向用户说明已取消。]",
+                                    "tool_calls": [],
+                                    "tool_call_id": None,
+                                    "name": None,
+                                }
+                            )
+                    if injected_msgs:
+                        base_msgs, base_arch = resume if resume is not None else ([], b"")
+                        resume = (list(base_msgs) + injected_msgs, base_arch)
+
+                # 动态装配已授权的已注册 HTTP Tool
+                registered_tools: list[RegisteredToolSpec] = []
+                if self.tool_registry is not None:
+                    seen_tool_ids: set[str] = set()
+                    for tok in getattr(execution, "authorized_tools", ()):
+                        tid = parse_registered_tool_token(tok)
+                        if not tid or tid in seen_tool_ids:
+                            continue
+                        seen_tool_ids.add(tid)
+                        try:
+                            spec = await self.tool_registry.load_runtime_tool(
+                                user_id=execution.user_id,
+                                tool_id=tid,
+                            )
+                            if spec.status == "active":
+                                registered_tools.append(spec)
+                        except ToolUnavailableError:
+                            continue
+
+                async def authorize_registered_tool(
+                    tool_id: str,
+                ) -> tuple[bool, RegisteredToolSpec | None, str]:
+                    """派发已注册 Tool 前实时核对会话授权与 Skill Hub 最新状态。"""
+                    if self.tool_registry is None:
+                        return False, None, "当前 Worker 未配置 Tool Registry"
+                    latest = await self.repository.get_execution_for_worker(execution.execution_id)
+                    if latest is None:
+                        return False, None, "执行不存在"
+                    active_tokens = frozenset(latest.authorized_tools)
+                    try:
+                        spec = await self.tool_registry.load_runtime_tool(
+                            user_id=latest.user_id,
+                            tool_id=tool_id,
+                        )
+                    except ToolUnavailableError as exc:
+                        if exc.status_code == 410:
+                            dec = check_registered_tool_authorization(
+                                tool_id, active_tokens, is_tool_active=False, has_registry_access=True
+                            )
+                        else:
+                            dec = check_registered_tool_authorization(
+                                tool_id, active_tokens, is_tool_active=False, has_registry_access=False
+                            )
+                        return False, None, dec.reason or str(exc)
+                    dec = check_registered_tool_authorization(
+                        tool_id,
+                        active_tokens,
+                        is_tool_active=(spec.status == "active"),
+                        has_registry_access=True,
+                    )
+                    return dec.is_allowed, (spec if dec.is_allowed else None), dec.reason
+
+                async def execute_registered_tool(
+                    spec: RegisteredToolSpec,
+                    arguments: dict[str, Any],
+                    action_id: str,
+                ):
+                    return await self.http_tool_executor.execute(
+                        spec,
+                        arguments,
+                        operation_id=action_id,
+                    )
+
                 async def authorize_external_tool(permission: ExternalToolPermission) -> bool:
                     """派发外部工具前在短事务实时读取最新授权状态，确保暂停期间撤权立刻生效。"""
                     latest = await self.repository.get_execution_for_worker(execution.execution_id)
@@ -663,6 +841,11 @@ class AgentExecutionRunner:
                 if self.external_tools is not None:
                     invoke_kwargs["external_tools"] = self.external_tools
                     invoke_kwargs["authorize_external_tool"] = authorize_external_tool
+                if registered_tools:
+                    invoke_kwargs["registered_tools"] = tuple(registered_tools)
+                    invoke_kwargs["authorize_registered_tool"] = authorize_registered_tool
+                    if self.http_tool_executor is not None:
+                        invoke_kwargs["execute_registered_tool"] = execute_registered_tool
 
                 result = await self.graph.invoke(
                     effective_execution, effective_inputs, plan, record_dispatch, begin_tool, finish_tool,
@@ -689,6 +872,7 @@ class AgentExecutionRunner:
                         expected_intent_version=execution.intent_version,
                         used_model_steps=used,
                         reason=result.paused_reason,
+                        pending_confirmation=getattr(result, "pending_confirmation", None),
                     )
                     return
                 if result.candidate is not None or result.delivered_artifacts or (result.final_answer and effective_inputs and self.store is not None):

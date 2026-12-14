@@ -6,13 +6,15 @@
 
 from __future__ import annotations
 from contextlib import asynccontextmanager
-from typing import AsyncIterator
+from typing import Any, AsyncIterator, Literal
+from uuid import uuid4
 
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from application.control import ExecutionControl
 from application.ports.execution_repository import ControlAction, ControlCommand, ControlReceipt
+from application.ports.tool_registry import ToolUnavailableError
 from application.ports.trigger import ExecutionTriggerPort
 from core.execution import ExecutionTerminalError, RequestConflictError
 
@@ -73,12 +75,18 @@ class ControlBody(BaseModel):
     revoke_tools: list[str] = Field(default_factory=list, max_length=16)
     file_ids: list[str] = Field(default_factory=list, max_length=8)
     skill_version_overrides: dict[str, str] = Field(default_factory=dict)
+    confirm_operation_id: str | None = Field(default=None, min_length=1, max_length=64, pattern=r"\S")
+    confirm_decision: Literal["approve", "reject"] | None = None
 
     @model_validator(mode="after")
     def validate_action_text(self):
-        """校验 `supplement`/`correct` 必须带文本且其余动作不得携带文本。"""
+        """校验 `supplement`/`correct` 必须带文本，且写确认字段须成对提供。"""
         if self.action.requires_text != (self.text is not None):
             raise ValueError("补充和纠偏必须提供 text，其他控制指令无需文本")
+        if (self.confirm_operation_id is None) != (self.confirm_decision is None):
+            raise ValueError("confirm_operation_id 与 confirm_decision 必须成对提供")
+        if self.confirm_operation_id is not None and self.action != ControlAction.RESUME:
+            raise ValueError("提交写操作确认决定时 action 必须为 resume")
         return self
 
 
@@ -106,6 +114,15 @@ class ExecutionResponse(BaseModel):
     coordination_phase: str = "none"
     completion_scope: str = "goal_delivery"
     superseded_by_execution_id: str | None = None
+    pending_confirmation: dict[str, Any] | None = None
+
+
+class ToolTestRunBody(BaseModel):
+    """在线试调已注册 HTTP Tool 的请求体 DTO。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    arguments: dict[str, Any] = Field(default_factory=dict)
 
 
 def create_app(control: ExecutionControl, *, trigger: ExecutionTriggerPort) -> FastAPI:
@@ -218,6 +235,7 @@ def create_app(control: ExecutionControl, *, trigger: ExecutionTriggerPort) -> F
             coordination_phase=execution.coordination_phase,
             completion_scope=execution.completion_scope,
             superseded_by_execution_id=execution.superseded_by_execution_id,
+            pending_confirmation=execution.pending_confirmation,
         )
 
     @app.post("/v1/executions/{execution_id}/controls", status_code=202)
@@ -246,6 +264,8 @@ def create_app(control: ExecutionControl, *, trigger: ExecutionTriggerPort) -> F
                     revoke_tools=tuple(body.revoke_tools),
                     file_inputs=file_inputs,
                     skill_version_overrides=tuple(body.skill_version_overrides.items()),
+                    confirm_operation_id=body.confirm_operation_id,
+                    confirm_decision=body.confirm_decision,
                 )
             )
         except (ExecutionTerminalError, RequestConflictError) as error:
@@ -265,5 +285,41 @@ def create_app(control: ExecutionControl, *, trigger: ExecutionTriggerPort) -> F
         if receipt is None:
             raise HTTPException(404, "控制指令不存在")
         return receipt
+
+    @app.post("/v1/tools/{tool_id}/test-run")
+    async def test_run_registered_tool(
+        tool_id: str,
+        body: ToolTestRunBody,
+        x_user_id: str = Header(alias="X-User-ID", min_length=1),
+    ) -> dict[str, Any]:
+        """按用户身份实时校验已注册 Tool 权限并走统一 SSRF 执行器完成在线试调（返回严格脱敏）。"""
+        user_id = _require_user_id(x_user_id)
+        tool_registry = getattr(app.state, "tool_registry", None)
+        http_tool_executor = getattr(app.state, "http_tool_executor", None)
+        if tool_registry is None or http_tool_executor is None:
+            raise HTTPException(status_code=503, detail="当前 Worker 未配置 Tool Registry")
+        try:
+            spec = await tool_registry.load_runtime_tool(user_id=user_id, tool_id=tool_id)
+        except ToolUnavailableError as exc:
+            status = exc.status_code if exc.status_code in (403, 404, 410) else 403
+            raise HTTPException(status_code=status, detail=str(exc)) from exc
+
+        res = await http_tool_executor.execute(
+            spec,
+            body.arguments,
+            operation_id=f"test_{uuid4().hex}",
+        )
+        return {
+            "tool_id": spec.tool_id,
+            "ok": res.ok,
+            "status_code": res.status_code,
+            "elapsed_ms": res.elapsed_ms,
+            "preview_url": res.preview_url,
+            "payload": res.payload,
+            "raw_bytes_len": res.raw_bytes_len,
+            "truncated": res.truncated,
+            "error_kind": res.error_kind.value if res.error_kind else None,
+            "error_message": res.error_message,
+        }
 
     return app

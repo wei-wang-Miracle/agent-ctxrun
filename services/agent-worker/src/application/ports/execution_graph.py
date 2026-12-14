@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any, Protocol
 
 from application.ports.execution_repository import ExecutionSnapshot
 from application.ports.external_tools import ExternalToolsPort
@@ -40,6 +40,7 @@ class ExecutionGraphResult:
     workspace_overflow: bool = False
     stage_artifacts: tuple[dict, ...] = ()
     delivered_artifacts: tuple[dict, ...] = ()
+    pending_confirmation: dict[str, Any] | None = None
 
 
 class ExecutionGraphPort(Protocol):

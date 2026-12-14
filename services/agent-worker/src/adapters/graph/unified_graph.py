@@ -39,9 +39,11 @@ from application.ports.model import (
     ToolDefinition,
 )
 from application.ports.skill_registry import LoadedSkillPackage
+from application.ports.tool_registry import RegisteredToolSpec
 from application.verification import FileTaskPlan
 from core.budget import BudgetUsage, StepBudgetPolicy, check_step_dispatch_budget
 from core.capabilities import ExternalToolPermission, wrap_untrusted_external_text
+from core.http_tool_safety import InvalidToolRequestError, render_safe_http_request
 from core.context_budget import (
     DEFAULT_TOOL_OUTPUT_CHAR_LIMIT,
     ContextItem,
@@ -326,6 +328,9 @@ class UnifiedExecutionGraph:
         persist_artifacts: bool = True,
         check_interrupt: Callable[[], Awaitable[str | None]] | None = None,
         on_keep_running_snapshot: Callable[[tuple[dict, ...], bytes | None, tuple[dict, ...], bool], Awaitable[None]] | None = None,
+        registered_tools: Sequence[RegisteredToolSpec] = (),
+        authorize_registered_tool: Callable[[str], Awaitable[tuple[bool, RegisteredToolSpec | None, str]]] | None = None,
+        execute_registered_tool: Callable[[RegisteredToolSpec, dict, str], Awaitable[object]] | None = None,
     ) -> ExecutionGraphResult:
         """
         功能：按统一执行循环推进任务并返回文本答复、可选交付字节、步数与暂停原因。
@@ -336,6 +341,7 @@ class UnifiedExecutionGraph:
         candidate_content_type: str | None = None
         final_answer: str | None = None
         paused_reason: str | None = None
+        pending_confirmation: dict | None = None
         handover_messages: tuple[dict, ...] = ()
         handover_archive: bytes | None = None
         handover_overflow = False
@@ -353,6 +359,29 @@ class UnifiedExecutionGraph:
 
         sandbox_tools = TOOLS if self.session is not None else ()
         active_tools = sandbox_tools + (EXTERNAL_TOOLS if external_tools is not None else ())
+        registered_tool_map: dict[str, RegisteredToolSpec] = {}
+        if registered_tools:
+            used_names = {t.name for t in active_tools}
+            extra_defs: list[ToolDefinition] = []
+            for spec in registered_tools:
+                exposed_name = spec.name
+                if exposed_name in used_names:
+                    exposed_name = f"{spec.name}__{spec.tool_id[-6:]}"
+                while exposed_name in used_names:
+                    exposed_name = f"{exposed_name}_x"
+                used_names.add(exposed_name)
+                registered_tool_map[exposed_name] = spec
+                desc = f"{spec.display_name}：{spec.description}".strip("：")
+                if spec.side_effect == "write":
+                    desc = f"{desc}（写操作，需人工确认）"
+                extra_defs.append(
+                    ToolDefinition(
+                        name=exposed_name,
+                        description=desc,
+                        parameters_schema=spec.input_schema or {"type": "object", "properties": {}},
+                    )
+                )
+            active_tools = active_tools + tuple(extra_defs)
 
         class _LazySandbox:
             """按需延迟启动沙箱控制器：首次触及沙箱工具或文件写/查时才拉起容器并在执行内复用。"""
@@ -516,7 +545,7 @@ class UnifiedExecutionGraph:
 
                 async def step(state):
                     """消费一次模型预算，整批校验并执行工具，再按任务模式检查收尾条件。"""
-                    nonlocal used, verified_candidate, candidate_filename, candidate_content_type, final_answer, paused_reason, failure
+                    nonlocal used, verified_candidate, candidate_filename, candidate_content_type, final_answer, paused_reason, pending_confirmation, failure
                     nonlocal handover_messages, handover_archive, handover_artifacts, handover_overflow, handover_requested
                     nonlocal delivered_artifacts, declared_artifacts
                     messages = _decode_messages(state["messages"])
@@ -675,6 +704,81 @@ class UnifiedExecutionGraph:
                                     if ext_payload and "[不可信外部数据开始" not in ext_payload:
                                         ext_payload = wrap_untrusted_external_text(c.tool_name, ext_payload)
                                     raw_tool_text = f"{0 if ext_res.ok else 1}: {ext_payload}"
+                            elif c.tool_name in registered_tool_map:
+                                reg_spec = registered_tool_map[c.tool_name]
+                                if authorize_registered_tool is not None:
+                                    is_allowed, latest_spec, deny_reason = await authorize_registered_tool(reg_spec.tool_id)
+                                else:
+                                    is_allowed, latest_spec, deny_reason = (
+                                        (f"tool:{reg_spec.tool_id}" in getattr(execution, "authorized_tools", ())),
+                                        reg_spec,
+                                        f"缺少注册工具权限：{reg_spec.tool_id}",
+                                    )
+                                if not is_allowed or latest_spec is None:
+                                    paused_reason = deny_reason or f"缺少注册工具权限：{reg_spec.tool_id}"
+                                    _pad_unanswered_tool_calls(
+                                        messages,
+                                        calls,
+                                        idx,
+                                        f"1: 执行已暂停，{paused_reason}",
+                                    )
+                                    return await next_step(messages, True, force_persist=True)
+                                if latest_spec.require_confirmation:
+                                    try:
+                                        preview_req = render_safe_http_request(
+                                            method=latest_spec.http_method,
+                                            url_template=latest_spec.url_template,
+                                            param_bindings=latest_spec.param_bindings,
+                                            arguments=dict(c.arguments),
+                                            static_headers=latest_spec.static_headers,
+                                            auth_headers=latest_spec.auth_headers,
+                                            auth_query=latest_spec.auth_query,
+                                        )
+                                    except InvalidToolRequestError as req_err:
+                                        raw_tool_text = f"1: 参数校验失败（{req_err}），请修正参数后重试。"
+                                    else:
+                                        op_id = f"op_{uuid4().hex}"
+                                        pending_confirmation = {
+                                            "operation_id": op_id,
+                                            "tool_id": latest_spec.tool_id,
+                                            "tool_name": c.tool_name,
+                                            "display_name": latest_spec.display_name,
+                                            "method": preview_req.method,
+                                            "preview_url": preview_req.preview_url,
+                                            "arguments": dict(c.arguments),
+                                            "side_effect": latest_spec.side_effect,
+                                            "call_id": c.call_id,
+                                            "summary": f"{preview_req.method} {preview_req.preview_url}",
+                                        }
+                                        paused_reason = f"等待确认写操作：{latest_spec.display_name}（{preview_req.method} {preview_req.preview_url}）"
+                                        _pad_unanswered_tool_calls(
+                                            messages,
+                                            calls,
+                                            idx,
+                                            "1: 等待用户人工确认写操作（paused）",
+                                        )
+                                        return await next_step(messages, True, force_persist=True)
+                                elif execute_registered_tool is None:
+                                    raw_tool_text = "1: 当前 Worker 未启用 HTTP Tool 执行器。"
+                                else:
+                                    if not await begin_tool(action_id, c.tool_name):
+                                        _pad_unanswered_tool_calls(
+                                            messages,
+                                            calls,
+                                            idx,
+                                            "1: 工具调用因并发抢占或控制指令终止",
+                                        )
+                                        return await next_step(messages, True, force_persist=True)
+                                    reg_res = await execute_registered_tool(latest_spec, dict(c.arguments), action_id)
+                                    await finish_tool(action_id, 0 if getattr(reg_res, "ok", False) else 1)
+                                    if getattr(reg_res, "ok", False):
+                                        raw_tool_text = f"0: {getattr(reg_res, 'payload', '')}"
+                                    else:
+                                        err_msg = getattr(reg_res, "error_message", "") or "调用失败"
+                                        err_payload = getattr(reg_res, "payload", "") or ""
+                                        err_kind = getattr(reg_res, "error_kind", None)
+                                        prefix = f"[{err_kind.value}] " if err_kind is not None else ""
+                                        raw_tool_text = f"1: {prefix}{err_msg}\n{err_payload}".strip()
                             elif c.tool_name == "publish_artifacts":
                                 if not await begin_tool(action_id, c.tool_name):
                                     _pad_unanswered_tool_calls(
@@ -1035,6 +1139,7 @@ class UnifiedExecutionGraph:
             candidate_filename=candidate_filename,
             candidate_content_type=candidate_content_type,
             paused_reason=paused_reason,
+            pending_confirmation=pending_confirmation,
             handover_requested=handover_requested,
             handover_messages=handover_messages,
             workspace_archive=handover_archive,
