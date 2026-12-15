@@ -1618,7 +1618,7 @@ class SqlAlchemyExecutionRepository:
                     file_inputs=command.file_inputs,
                     skill_overrides=command.skill_version_overrides,
                 )
-                if command.action.requires_text or command.grant_tools or command.file_inputs or command.skill_version_overrides:
+                if command.action == ControlAction.RESUME or command.action.requires_text or command.grant_tools or command.file_inputs or command.skill_version_overrides:
                     execution.pause_reason = None
                 if command.action.requires_text or command.action == ControlAction.CANCEL or command.skill_version_overrides:
                     self._clear_file_recovery(session, command.execution_id)
@@ -1696,7 +1696,7 @@ class SqlAlchemyExecutionRepository:
                 file_inputs=tuple(receipt.file_inputs_json or ()),
                 skill_overrides=tuple((item["skill_id"], item["version"]) for item in (receipt.skill_overrides_json or ())),
             )
-            if action.requires_text or receipt.grant_tools_json or receipt.file_inputs_json or receipt.skill_overrides_json:
+            if action == ControlAction.RESUME or action.requires_text or receipt.grant_tools_json or receipt.file_inputs_json or receipt.skill_overrides_json:
                 execution.pause_reason = None
             if action.requires_text or action == ControlAction.CANCEL or receipt.skill_overrides_json:
                 self._clear_file_recovery(session, execution_id)

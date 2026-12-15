@@ -336,11 +336,11 @@ def test_p2_1_standard_cli_composition_enables_external_tools(tmp_path: Path) ->
         external_tools=ExternalToolsConfig(enabled=True, timeout_seconds=5.0),
     )
 
-    observed_tool_names: set[str] = set()
+    observed_tool_batches: list[set[str]] = []
 
     class InspectToolsModel:
         async def generate(self, messages, tools, max_output_tokens):
-            observed_tool_names.update(t.name for t in tools)
+            observed_tool_batches.append({t.name for t in tools})
             return ModelTurnResult(finish_reason=ModelFinishReason.STOP, content="ok")
 
     app = create_application(settings, model_adapter=InspectToolsModel())
@@ -353,7 +353,23 @@ def test_p2_1_standard_cli_composition_enables_external_tools(tmp_path: Path) ->
             if client.get(f"/v1/executions/{eid}", headers={"X-User-ID": "alice"}).json()["state"] == "ended":
                 break
             time.sleep(0.02)
-    assert {"web_search", "web_read", "file_download", "api_request"} <= observed_tool_names
+
+        r2 = client.post(
+            "/v1/executions",
+            headers={"X-User-ID": "alice"},
+            json={"request_id": "p2-1-auth", "goal": "直答", "authorized_tools": ["web_read"]},
+        )
+        assert r2.status_code == 202
+        eid2 = r2.json()["execution_id"]
+        for _ in range(30):
+            if client.get(f"/v1/executions/{eid2}", headers={"X-User-ID": "alice"}).json()["state"] == "ended":
+                break
+            time.sleep(0.02)
+    # 内部沙箱工具受 config 授权；外置工具严格遵循入参授权（未传时不暴露，传入时仅暴露授权项）
+    assert {"bash", "read", "write", "ls", "glob", "grep", "str_replace"} <= observed_tool_batches[0]
+    assert {"web_search", "web_read", "file_download", "api_request"}.isdisjoint(observed_tool_batches[0])
+    assert "web_read" in observed_tool_batches[1]
+    assert {"web_search", "file_download", "api_request"}.isdisjoint(observed_tool_batches[1])
 
 
 def test_p2_2_skill_hub_transient_failure_pauses_instead_of_failing(tmp_path: Path) -> None:
@@ -650,17 +666,20 @@ def test_unified_loop_works_without_files_config_for_skills_and_external_tools(t
         assert body["outcome"] == "complete"
         assert "22C" in (body["final_answer"] or "")
         assert ext_calls == ["web_read"]
-        # 启用 Skill 注册表即使未配 files，也必须默认开放完整沙箱工具与外部工具
+        # 启用 Skill 注册表即使未配 files，也必须默认开放完整沙箱工具与已入参授权的外部工具
         assert {"bash", "read", "write", "ls", "glob", "grep", "str_replace"} <= seen_tools[0]
-        assert {"web_search", "web_read", "file_download", "api_request"} <= seen_tools[0]
+        assert "web_read" in seen_tools[0]
+        assert {"web_search", "file_download", "api_request"}.isdisjoint(seen_tools[0])
 
-    # 若既未配 files，也无 skill_hub，且未显式开启 sandbox（或 sandbox=None）：仅暴露外部工具
+    # 若既未配 files，也无 skill_hub，且未显式开启 sandbox（或 sandbox=None）：外置工具仅按入参授权暴露与提示
     settings_no_sandbox = settings.model_copy(update={"sandbox": None})
     seen_tools_no_sandbox: list[set[str]] = []
+    seen_prompts_no_sandbox: list[str] = []
 
     class DirectExtModel:
         async def generate(self, messages, tools, max_output_tokens):
             seen_tools_no_sandbox.append({t.name for t in tools})
+            seen_prompts_no_sandbox.append(messages[-1].content)
             return ModelTurnResult(finish_reason=ModelFinishReason.STOP, content="ok")
 
     app2 = create_application(
@@ -678,7 +697,23 @@ def test_unified_loop_works_without_files_config_for_skills_and_external_tools(t
             if client2.get(f"/v1/executions/{eid2}", headers={"X-User-ID": "alice"}).json()["state"] == "ended":
                 break
             time.sleep(0.02)
-        assert seen_tools_no_sandbox[0] == {"web_search", "web_read", "file_download", "api_request"}
+        assert seen_tools_no_sandbox[0] == set()
+        assert "web_read" not in seen_prompts_no_sandbox[0]
+
+        r3 = client2.post(
+            "/v1/executions",
+            headers={"X-User-ID": "alice"},
+            json={"request_id": "pure-ext-auth", "goal": "直答", "authorized_tools": ["web_search", "web_read"]},
+        )
+        assert r3.status_code == 202
+        eid3 = r3.json()["execution_id"]
+        for _ in range(40):
+            if client2.get(f"/v1/executions/{eid3}", headers={"X-User-ID": "alice"}).json()["state"] == "ended":
+                break
+            time.sleep(0.02)
+        assert seen_tools_no_sandbox[1] == {"web_search", "web_read"}
+        assert "web_read" in seen_prompts_no_sandbox[1]
+        assert "file_download" not in seen_prompts_no_sandbox[1]
 
 
 def test_full_skill_execution_without_files_or_minio_in_real_docker_sandbox(tmp_path: Path) -> None:
@@ -860,33 +895,47 @@ def test_last_step_budget_and_mid_batch_pause_preserve_workspace_and_tool_pairs(
         assert cp1 is not None and any(m.get("tool_call_id") == "b1" for m in cp1["checkpoint"]["channel_values"]["messages"])
         assert snap1.state is ExecutionState.ENDED and snap1.outcome is ExecutionOutcome.INCOMPLETE
 
-        # 2. 同批 write + 未授权 web_read -> paused 时保留 mid.txt 工作区并补齐 m2 工具消息；授权恢复成功
+        # 2. 同批 write + 批内被撤权的 web_read -> 不阻断暂停，保留 mid.txt 并向模型回传 m2 受限报错，下一轮直接收口完成
+        ext_calls: list[str] = []
+
+        class TrackingStubExtTools:
+            async def invoke(self, request: ExternalToolRequest) -> ExternalToolResult:
+                ext_calls.append(request.tool_name)
+                return ExternalToolResult(ok=True, payload="external ok")
+
         r2 = AgentExecutionRunner(
             repo,
             UnifiedExecutionGraph(LocalSandbox, MidBatchPauseModel(), 100),
             store=store,
-            external_tools=StubExtTools(),
+            external_tools=TrackingStubExtTools(),
         )
         ctrl = ExecutionControl(repo, type("_T", (), {"trigger": lambda *a: asyncio.sleep(0)})(), max_model_steps=4)
-        created = await ctrl.create(user_id="alice", request_id="rm", goal="写后再读网")
+        created = await ctrl.create(
+            user_id="alice",
+            request_id="rm",
+            goal="写后再读网",
+            authorized_tools=("web_read",),
+        )
         eid = created.execution.execution_id
+
+        orig_get_worker = repo.get_execution_for_worker
+
+        async def revoked_on_dispatch(exec_id: str):
+            row = await orig_get_worker(exec_id)
+            if row is not None and exec_id == eid:
+                from dataclasses import replace
+                # 模拟 m2 派发时刻权限已被撤回
+                return replace(row, authorized_tools=())
+            return row
+
+        repo.get_execution_for_worker = revoked_on_dispatch  # type: ignore[method-assign]
         c2 = await repo.claim_execution(eid, "w1", 45)
         await r2.run(c2, ())
         await repo.release_execution(eid, "w1", c2.epoch)
-        paused = await repo.get_execution(eid, "alice")
-        rec2 = await repo.get_file_recovery(c2)
-        assert paused.state is ExecutionState.PAUSED
-        assert rec2 is not None and "workspace" in rec2
-        assert b"kept" in store.objects[rec2["workspace"]["key"]]
-
-        await ctrl.accept_control(
-            ControlCommand(eid, "alice", "grant-resume", ControlAction.RESUME, grant_tools=("web_read",))
-        )
-        c3 = await repo.claim_execution(eid, "w1", 45)
-        await r2.run(c3, ())
-        await repo.release_execution(eid, "w1", c3.epoch)
         done = await repo.get_execution(eid, "alice")
+        assert done.state is ExecutionState.ENDED
         assert done.outcome is ExecutionOutcome.COMPLETE
+        assert ext_calls == []
 
     try:
         asyncio.run(scenario())

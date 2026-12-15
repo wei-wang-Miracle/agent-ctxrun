@@ -65,10 +65,11 @@ _MAX_ARTIFACT_BYTES = 64 * 1024 * 1024
 _DEFAULT_MAX_INPUT_CHARS = 120_000
 _CONTINUATION_CHUNK_NAME = "length_continuation_chunk"
 _STAGE_REPORT_GUIDANCE = (
-    "多步调用工具时，当你取得阶段性发现、判断某材料是否核心或是否符合要求、或决定调整查证方向，"
-    "请在发出工具调用的同时附带一句简短中文阶段汇报（说清「查到了什么 / 怎么判断 / 接下来做什么」，"
-    "例如「已找到关键制度《…》，现继续核对原文条款」或「当前结果未涵盖所需细则，改查另一知识库」）；"
-    "连续重复读取或琐碎中间操作无需汇报，也不要复述工具名和参数。"
+    "多步调用工具时，仅在取得阶段性发现、判断材料是否核心/有效或调整查证方向时，"
+    "在调用工具同时附带一句面向业务用户的简短中文阶段汇报（说清「查到了什么 / 怎么判断 / 下一步做什么」，"
+    "例如「已找到关键制度《…》，接着核对原文条款」或「当前结果未涵盖所需细则，改查另一知识库」）；"
+    "严禁出现工具名、参数、内部字段或技术标识（如 `file_id`、`kind=pdf`、`kind=md`、节点编号、URL 参数或内部路径），"
+    "应统一转为自然业务表达（如「PDF 原件」「原文链接」）；翻页核对链接或连续重复读取等琐碎过程无需汇报。"
 )
 _SCRIPT_SUFFIXES = {".py", ".sh", ".bash", ".zsh"}
 _SCRATCH_SUFFIXES = {".txt", ".log", ".tmp", ".bak", ".out"}
@@ -444,8 +445,14 @@ class UnifiedExecutionGraph:
             for rel_path, content in pkg.files.items():
                 skill_files[f"{pkg.binding.skill_id}/{rel_path}"] = content
 
+        authorized_external_names = frozenset(getattr(execution, "authorized_tools", ()) or ())
+        authorized_external_tools = (
+            tuple(t for t in EXTERNAL_TOOLS if t.name in authorized_external_names)
+            if external_tools is not None
+            else ()
+        )
         sandbox_tools = TOOLS if self.session is not None else ()
-        active_tools = sandbox_tools + (EXTERNAL_TOOLS if external_tools is not None else ())
+        active_tools = sandbox_tools + authorized_external_tools
         registered_tool_map: dict[str, RegisteredToolSpec] = {}
         if registered_tools:
             used_names = {t.name for t in active_tools}
@@ -852,23 +859,13 @@ class UnifiedExecutionGraph:
                                     else (perm.value in getattr(execution, "authorized_tools", ()))
                                 )
                                 if not has_perm:
-                                    paused_reason = f"缺少外部工具权限：{perm.value}"
-                                    await _emit_report(
-                                        step_index=current_step,
-                                        phase="paused",
-                                        status="paused",
-                                        title=paused_reason,
-                                        report_kind="milestone",
-                                        force=True,
+                                    tool_ok = False
+                                    tool_exit_code = 1
+                                    raw_tool_text = (
+                                        f"1: 外部工具 {c.tool_name} 未获授权或已被撤回，本次未执行；"
+                                        "请改用其他已授权工具，或直接基于已有信息完成回答并向用户说明受限点。"
                                     )
-                                    _pad_unanswered_tool_calls(
-                                        messages,
-                                        calls,
-                                        idx,
-                                        f"1: 执行已暂停，缺少外部工具权限：{perm.value}",
-                                    )
-                                    return await next_step(messages, True, force_persist=True)
-                                if not await begin_tool(action_id, c.tool_name):
+                                elif not await begin_tool(action_id, c.tool_name):
                                     _pad_unanswered_tool_calls(
                                         messages,
                                         calls,
@@ -876,59 +873,69 @@ class UnifiedExecutionGraph:
                                         "1: 工具调用因并发抢占或控制指令终止",
                                     )
                                     return await next_step(messages, True, force_persist=True)
-                                if not model_narrated:
-                                    await _emit_report(step_index=current_step, phase=tool_phase, title=fallback_title)
-                                await _emit(
-                                    step_index=current_step,
-                                    audience="trace",
-                                    event_type="tool_started",
-                                    phase=tool_phase,
-                                    status="running",
-                                    title=f"调用外部工具 · {c.tool_name}",
-                                    payload={
-                                        "action_id": action_id,
-                                        "tool_name": c.tool_name,
-                                        "display_name": c.tool_name,
-                                        "tool_kind": tool_kind,
-                                        "arguments": sanitized_args,
-                                    },
-                                )
-                                ext_res = await external_tools.invoke(
-                                    ExternalToolRequest(
-                                        tool_name=c.tool_name,
-                                        permission=perm,
-                                        arguments=dict(c.arguments),
-                                        operation_id=action_id,
-                                    )
-                                )
-                                tool_ok = bool(ext_res.ok)
-                                tool_exit_code = 0 if tool_ok else 1
-                                await finish_tool(action_id, tool_exit_code)
-                                if ext_res.ok and ext_res.file_bytes is not None:
-                                    if self.session is None:
-                                        raw_tool_text = (
-                                            "1: 当前 Worker 未启用沙箱与文件存储，无法落地保存二进制下载文件；"
-                                            "若只需文本内容请改用 web_read 或 api_request。"
-                                        )
-                                    else:
-                                        safe_name = posixpath.basename(
-                                            (ext_res.filename or c.arguments.get("filename") or "download.bin").replace("\\", "/")
-                                        ) or "download.bin"
-                                        sandbox = await lazy_sandbox.ensure()
-                                        await sandbox.run(
-                                            "/bin/bash",
-                                            "-c",
-                                            'mkdir -p /work && cat > "/work/$1"',
-                                            "write",
-                                            safe_name,
-                                            data=ext_res.file_bytes,
-                                        )
-                                        raw_tool_text = f"0: 已下载文件并保存到 /work/{safe_name}（{len(ext_res.file_bytes)} 字节）"
                                 else:
-                                    ext_payload = ext_res.payload or ""
-                                    if ext_payload and "[不可信外部数据开始" not in ext_payload:
-                                        ext_payload = wrap_untrusted_external_text(c.tool_name, ext_payload)
-                                    raw_tool_text = f"{0 if ext_res.ok else 1}: {ext_payload}"
+                                    if not model_narrated:
+                                        await _emit_report(step_index=current_step, phase=tool_phase, title=fallback_title)
+                                    await _emit(
+                                        step_index=current_step,
+                                        audience="trace",
+                                        event_type="tool_started",
+                                        phase=tool_phase,
+                                        status="running",
+                                        title=f"调用外部工具 · {c.tool_name}",
+                                        payload={
+                                            "action_id": action_id,
+                                            "tool_name": c.tool_name,
+                                            "display_name": c.tool_name,
+                                            "tool_kind": tool_kind,
+                                            "arguments": sanitized_args,
+                                        },
+                                    )
+                                    ext_res = await external_tools.invoke(
+                                        ExternalToolRequest(
+                                            tool_name=c.tool_name,
+                                            permission=perm,
+                                            arguments=dict(c.arguments),
+                                            operation_id=action_id,
+                                        )
+                                    )
+                                    tool_ok = bool(ext_res.ok)
+                                    tool_exit_code = 0 if tool_ok else 1
+                                    await finish_tool(action_id, tool_exit_code)
+                                    if ext_res.ok and ext_res.file_bytes is not None:
+                                        if self.session is None:
+                                            alt_names = [
+                                                name for name in ("web_read", "api_request")
+                                                if name in authorized_external_names
+                                            ]
+                                            alt_hint = (
+                                                f"若只需文本内容请改用 {' 或 '.join(alt_names)}。"
+                                                if alt_names
+                                                else "请改用其他已授权工具或直接向用户说明无法保存。"
+                                            )
+                                            raw_tool_text = (
+                                                "1: 当前 Worker 未启用沙箱与文件存储，无法落地保存二进制下载文件；"
+                                                + alt_hint
+                                            )
+                                        else:
+                                            safe_name = posixpath.basename(
+                                                (ext_res.filename or c.arguments.get("filename") or "download.bin").replace("\\", "/")
+                                            ) or "download.bin"
+                                            sandbox = await lazy_sandbox.ensure()
+                                            await sandbox.run(
+                                                "/bin/bash",
+                                                "-c",
+                                                'mkdir -p /work && cat > "/work/$1"',
+                                                "write",
+                                                safe_name,
+                                                data=ext_res.file_bytes,
+                                            )
+                                            raw_tool_text = f"0: 已下载文件并保存到 /work/{safe_name}（{len(ext_res.file_bytes)} 字节）"
+                                    else:
+                                        ext_payload = ext_res.payload or ""
+                                        if ext_payload and "[不可信外部数据开始" not in ext_payload:
+                                            ext_payload = wrap_untrusted_external_text(c.tool_name, ext_payload)
+                                        raw_tool_text = f"{0 if ext_res.ok else 1}: {ext_payload}"
                             elif c.tool_name in registered_tool_map:
                                 tool_kind = "registered_http"
                                 reg_spec = registered_tool_map[c.tool_name]
@@ -1472,9 +1479,9 @@ class UnifiedExecutionGraph:
                     )
                 else:
                     ext_hint = (
-                        "如需查询外部信息或调用外部接口，可按需调用已配置外部工具"
-                        "（`web_search`、`web_read`、`file_download`、`api_request`）。"
-                        if external_tools is not None
+                        "如需查询外部信息或调用外部接口，可按需调用已授权外部工具"
+                        f"（{'、'.join(f'`{t.name}`' for t in authorized_external_tools)}）。"
+                        if authorized_external_tools
                         else ""
                     )
                     prompt = (

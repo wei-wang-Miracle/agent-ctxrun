@@ -351,40 +351,65 @@ def test_a8_inflight_tool_finishes_within_drain_without_unknown(tmp_path) -> Non
     asyncio.run(scenario())
 
 
-def test_a10_cancel_coordinating_execution_releases_barrier_and_p1_missing_perm_short_circuit(tmp_path) -> None:
-    """A10 & P1-3：协调期取消自动解障；缺外部工具权限暂停后发继续零模型步数保持 paused。"""
+def test_a10_cancel_coordinating_execution_releases_barrier_and_p1_skill_short_circuit(tmp_path) -> None:
+    """A10 & P1-3：协调期取消自动解障；锁定 Skill 下线暂停后发继续零步数保持 paused；历史缺外部工具权限暂停可恢复不死锁。"""
     async def scenario() -> None:
         model_calls = 0
 
-        class BlockingIntentModel:
+        class ResumableIntentModel:
             async def generate(self, messages, tools=(), max_output_tokens=None):
                 nonlocal model_calls
+                if messages and "分类为对关联前序执行的处理动作" in (messages[-1].content or ""):
+                    await asyncio.Future()
                 model_calls += 1
-                await asyncio.Future()
+                # 仅在恢复旧外部工具缺权执行时被调用，确认无 web_search 也能收口
+                assert "web_search" not in {t.name for t in tools}
+                return ModelTurnResult("已根据已有信息直接回答", ModelFinishReason.STOP, output_tokens=6)
 
-        repository, trigger, app = _build_worker(tmp_path, BlockingIntentModel(), store=MemoryStore(), drain_timeout=0.5)
+        repository, trigger, app = _build_worker(tmp_path, ResumableIntentModel(), store=MemoryStore(), drain_timeout=0.5)
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test", headers={"X-User-ID": "alice"}) as client:
-            # 构造一个因缺少外部工具权限暂停的前序 E1
+            # 构造一个因锁定 Skill 下线暂停的前序 E1
             await repository.create_execution(
                 __import__("application.ports.execution_repository", fromlist=["CreateExecutionCommand"]).CreateExecutionCommand(
-                    "e_perm", "alice", "req-perm", "d1", "查天气", 5,
+                    "e_skill", "alice", "req-skill", "d1", "查天气", 5,
                 )
             )
-            leased = await repository.claim_execution("e_perm", "w1", 45)
+            leased = await repository.claim_execution("e_skill", "w1", 45)
             await repository.pause_execution(
-                execution_id="e_perm", expected_epoch=leased.epoch, expected_intent_version=leased.intent_version,
-                used_model_steps=1, reason="缺少外部工具权限：web_search",
+                execution_id="e_skill", expected_epoch=leased.epoch, expected_intent_version=leased.intent_version,
+                used_model_steps=1, reason="已锁定的 Skill `s1@1.0.0` 已下线或被撤权，请恢复授权或显式指定切换版本",
             )
-            # P1-3: 发「继续」且未授权 web_search -> 零步数保持 e_perm 为 paused
-            cont = await client.post("/v1/executions", json={"request_id": "req-cont", "goal": "继续", "context_execution_ids": ["e_perm"]})
+            # P1-3: 发「继续」且未解决 Skill 阻塞 -> 零步数保持 e_skill 为 paused
+            cont = await client.post("/v1/executions", json={"request_id": "req-cont", "goal": "继续", "context_execution_ids": ["e_skill"]})
             await asyncio.wait_for(trigger.wait_for_idle(), timeout=2)
             cont_data = (await client.get(f"/v1/executions/{cont.json()['execution_id']}")).json()
             assert cont_data["outcome"] == "complete"
             assert cont_data["completion_scope"] == "control_action"
             assert cont_data["progress"]["used_model_steps"] == 0
-            assert "web_search" in (cont_data["final_answer"] or "")
-            assert (await client.get("/v1/executions/e_perm")).json()["state"] == "paused"
+            assert "s1@1.0.0" in (cont_data["final_answer"] or "")
+            assert (await client.get("/v1/executions/e_skill")).json()["state"] == "paused"
             assert model_calls == 0
+
+            # 历史因“缺少外部工具权限：web_search”暂停的执行：点击“继续”(resume) 不死锁，正常恢复完成
+            await repository.create_execution(
+                __import__("application.ports.execution_repository", fromlist=["CreateExecutionCommand"]).CreateExecutionCommand(
+                    "e_legacy_perm", "alice", "req-legacy", "d1", "查天气", 5,
+                )
+            )
+            leased_legacy = await repository.claim_execution("e_legacy_perm", "w1", 45)
+            await repository.pause_execution(
+                execution_id="e_legacy_perm", expected_epoch=leased_legacy.epoch, expected_intent_version=leased_legacy.intent_version,
+                used_model_steps=1, reason="缺少外部工具权限：web_search",
+            )
+            await repository.release_execution("e_legacy_perm", "w1", leased_legacy.epoch)
+            resume_resp = await client.post("/v1/executions/e_legacy_perm/controls", json={"request_id": "r-legacy", "action": "resume"})
+            assert resume_resp.status_code == 202
+            await asyncio.wait_for(trigger.wait_for_idle(), timeout=2)
+            legacy_data = (await client.get("/v1/executions/e_legacy_perm")).json()
+            assert legacy_data["state"] == "ended"
+            assert legacy_data["outcome"] == "complete"
+            assert legacy_data["pause_reason"] is None
+            assert model_calls == 1
 
             # A10: 协调期取消自动解障
             await repository.create_execution(
