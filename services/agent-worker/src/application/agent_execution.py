@@ -310,23 +310,8 @@ class AgentExecutionRunner:
         required_checks: tuple[str, ...] = ("delivery_present",)
 
         try:
-            # 第零步（C2 机器判定防线）：若上一轮因缺权暂停且本次恢复仍缺该权限，直接保持 paused。
-            pause_reason = getattr(execution, "pause_reason", None)
-            authorized_tools = getattr(execution, "authorized_tools", ())
             skill_bindings = getattr(execution, "skill_bindings", ())
             dependencies = getattr(execution, "dependencies", ())
-
-            if pause_reason and pause_reason.startswith("缺少外部工具权限："):
-                missing_perm_name = pause_reason.split("：", 1)[1].strip()
-                if missing_perm_name not in authorized_tools:
-                    await self.repository.pause_execution(
-                        execution_id=execution.execution_id,
-                        expected_epoch=execution.epoch,
-                        expected_intent_version=execution.intent_version,
-                        used_model_steps=execution.used_model_steps,
-                        reason=pause_reason,
-                    )
-                    return
 
             # 第零步半（C2 Skill 版本与授权复核）：恢复或接管时严禁静默切换版本。
             skill_packages: list[LoadedSkillPackage] = []
@@ -1389,14 +1374,11 @@ class AgentExecutionRunner:
         action = self._fast_intervention_action(execution.goal, target)
         used = execution.used_model_steps
 
-        # 机器可判定阻塞短路（Spec §5.2）：缺外部工具授权或锁定 Skill 下线时，仅发「继续」保持前序 paused 零步返回。
+        # 机器可判定阻塞短路（Spec §5.2）：锁定 Skill 下线时，仅发「继续」保持前序 paused 零步返回。
         if action is InterventionAction.TAKEOVER_CONTINUE and target.state is ExecutionState.PAUSED and target.pause_reason:
             reason = target.pause_reason
             still_blocked = False
-            if reason.startswith("缺少外部工具权限："):
-                missing_perm = reason.split("：", 1)[1].strip()
-                still_blocked = missing_perm not in (getattr(execution, "authorized_tools", ()) or ())
-            elif reason.startswith("已锁定的 Skill"):
+            if reason.startswith("已锁定的 Skill"):
                 still_blocked = not getattr(execution, "skill_bindings", ())
             if still_blocked:
                 expected = self._predecessor_versions(predecessors)

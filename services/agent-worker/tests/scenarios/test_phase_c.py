@@ -235,7 +235,7 @@ def test_c1_dependencies_validation_and_tool_truncation_zero_dispatch(tmp_path: 
 
 
 def test_c2_skill_hub_authorization_lock_offline_pause_and_permission_gate(tmp_path: Path) -> None:
-    """C2 出口：通过 Skill Hub 加载本地真实 Skill 并锁版；下线后恢复零模型步数进 paused；缺权立刻暂停不发下载请求。"""
+    """C2 出口：Skill 锁版与下线恢复进 paused；未入参授权的外置工具不可见；运行期撤权退回工具报错不死锁。"""
     local_skill_dir = Path("/Users/wangwei/Downloads/skills/verification-before-completion")
     if local_skill_dir.exists():
         zip_v1, sha_v1 = _pack_skill_zip(local_skill_dir)
@@ -305,13 +305,18 @@ def test_c2_skill_hub_authorization_lock_offline_pause_and_permission_gate(tmp_p
     repository.create_schema()
 
     model_calls = 0
+    seen_tool_names: list[set[str]] = []
+    revoke_flag = {"revoked": False}
 
     class ReconcileModel:
         async def generate(self, messages, tools, max_output_tokens):
             nonlocal model_calls
             model_calls += 1
+            seen_tool_names.append({t.name for t in tools})
             if model_calls == 1:
-                # 仅有 web_search 授权时尝试调用 file_download -> 必须被内核拦截暂停，不得发出下载请求！
+                return ModelTurnResult(finish_reason=ModelFinishReason.STOP, content="已按当前授权完成核对（5条记录）")
+            if model_calls == 2:
+                revoke_flag["revoked"] = True
                 return ModelTurnResult(
                     finish_reason=ModelFinishReason.TOOL_CALLS,
                     content="",
@@ -324,7 +329,10 @@ def test_c2_skill_hub_authorization_lock_offline_pause_and_permission_gate(tmp_p
                         ),
                     ),
                 )
-            return ModelTurnResult(finish_reason=ModelFinishReason.STOP, content="已完成对账（5条记录）")
+            # 运行期撤权后，内核必须回传工具未授权报错，让模型自主收口而非死锁在 paused
+            tool_msgs = [m.content for m in messages if m.role is ModelRole.TOOL]
+            assert any("未获授权或已被撤回" in text for text in tool_msgs)
+            return ModelTurnResult(finish_reason=ModelFinishReason.STOP, content="下载权限已撤回，已按已有数据降级交付")
 
     class FakeSandbox:
         def __init__(self, inputs, *, skill_files=None):
@@ -385,53 +393,73 @@ def test_c2_skill_hub_authorization_lock_offline_pause_and_permission_gate(tmp_p
         eid = created.execution.execution_id
         assert created.execution.skill_bindings[0]["version"] == "1.0.0"
 
-        # 3. 首次运行尝试调 file_download -> 零下载请求、立刻进入 paused
+        # 3. 首次运行：仅入参授权 web_search，模型菜单中只可见 web_search（绝不暴露 file_download/web_read/api_request）
         claimed = await repository.claim_execution(eid, "w1", 45)
         await file_runner.run(claimed, ({"file_id": "f1", "object_key": "inputs/alice/base.csv", "filename": "base.csv"},))
         await repository.release_execution(eid, "w1", claimed.epoch)
         after_first = await repository.get_execution(eid, "alice")
-        assert after_first.state is ExecutionState.PAUSED
-        assert "file_download" in (after_first.pause_reason or "")
+        assert after_first.state is ExecutionState.ENDED
+        assert after_first.outcome is ExecutionOutcome.COMPLETE
+        assert "web_search" in seen_tool_names[0]
+        assert {"web_read", "file_download", "api_request"}.isdisjoint(seen_tool_names[0])
         assert download_attempts == []
 
-        # 4. 只发 resume 不补授权 -> 机器直接维持 paused，模型调用次数保持 1（零新增消耗）
-        await control.accept_control(ControlCommand(eid, "alice", "ctrl-empty-resume", ControlAction.RESUME))
-        claimed2 = await repository.claim_execution(eid, "w1", 45)
-        await file_runner.run(claimed2, ({"file_id": "f1", "object_key": "inputs/alice/base.csv", "filename": "base.csv"},))
-        await repository.release_execution(eid, "w1", claimed2.epoch)
-        after_empty_resume = await repository.get_execution(eid, "alice")
-        assert after_empty_resume.state is ExecutionState.PAUSED
-        assert model_calls == 1
-
-        # 5. 暂停期间将 Skill 下线后补齐权限并恢复 -> 恢复前校验版本下线，零模型调用直接再 pause
-        hub_state["v1_available"] = False
-        await control.accept_control(
-            ControlCommand(
-                eid,
-                "alice",
-                "ctrl-grant-but-offline",
-                ControlAction.RESUME,
-                grant_tools=("file_download",),
-            )
+        # 4. 验证锁定 Skill 下线：新建执行并先暂停，下线 Skill v1 后恢复 -> 零模型调用直接进 paused
+        created2 = await control.create(
+            user_id="alice",
+            request_id="req-alice-2",
+            goal="下载供应商明细并对账",
+            file_inputs=({"file_id": "f1", "object_key": "inputs/alice/base.csv", "filename": "base.csv"},),
+            authorized_tools=("web_search", "file_download"),
+            skills=({"skill_id": "verification-before-completion"},),
         )
-        claimed3 = await repository.claim_execution(eid, "w1", 45)
+        eid2 = created2.execution.execution_id
+        claimed_p = await repository.claim_execution(eid2, "w1", 45)
+        await repository.pause_execution(
+            execution_id=eid2,
+            expected_epoch=claimed_p.epoch,
+            expected_intent_version=claimed_p.intent_version,
+            used_model_steps=0,
+            reason="用户暂停",
+        )
+        await repository.release_execution(eid2, "w1", claimed_p.epoch)
+
+        hub_state["v1_available"] = False
+        await control.accept_control(ControlCommand(eid2, "alice", "ctrl-offline", ControlAction.RESUME))
+        claimed3 = await repository.claim_execution(eid2, "w1", 45)
         await file_runner.run(claimed3, ({"file_id": "f1", "object_key": "inputs/alice/base.csv", "filename": "base.csv"},))
-        await repository.release_execution(eid, "w1", claimed3.epoch)
-        after_offline = await repository.get_execution(eid, "alice")
+        await repository.release_execution(eid2, "w1", claimed3.epoch)
+        after_offline = await repository.get_execution(eid2, "alice")
         assert after_offline.state is ExecutionState.PAUSED
         assert "1.0.0" in (after_offline.pause_reason or "")
         assert model_calls == 1
 
-        # 6. Skill 恢复在线后再次 resume -> 顺利完成交付
+        # 5. Skill 恢复在线，同时验证运行期派发前撤权：不死锁暂停、零下载请求、返回工具报错由模型降级完成
         hub_state["v1_available"] = True
-        await control.accept_control(ControlCommand(eid, "alice", "ctrl-ok", ControlAction.RESUME))
-        claimed4 = await repository.claim_execution(eid, "w1", 45)
+        await control.accept_control(ControlCommand(eid2, "alice", "ctrl-ok", ControlAction.RESUME))
+
+        # 构造在图内授权复核返回 False（模拟模型提议调用后、派发前被撤权）的场景
+        orig_get = repository.get_execution_for_worker
+
+        async def get_with_revoked_download(execution_id: str):
+            row = await orig_get(execution_id)
+            if row is not None and execution_id == eid2 and revoke_flag["revoked"]:
+                from dataclasses import replace
+                return replace(row, authorized_tools=("web_search",))
+            return row
+
+        repository.get_execution_for_worker = get_with_revoked_download  # type: ignore[method-assign]
+        claimed4 = await repository.claim_execution(eid2, "w1", 45)
         await file_runner.run(claimed4, ({"file_id": "f1", "object_key": "inputs/alice/base.csv", "filename": "base.csv"},))
-        await repository.release_execution(eid, "w1", claimed4.epoch)
-        final_snap = await repository.get_execution(eid, "alice")
+        await repository.release_execution(eid2, "w1", claimed4.epoch)
+
+        final_snap = await repository.get_execution(eid2, "alice")
+        assert final_snap is not None
         assert final_snap.state is ExecutionState.ENDED
         assert final_snap.outcome is ExecutionOutcome.COMPLETE
-        assert "已完成对账" in (final_snap.final_answer or "")
+        assert "降级交付" in (final_snap.final_answer or "")
+        assert download_attempts == []
+        assert model_calls == 3
 
     try:
         asyncio.run(scenario())
