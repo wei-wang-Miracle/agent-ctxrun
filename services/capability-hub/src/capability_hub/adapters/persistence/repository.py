@@ -34,6 +34,7 @@ from sqlalchemy import (
     create_engine,
     delete,
     func,
+    inspect,
     or_,
     select,
     text,
@@ -41,12 +42,12 @@ from sqlalchemy import (
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.pool import StaticPool
 
-from capability_hub.core.categories import SKILL_CATEGORIES
-from capability_hub.core.domain import SkillDomainError
+from capability_hub.core.categories import category_label
+from capability_hub.core.domain import DEFAULT_CATEGORY_ID, SkillDomainError
 from capability_hub.core.rules import compute_hot_score, evaluate_skill_access
 from capability_hub.core.tool_rules import ValidatedToolSpec, evaluate_tool_access, mask_auth_kv
 
-SKILL_SCHEMA_VERSION = 2
+SKILL_SCHEMA_VERSION = 3
 
 metadata = MetaData()
 
@@ -211,6 +212,8 @@ tool_assets = Table(
     Column("name", String(64), nullable=False, comment="规范化工具标识 slug，与 owner_user_id 联合唯一"),
     Column("display_name", String(128), nullable=False, comment="展示标题"),
     Column("description", Text, nullable=False, comment="供模型阅读的工具用途与使用说明"),
+    Column("category_id", String(64), nullable=False, default=DEFAULT_CATEGORY_ID, comment="Tool 分类标识（支持预设与自定义分类）"),
+    Column("tags_json", JSON, nullable=False, default=list, comment="Tool 细粒度标签列表"),
     Column("visibility", String(16), nullable=False, default="private", comment="可见性：public / protected / private"),
     Column("status", String(16), nullable=False, default="active", comment="二分类启停状态：active / disabled"),
     Column("http_method", String(10), nullable=False, comment="HTTP 方法：GET / POST / PUT / PATCH / DELETE"),
@@ -229,6 +232,7 @@ tool_assets = Table(
     Column("updated_at", String(64), nullable=False, comment="UTC 最近更新时间"),
     UniqueConstraint("owner_user_id", "name", name="uk_tool_assets_owner_name"),
     Index("idx_tool_assets_owner", "owner_user_id"),
+    Index("idx_tool_assets_category", "category_id"),
     Index("idx_tool_assets_visibility_status", "visibility", "status"),
     comment="HTTP API Tool 注册主表：采用 active/disabled 二分类生命周期，不维护版本表。",
 )
@@ -291,10 +295,34 @@ class SqlSkillHubRepository:
         self.ensure_schema()
 
     def ensure_schema(self) -> None:
-        """创建缺失表并在迁移账本中按台阶补齐登记至当前版本。"""
+        """创建缺失表、按需增量补齐既有表新增列，并在迁移账本中登记至当前版本。"""
         metadata.create_all(self._engine)
         now_iso = datetime.now(timezone.utc).isoformat()
         with self._engine.begin() as conn:
+            # v2→v3 增量升级：既有数据库已有 tool_assets 表时补齐 category_id 与 tags_json 列（PG/SQLite 兼容）
+            inspector = inspect(conn)
+            if inspector.has_table("tool_assets"):
+                existing_cols = {col["name"] for col in inspector.get_columns("tool_assets")}
+                if "category_id" not in existing_cols:
+                    conn.execute(
+                        text(
+                            "ALTER TABLE tool_assets "
+                            f"ADD COLUMN category_id VARCHAR(64) NOT NULL DEFAULT '{DEFAULT_CATEGORY_ID}'"
+                        )
+                    )
+                    conn.execute(
+                        text(
+                            "CREATE INDEX IF NOT EXISTS idx_tool_assets_category ON tool_assets (category_id)"
+                        )
+                    )
+                if "tags_json" not in existing_cols:
+                    default_expr = "'[]'::json" if self._engine.dialect.name == "postgresql" else "'[]'"
+                    conn.execute(
+                        text(
+                            f"ALTER TABLE tool_assets ADD COLUMN tags_json JSON NOT NULL DEFAULT {default_expr}"
+                        )
+                    )
+
             applied = set(conn.scalars(select(skill_schema_migrations.c.version)).all())
             for ver in range(1, SKILL_SCHEMA_VERSION + 1):
                 if ver not in applied:
@@ -930,21 +958,24 @@ class SqlSkillHubRepository:
             }
 
     def list_categories_with_counts(self, *, viewer_user_id: str) -> list[dict[str, Any]]:
+        """按当前用户可见技能动态聚合分类计数，同时涵盖预设分类与创建者自定义分类。"""
         with self._engine.connect() as conn:
             rows = conn.execute(
                 select(skill_assets.c.category_id, func.count().label("cnt"))
                 .where(self._visible_skill_filter(viewer_user_id))
                 .group_by(skill_assets.c.category_id)
             ).all()
-            count_map = {str(cid): int(cnt) for cid, cnt in rows}
-            return [
+            items = [
                 {
-                    "category_id": cid,
-                    "category_name": cname,
-                    "count": count_map.get(cid, 0),
+                    "category_id": str(cid),
+                    "category_name": category_label(str(cid)),
+                    "count": int(cnt),
                 }
-                for cid, cname in SKILL_CATEGORIES
+                for cid, cnt in rows
+                if int(cnt) > 0
             ]
+            items.sort(key=lambda item: (-item["count"], item["category_name"]))
+            return items
 
     def list_tags(self, *, viewer_user_id: str, keyword: str | None, limit: int) -> list[dict[str, Any]]:
         with self._engine.connect() as conn:
@@ -2156,12 +2187,16 @@ class SqlSkillHubRepository:
         """构建公共端强制脱敏响应结构，列表与详情共用同一序列化契约。"""
         auth_headers = dict(row["auth_headers_json"] or {})
         auth_query = dict(row["auth_query_json"] or {})
+        cat_id = str(row["category_id"] or DEFAULT_CATEGORY_ID)
         return {
             "tool_id": row["tool_id"],
             "owner_user_id": row["owner_user_id"],
             "name": row["name"],
             "display_name": row["display_name"],
             "description": row["description"],
+            "category_id": cat_id,
+            "category_name": category_label(cat_id),
+            "tags": list(row["tags_json"] or []),
             "visibility": row["visibility"],
             "status": row["status"],
             "http_method": row["http_method"],
@@ -2211,6 +2246,8 @@ class SqlSkillHubRepository:
             "name": spec.name,
             "display_name": spec.display_name,
             "description": spec.description,
+            "category_id": spec.category_id,
+            "tags_json": spec.tags,
             "visibility": spec.visibility,
             "status": spec.status,
             "http_method": spec.http_method,
@@ -2256,6 +2293,9 @@ class SqlSkillHubRepository:
         *,
         viewer_user_id: str,
         scope: str,
+        category_id: str | None,
+        tag: str | None,
+        visibility: str | None,
         status: str | None,
         side_effect: str | None,
         group_id: str | None,
@@ -2301,6 +2341,10 @@ class SqlSkillHubRepository:
                     ),
                 )
 
+            if category_id:
+                conditions.append(tool_assets.c.category_id == category_id)
+            if visibility:
+                conditions.append(tool_assets.c.visibility == visibility)
             if status:
                 conditions.append(tool_assets.c.status == status)
             if side_effect:
@@ -2312,6 +2356,7 @@ class SqlSkillHubRepository:
                         func.lower(tool_assets.c.name).like(kw),
                         func.lower(tool_assets.c.display_name).like(kw),
                         func.lower(tool_assets.c.description).like(kw),
+                        func.lower(tool_assets.c.url_template).like(kw),
                     )
                 )
 
@@ -2326,6 +2371,12 @@ class SqlSkillHubRepository:
                 .mappings()
                 .all()
             )
+            if tag:
+                rows = [
+                    row
+                    for row in rows
+                    if any(str(item).lower() == tag for item in (row["tags_json"] or []))
+                ]
             total = len(rows)
             start = (page - 1) * page_size
             paged = rows[start : start + page_size]
@@ -2352,6 +2403,26 @@ class SqlSkillHubRepository:
                 "page": page,
                 "page_size": page_size,
             }
+
+    def list_tool_categories_with_counts(self, *, viewer_user_id: str) -> list[dict[str, Any]]:
+        """按当前用户可见 Tool 动态聚合分类计数（严格过滤他人私有工具）。"""
+        with self._engine.connect() as conn:
+            rows = conn.execute(
+                select(tool_assets.c.category_id, func.count().label("cnt"))
+                .where(self._visible_tool_filter(viewer_user_id))
+                .group_by(tool_assets.c.category_id)
+            ).all()
+            items = [
+                {
+                    "category_id": str(cid),
+                    "category_name": category_label(str(cid)),
+                    "count": int(cnt),
+                }
+                for cid, cnt in rows
+                if int(cnt) > 0
+            ]
+            items.sort(key=lambda item: (-item["count"], item["category_name"]))
+            return items
 
     def get_tool(self, *, tool_id: str, viewer_user_id: str) -> dict[str, Any] | None:
         with self._engine.connect() as conn:
@@ -2414,6 +2485,8 @@ class SqlSkillHubRepository:
                     "name": spec.name,
                     "display_name": spec.display_name,
                     "description": spec.description,
+                    "category_id": spec.category_id,
+                    "tags_json": spec.tags,
                     "visibility": spec.visibility,
                     "status": spec.status,
                     "http_method": spec.http_method,

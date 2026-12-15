@@ -14,7 +14,7 @@ from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from capability_hub.application.tool_service import ToolService
-from capability_hub.core.domain import DecisionStatus, ToolScope
+from capability_hub.core.domain import DEFAULT_CATEGORY_ID, DecisionStatus, ToolScope
 
 from .auth import require_hub_user
 
@@ -28,6 +28,8 @@ class ToolCreateBody(BaseModel):
     name: str
     display_name: str
     description: str
+    category_id: str = DEFAULT_CATEGORY_ID
+    tags: list[str] | str = Field(default_factory=list)
     visibility: str = "private"
     status: str = "active"
     http_method: str
@@ -51,6 +53,8 @@ class ToolPatchBody(BaseModel):
     name: str | None = None
     display_name: str | None = None
     description: str | None = None
+    category_id: str | None = None
+    tags: list[str] | str | None = None
     visibility: str | None = None
     status: str | None = None
     http_method: str | None = None
@@ -90,6 +94,9 @@ def _service(request: Request) -> ToolService:
 @router.get("/tools")
 def list_tools(
     scope: ToolScope = Query(default="all"),
+    category_id: str | None = Query(default=None),
+    tag: str | None = Query(default=None),
+    visibility: str | None = Query(default=None),
     status: str | None = Query(default=None),
     side_effect: str | None = Query(default=None),
     group_id: str | None = Query(default=None),
@@ -103,6 +110,9 @@ def list_tools(
     return service.list_tools(
         viewer_user_id=viewer_user_id,
         scope=scope,
+        category_id=category_id,
+        tag=tag,
+        visibility=visibility,
         status=status,
         side_effect=side_effect,
         group_id=group_id,
@@ -110,6 +120,15 @@ def list_tools(
         page=page,
         page_size=page_size,
     )
+
+
+@router.get("/tools/categories")
+def list_tool_categories(
+    viewer_user_id: str = Depends(require_hub_user),
+    service: ToolService = Depends(_service),
+):
+    """返回当前用户可见 Tool 的动态分类聚合清单（含自定义分类，不含他人私有分类）。"""
+    return service.list_categories(viewer_user_id=viewer_user_id)
 
 
 @router.post("/tools", status_code=201)

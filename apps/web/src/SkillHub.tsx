@@ -1,5 +1,5 @@
 /** Skill Hub 工作区主入口（承载于 Capability Hub 服务体系）：市场发现、个人中心、群组协作、技能详情与发布抽屉。 */
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "./api/client";
 import { GroupsView } from "./skill-hub/GroupsView";
 import { PublishModal } from "./skill-hub/PublishModal";
@@ -35,6 +35,9 @@ export function SkillHub() {
   const [total, setTotal] = useState(0);
   const [categories, setCategories] = useState<SkillCategoryItem[]>([]);
   const [popularTags, setPopularTags] = useState<SkillTagItem[]>([]);
+  const [moreCatsOpen, setMoreCatsOpen] = useState(false);
+  const [moreCatQuery, setMoreCatQuery] = useState("");
+  const moreCatsRef = useRef<HTMLDivElement>(null);
   const [activeSkillId, setActiveSkillId] = useState("");
   const [publishOpen, setPublishOpen] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -69,6 +72,39 @@ export function SkillHub() {
   useEffect(() => {
     void refreshMeta();
   }, [refreshMeta, revision]);
+
+  useEffect(() => {
+    if (!moreCatsOpen) return;
+    function handleOutside(event: PointerEvent) {
+      if (moreCatsRef.current && !moreCatsRef.current.contains(event.target as Node)) {
+        setMoreCatsOpen(false);
+      }
+    }
+    document.addEventListener("pointerdown", handleOutside);
+    return () => document.removeEventListener("pointerdown", handleOutside);
+  }, [moreCatsOpen]);
+
+  const inlineCategories = useMemo(() => {
+    const top = categories.slice(0, 8);
+    if (
+      categoryId !== "all" &&
+      !top.some((c) => c.category_id === categoryId)
+    ) {
+      const selectedCat = categories.find((c) => c.category_id === categoryId);
+      if (selectedCat) return [...top, selectedCat];
+    }
+    return top;
+  }, [categories, categoryId]);
+
+  const filteredAllCategories = useMemo(() => {
+    const kw = moreCatQuery.trim().toLowerCase();
+    if (!kw) return categories;
+    return categories.filter(
+      (c) =>
+        c.category_name.toLowerCase().includes(kw) ||
+        c.category_id.toLowerCase().includes(kw),
+    );
+  }, [categories, moreCatQuery]);
 
   useEffect(() => {
     if (section === "groups" || activeSkillId) return;
@@ -349,7 +385,7 @@ export function SkillHub() {
                   >
                     全部分类
                   </button>
-                  {categories.map((cat) => (
+                  {inlineCategories.map((cat) => (
                     <button
                       key={cat.category_id}
                       type="button"
@@ -362,6 +398,50 @@ export function SkillHub() {
                       {cat.category_name} <small>{cat.count}</small>
                     </button>
                   ))}
+                  {categories.length > 8 && (
+                    <div ref={moreCatsRef} className="cat-more-wrap">
+                      <button
+                        type="button"
+                        className={moreCatsOpen ? "active" : ""}
+                        aria-expanded={moreCatsOpen}
+                        onClick={() => setMoreCatsOpen((v) => !v)}
+                      >
+                        更多分类 ({categories.length}) ▾
+                      </button>
+                      {moreCatsOpen && (
+                        <div className="cat-more-popover" role="dialog" aria-label="全部分类筛选">
+                          <input
+                            type="search"
+                            placeholder="搜索分类..."
+                            value={moreCatQuery}
+                            onChange={(e) => setMoreCatQuery(e.target.value)}
+                          />
+                          <div className="cat-more-list">
+                            {filteredAllCategories.map((cat) => (
+                              <button
+                                key={cat.category_id}
+                                type="button"
+                                className={
+                                  categoryId === cat.category_id ? "active" : ""
+                                }
+                                onClick={() => {
+                                  setCategoryId(cat.category_id);
+                                  setPage(1);
+                                  setMoreCatsOpen(false);
+                                }}
+                              >
+                                <span>{cat.category_name}</span>
+                                <small>{cat.count}</small>
+                              </button>
+                            ))}
+                            {filteredAllCategories.length === 0 && (
+                              <div className="cat-combobox-empty">无匹配分类</div>
+                            )}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
 
                 {popularTags.length > 0 && (

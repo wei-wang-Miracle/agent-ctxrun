@@ -30,7 +30,7 @@
 | --- | --- | --- |
 | `GET /health` | 健康检查 | 返回数据库、MinIO 连通状态与服务版本 |
 | `GET /skills` | 技能目录检索与个人列表 | 支持 `page`、`page_size`、`scope`（`market`/`mine`/`starred`/`liked`/`group`）、`group_id`、`category_id`、`search_keyword`、`tags`、`tags_match`（`all`/`any`）、`order_by`（`hot_score`/`update_time`/`install_count`/`like_count`/`star_count`/`create_time`）、`desc`、`visibility` |
-| `GET /skills/categories` | 分类列表与可见计数 | 返回固定高内聚 Skill 分类及当前用户可见数量 |
+| `GET /skills/categories` | 分类列表与可见计数 | 返回当前用户可见 Skill 的动态分类及数量统计（兼容预设分类并支持创建者自定义分类） |
 | `GET /skills/tags` | 标签候选 | 支持 `keyword`、`limit`，返回按使用频次排序的标签及数量 |
 | `POST /skills` | 发布技能或新版本 | `multipart/form-data`：`file`（`.zip` ≤ 16 MiB）、`version`（`x.y.z`）、可选 `display_name`、`short_desc`、`category_id`、`tags`、`visibility`、`changelog`、`force`；可选请求头 `X-Checksum-SHA256`。同作者同名同版本同摘要幂等返回，内容变化且未 `force` 返回 `409` |
 | `GET /skills/{skill_id}` | 技能详情 | 返回元信息、全部可见版本明细、当前版本 `skill_markdown` / `readme_markdown` 与互动状态 |

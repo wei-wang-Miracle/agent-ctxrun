@@ -71,17 +71,17 @@ def _sample_tool_payload(**overrides) -> dict:
 
 
 def test_tool_crud_and_reserved_name_validation():
-    """验证 Schema v2 建表（禁级联外键）、Tool CRUD、默认值与参数/URL/保留名 422 校验。"""
+    """验证 Schema v3 建表（禁级联外键）、Tool CRUD、默认值与参数/URL/保留名 422 校验。"""
     repo = SqlSkillHubRepository("sqlite://")
     store = InMemoryObjectStore()
-    assert SKILL_SCHEMA_VERSION == 2
+    assert SKILL_SCHEMA_VERSION == 3
 
     # 校验迁移版本记录与外键禁止 ON DELETE CASCADE
     with repo._engine.connect() as conn:
         versions = set(
             conn.scalars(text("SELECT version FROM skill_schema_migrations")).all()
         )
-        assert {1, 2}.issubset(versions)
+        assert {1, 2, 3}.issubset(versions)
 
     insp = inspect(repo._engine)
     for table_name in ("tool_assets", "tool_user_grants", "tool_group_grants"):
@@ -636,7 +636,7 @@ def test_schema_v1_to_v2_incremental_migration(tmp_path):
             versions = sorted(
                 conn.scalars(text("SELECT version FROM skill_schema_migrations")).all()
             )
-            assert versions == [1, 2]
+            assert versions == [1, 2, 3]
     finally:
         repo.close()
 
@@ -719,3 +719,148 @@ def test_tool_invalid_url_port_and_group_grant_visibility_downgrade():
         after = client.get(f"/groups/{group_id}/tool-grants", headers=_headers("bob"))
         assert after.status_code == 200
         assert after.json() == []
+
+
+def test_tool_custom_categories_tags_filtering_and_v2_to_v3_migration(tmp_path):
+    """验证 Tool 自定义分类/标签 CRUD、隐私隔离聚合、多维检索与 v2→v3 增量加列迁移。"""
+    from sqlalchemy import create_engine
+
+    # 1. 构造模拟 v2 旧表结构（无 category_id / tags_json 列），验证确保不丢旧数据并自动升级到 v3
+    db_file = tmp_path / "legacy_v2.db"
+    dsn = f"sqlite:///{db_file}"
+    legacy_engine = create_engine(dsn)
+    with legacy_engine.begin() as conn:
+        conn.execute(
+            text(
+                "CREATE TABLE skill_schema_migrations ("
+                "version INTEGER PRIMARY KEY, applied_at VARCHAR(64) NOT NULL)"
+            )
+        )
+        conn.execute(
+            text(
+                "INSERT INTO skill_schema_migrations (version, applied_at) "
+                "VALUES (1, '2026-12-01T00:00:00+00:00'), (2, '2026-12-10T00:00:00+00:00')"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE TABLE tool_assets ("
+                "tool_id VARCHAR(64) PRIMARY KEY, "
+                "owner_user_id VARCHAR(64) NOT NULL, "
+                "name VARCHAR(64) NOT NULL, "
+                "display_name VARCHAR(128) NOT NULL, "
+                "description TEXT NOT NULL, "
+                "visibility VARCHAR(16) NOT NULL, "
+                "status VARCHAR(16) NOT NULL, "
+                "http_method VARCHAR(10) NOT NULL, "
+                "url_template VARCHAR(1024) NOT NULL, "
+                "parameters_schema_json JSON NOT NULL, "
+                "param_bindings_json JSON NOT NULL, "
+                "static_headers_json JSON NOT NULL, "
+                "auth_headers_json JSON NOT NULL, "
+                "auth_query_json JSON NOT NULL, "
+                "side_effect VARCHAR(16) NOT NULL, "
+                "require_confirmation BOOLEAN NOT NULL, "
+                "idempotent BOOLEAN NOT NULL, "
+                "timeout_seconds FLOAT NOT NULL, "
+                "max_response_bytes INTEGER NOT NULL, "
+                "created_at VARCHAR(64) NOT NULL, "
+                "updated_at VARCHAR(64) NOT NULL)"
+            )
+        )
+        conn.execute(
+            text(
+                "INSERT INTO tool_assets VALUES ("
+                "'tool_legacy_1', 'alice', 'legacy_kb', '历史知识库', '旧版工具', "
+                "'public', 'active', 'GET', 'https://kb.example.com/list', "
+                ":schema_json, "
+                "'{}', '{}', '{}', '{}', 'read', 0, 1, 15.0, 1048576, "
+                "'2026-12-10T00:00:00+00:00', '2026-12-10T00:00:00+00:00')"
+            ),
+            {
+                "schema_json": '{"type":"object","properties":{},"required":[],"additionalProperties":false}',
+            },
+        )
+    legacy_engine.dispose()
+
+    repo = SqlSkillHubRepository(dsn)
+    store = InMemoryObjectStore()
+    try:
+        cols = {col["name"] for col in inspect(repo._engine).get_columns("tool_assets")}
+        assert {"category_id", "tags_json"}.issubset(cols)
+        with repo._engine.connect() as conn:
+            versions = sorted(conn.scalars(text("SELECT version FROM skill_schema_migrations")).all())
+            assert versions == [1, 2, 3]
+
+        with TestClient(
+            create_app(service_token="test-token", repository=repo, object_store=store)
+        ) as client:
+            # 旧记录自动归为 general / 通用能力
+            legacy_detail = client.get("/tools/tool_legacy_1", headers=_headers("bob")).json()
+            assert legacy_detail["category_id"] == "general"
+            assert legacy_detail["category_name"] == "通用能力"
+            assert legacy_detail["tags"] == []
+
+            # alice 注册自定义分类 public 工具 + 仅 alice 可见的 private 工具
+            pub_resp = client.post(
+                "/tools",
+                json=_sample_tool_payload(
+                    name="kb_search",
+                    display_name="知识库检索",
+                    category_id="知识检索",
+                    tags=["知识库", "cnht", "知识库"],
+                    visibility="public",
+                    url_template="https://ai.cnht.com.cn/api/open/kb/{order_id}/retrieval",
+                ),
+                headers=_headers("alice"),
+            )
+            assert pub_resp.status_code == 201
+            pub_data = pub_resp.json()
+            assert pub_data["category_id"] == "知识检索"
+            assert pub_data["category_name"] == "知识检索"
+            assert pub_data["tags"] == ["知识库", "cnht"]
+
+            priv_resp = client.post(
+                "/tools",
+                json=_sample_tool_payload(
+                    name="secret_hr",
+                    display_name="私有薪酬接口",
+                    category_id="机密人事",
+                    visibility="private",
+                ),
+                headers=_headers("alice"),
+            )
+            assert priv_resp.status_code == 201
+
+            # 禁用保留字 all 作为分类
+            bad_cat = client.post(
+                "/tools",
+                json=_sample_tool_payload(name="bad_cat_tool", category_id="all"),
+                headers=_headers("alice"),
+            )
+            assert bad_cat.status_code == 422
+
+            # bob 看不到 alice 私有分类“机密人事”，能看到“知识检索”与“通用能力”
+            bob_cats = client.get("/tools/categories", headers=_headers("bob")).json()
+            assert [c["category_id"] for c in bob_cats] == ["知识检索", "general"]
+
+            # 按自定义分类、tag、URL 关键词筛选
+            by_cat = client.get(
+                "/tools",
+                params={"category_id": "知识检索", "tag": "CNHT", "search_keyword": "ai.cnht.com.cn"},
+                headers=_headers("bob"),
+            ).json()
+            assert by_cat["total"] == 1
+            assert by_cat["items"][0]["name"] == "kb_search"
+
+            # PATCH 修改分类与标签，且不破坏原鉴权凭据
+            patched = client.patch(
+                f"/tools/{pub_data['tool_id']}",
+                json={"category_id": "企业知识库", "tags": ["kb-v2"]},
+                headers=_headers("alice"),
+            )
+            assert patched.status_code == 200
+            assert patched.json()["category_id"] == "企业知识库"
+            assert patched.json()["tags"] == ["kb-v2"]
+    finally:
+        repo.close()

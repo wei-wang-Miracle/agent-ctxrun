@@ -2,6 +2,10 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { api } from "../api/client";
 import {
+  CategoryCombobox,
+  PRESET_CAPABILITY_CATEGORIES,
+} from "../components/CategoryCombobox";
+import {
   VISIBILITY_LABELS,
   buildZipFromFolderFiles,
   formatBytes,
@@ -240,19 +244,17 @@ export function PublishModal({
               />
             </label>
             <label>
-              <span>所属分类（可选，覆盖 SKILL.md）</span>
-              <select
-                name="category_id"
+              <span>所属分类（可选、可自定义，覆盖 SKILL.md）</span>
+              <CategoryCombobox
+                allowEmpty
+                emptyLabel="自动读取 SKILL.md / 默认"
                 value={categoryId}
-                onChange={(e) => setCategoryId(e.target.value)}
-              >
-                <option value="">自动读取 SKILL.md / 默认</option>
-                {categories.map((cat) => (
-                  <option key={cat.category_id} value={cat.category_id}>
-                    {cat.category_name}
-                  </option>
-                ))}
-              </select>
+                onChange={setCategoryId}
+                categories={categories}
+                presets={PRESET_CAPABILITY_CATEGORIES}
+                placeholder="自动读取或输入新分类..."
+                ariaLabel="技能所属分类"
+              />
             </label>
           </div>
 

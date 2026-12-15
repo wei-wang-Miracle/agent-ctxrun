@@ -266,6 +266,9 @@ class SkillHubRepositoryPort(Protocol):
         *,
         viewer_user_id: str,
         scope: str,
+        category_id: str | None,
+        tag: str | None,
+        visibility: str | None,
         status: str | None,
         side_effect: str | None,
         group_id: str | None,
@@ -273,7 +276,10 @@ class SkillHubRepositoryPort(Protocol):
         page: int,
         page_size: int,
     ) -> dict[str, Any]:
-        """按范围、状态、读写属性与关键字分页检索当前用户可见 Tool（强制脱敏）。"""
+        """按范围、分类、标签、可见性、状态、读写属性与关键字分页检索当前用户可见 Tool（强制脱敏）。"""
+
+    def list_tool_categories_with_counts(self, *, viewer_user_id: str) -> list[dict[str, Any]]:
+        """返回当前用户可见 Tool 的动态分类聚合列表与计数。"""
 
     def get_tool(self, *, tool_id: str, viewer_user_id: str) -> dict[str, Any] | None:
         """查询单个 Tool 脱敏详情；私有且非作者返回 None。"""

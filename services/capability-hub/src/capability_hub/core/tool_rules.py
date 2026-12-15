@@ -13,7 +13,9 @@ import re
 from typing import Any, Iterable, Mapping
 from urllib.parse import urlsplit
 
-from .domain import SkillDomainError
+from .categories import normalize_category_id
+from .domain import DEFAULT_CATEGORY_ID, SkillDomainError
+from .rules import normalize_tags
 
 # 工具 slug 正则：小写字母开头，总长度 2..64，仅允许小写字母、数字、下划线或连字符
 TOOL_NAME_PATTERN = re.compile(r"^[a-z][a-z0-9_-]{1,63}$")
@@ -75,6 +77,8 @@ class ValidatedToolSpec:
     name: str
     display_name: str
     description: str
+    category_id: str
+    tags: list[str]
     visibility: str
     status: str
     http_method: str
@@ -469,6 +473,16 @@ def validate_tool_definition(payload: Mapping[str, Any]) -> ValidatedToolSpec:
         raise SkillDomainError(422, "description 须为 1-2048 个非空字符", error_code="INVALID_DESCRIPTION")
     description = raw_desc.strip()
 
+    raw_category = payload.get("category_id")
+    if raw_category is not None and not isinstance(raw_category, str):
+        raise SkillDomainError(422, "category_id 必须为字符串", error_code="INVALID_CATEGORY")
+    category_id = normalize_category_id(raw_category if raw_category is not None else DEFAULT_CATEGORY_ID)
+
+    raw_tags = payload.get("tags")
+    if raw_tags is not None and not isinstance(raw_tags, (str, list, tuple)):
+        raise SkillDomainError(422, "tags 必须为字符串数组或逗号分隔字符串", error_code="INVALID_TAGS")
+    tags = normalize_tags(raw_tags, max_count=8)
+
     visibility = payload.get("visibility", "private")
     if not isinstance(visibility, str) or visibility not in VALID_TOOL_VISIBILITIES:
         raise SkillDomainError(422, f"不支持的可见性：{visibility}", error_code="INVALID_VISIBILITY")
@@ -607,6 +621,8 @@ def validate_tool_definition(payload: Mapping[str, Any]) -> ValidatedToolSpec:
         name=name,
         display_name=display_name,
         description=description,
+        category_id=category_id,
+        tags=tags,
         visibility=visibility,
         status=status,
         http_method=http_method,
