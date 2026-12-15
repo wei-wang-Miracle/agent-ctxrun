@@ -4,7 +4,7 @@
 
 ## 1. 基础设施复用与隔离边界
 
-- **PostgreSQL 复用**：默认接入现有本地 PostgreSQL 实例的 `ctxrun` 数据库，所有表名严格使用 `skill_*` 职能域前缀（`skill_assets`、`skill_asset_versions`、`skill_interactions`、`skill_fetch_records`、`skill_user_grants`、`skill_groups`、`skill_group_members`、`skill_group_join_requests`、`skill_group_grants`、`skill_schema_migrations`），全表不启用 `ON DELETE CASCADE`。
+- **PostgreSQL 复用**：默认接入现有本地 PostgreSQL 实例的 `ctxrun` 数据库，所有表名严格使用 `skill_*` 与 `tool_*` 职能域前缀（`skill_assets`、`skill_asset_versions`、`skill_interactions`、`skill_fetch_records`、`skill_user_grants`、`skill_groups`、`skill_group_members`、`skill_group_join_requests`、`skill_group_grants`、`skill_schema_migrations`，以及 Schema v2 新增的 `tool_assets`、`tool_user_grants`、`tool_group_grants`），全表不启用 `ON DELETE CASCADE`。
 - **MinIO 复用**：默认复用现有 `agent-worker` 存储桶，通过配置前缀 `skill-hub/` 与 `agent-worker` 运行产物彻底隔离，不改动 `agent-worker` 既有读写逻辑。
 
 ## 2. 配置与启动
@@ -23,7 +23,7 @@ set -a && source .env && set +a
 PYTHONPATH=src .venv/bin/python -m skill_hub.bootstrap.cli --config config/skill-hub.example.yaml
 ```
 
-服务默认监听 `http://127.0.0.1:8012`，接口契约见 [Skill Hub 契约](../../contracts/api/skill-hub.md)。
+服务默认监听 `http://127.0.0.1:8012`，接口契约见 [Skill Hub 契约](../../contracts/api/skill-hub.md) 与 [Tool Hub 契约](../../contracts/api/tool-hub.md)。
 
 ## 3. 测试与验收
 

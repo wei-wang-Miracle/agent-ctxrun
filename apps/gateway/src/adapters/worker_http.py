@@ -98,11 +98,17 @@ class HttpWorkerClient:
             "coordination_phase": result.get("coordination_phase", "none"),
             "completion_scope": result.get("completion_scope", "goal_delivery"),
             "superseded_by_execution_id": result.get("superseded_by_execution_id"),
+            "pending_confirmation": result.get("pending_confirmation"),
         }
 
     async def control(self, user_id: str, execution_id: str, body: dict) -> dict:
         return await self.request(
             "POST", f"/v1/executions/{execution_id}/controls", user_id, json=body
+        )
+
+    async def test_run_tool(self, user_id: str, tool_id: str, body: dict) -> dict:
+        return await self.request(
+            "POST", f"/v1/tools/{tool_id}/test-run", user_id, json=body
         )
 
     async def upload(self, user_id: str, filename: str, data: bytes | BinaryIO) -> dict:

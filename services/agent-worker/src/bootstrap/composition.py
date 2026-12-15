@@ -14,11 +14,13 @@ from adapters.inbound.api import create_app
 from adapters.models.factory import create_model_adapter
 from adapters.persistence.execution_repository import SqlAlchemyExecutionRepository
 from adapters.runtime.in_process_trigger import InProcessExecutionTrigger
+from adapters.tools.http_tool_executor import HttpRegisteredToolExecutor
 from application.agent_execution import AgentExecutionRunner
 from application.control import ExecutionControl
 from application.ports.external_tools import ExternalToolsPort
 from application.ports.model import ModelPort
 from application.ports.skill_registry import SkillRegistryPort
+from application.ports.tool_registry import ToolRegistryPort
 from bootstrap.config import SandboxConfig, WorkerSettings
 
 
@@ -28,6 +30,8 @@ def create_application(
     model_adapter: ModelPort | None = None,
     skill_registry: SkillRegistryPort | None = None,
     external_tools: ExternalToolsPort | None = None,
+    tool_registry: ToolRegistryPort | None = None,
+    http_tool_executor: HttpRegisteredToolExecutor | None = None,
 ):
     """
     功能：根据已校验配置初始化所有运行环境、约束限制与 HTTP 服务实例。
@@ -43,7 +47,7 @@ def create_application(
     )
     model = model_adapter or create_model_adapter(settings.model)
 
-    # 第二步：按 `settings.skill_hub` 配置或测试注入，初始化 C2 Skill Hub 客户端。
+    # 第二步：按 `settings.skill_hub` 配置或测试注入，初始化 C2 Skill Hub 与 Tool Registry 客户端。
     resolved_skill_registry = skill_registry
     if resolved_skill_registry is None and settings.skill_hub is not None:
         from adapters.skills.skill_hub_client import HttpSkillHubClient
@@ -52,6 +56,25 @@ def create_application(
             base_url=settings.skill_hub.base_url,
             service_token=settings.skill_hub.token.get_secret_value(),
             timeout_seconds=settings.skill_hub.timeout_seconds,
+        )
+
+    resolved_tool_registry = tool_registry
+    if resolved_tool_registry is None and settings.skill_hub is not None:
+        from adapters.skills.tool_registry_client import HttpToolRegistryClient
+
+        resolved_tool_registry = HttpToolRegistryClient(
+            base_url=settings.skill_hub.base_url,
+            service_token=settings.skill_hub.token.get_secret_value(),
+            timeout_seconds=settings.skill_hub.timeout_seconds,
+        )
+
+    ext_cfg = settings.external_tools
+    resolved_http_tool_executor = http_tool_executor
+    if resolved_http_tool_executor is None:
+        resolved_http_tool_executor = HttpRegisteredToolExecutor(
+            allowed_hosts=ext_cfg.allowed_hosts if ext_cfg else (),
+            allow_private_networks=ext_cfg.allow_private_networks if ext_cfg else False,
+            max_transient_retries=ext_cfg.max_transient_retries if ext_cfg else 1,
         )
 
     # 第三步：按 `settings.external_tools` 或测试注入，初始化受权限门禁保护的 C2 外部工具适配器。
@@ -135,6 +158,8 @@ def create_application(
         ),
         skill_registry=resolved_skill_registry,
         external_tools=resolved_external_tools,
+        tool_registry=resolved_tool_registry,
+        http_tool_executor=resolved_http_tool_executor,
     )
 
     async def get_coordination_phase(execution_id: str) -> str | None:
@@ -174,6 +199,8 @@ def create_application(
         install_files(app, control, repository, store, max_input_bytes=settings.files.max_input_bytes)
     app.state.repository = repository
     app.state.model_adapter = model
+    app.state.tool_registry = resolved_tool_registry
+    app.state.http_tool_executor = resolved_http_tool_executor
     return app
 
 

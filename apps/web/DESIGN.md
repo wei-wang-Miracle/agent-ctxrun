@@ -1,667 +1,325 @@
 ---
-version: "DESIGN.md Pro"
-name: Anthropic Analysis
-analyzedBy: getdesign.md
-license: "getdesign.md License — https://getdesign.md/license"
-# Third-party analysis, not affiliated with Anthropic. Keep the analyzedBy and license lines when copying or sharing this file.
-description: "An analysis of Anthropic's design language — a quiet, editorial research-lab site on warm ivory paper, where a sans-bold lead phrase runs straight into a serif sentence, every control is a small oat-toned pill or tab, collage artwork carries all the color, and near-black bands frame the footer and the Institute pages."
+version: "2.0"
+name: "agent-ctxrun — Cursor × Tesla Fluid Tactile Design System"
+description: >-
+  融合 Cursor 的温润奶油非扁平化立体层阶与 AI 工作台语义，以及 Tesla 的 0.33s 流畅缓动、
+  通透毛玻璃浮层与碳黑精密座舱质感，为 agent-ctxrun 打造的统一前端视觉与交互设计系统。
 
 colors:
-  primary: "#141413"
-  on-primary: "#faf9f5"
-  charcoal: "#30302e"
-  control-dark: "#262624"
-  canvas: "#faf9f5"
-  surface-card: "#f5f4ed"
-  surface-strong: "#e8e6dc"
-  surface-dark: "#141413"
-  hairline: "#dedcd1"
-  hairline-strong: "#c2c0b6"
-  hairline-dark: "#3d3d3a"
-  ink: "#141413"
-  ink-muted: "#5e5d59"
-  ink-subtle: "#87867f"
-  ink-faint: "#b0aea5"
+  # Brand & Voltage Accent (Cursor Orange + Tesla Precision)
+  primary: "#f54e00"
+  primary-hover: "#e04600"
+  primary-active: "#d04200"
+  primary-soft: "rgba(245, 78, 0, 0.10)"
+  on-primary: "#ffffff"
+
+  # Secondary Precision Signal (Tesla Electric Blue — focus rings, links, live sync only)
+  accent-blue: "#3e6ae1"
+  accent-blue-soft: "rgba(62, 106, 225, 0.12)"
+
+  # Warm Editorial Surfaces (Cursor Canvas + Tactile Layer Steps)
+  canvas: "#f7f7f4"
+  canvas-soft: "#fafaf7"
+  surface-card: "#ffffff"
+  surface-raised: "#ffffff"
+  surface-strong: "#ecebe4"
+  surface-recessed: "#f0efe9"
+  surface-frost: "rgba(247, 247, 244, 0.80)"
+  surface-frost-card: "rgba(255, 255, 255, 0.84)"
+
+  # Dark Cockpit Surfaces (Tesla Carbon Dark for Inspector & Footer)
+  surface-dark: "#171a20"
+  surface-dark-elevated: "#1f232b"
+  surface-dark-control: "#262b35"
+  surface-dark-hover: "#2f3542"
+  on-dark: "#f7f7f4"
+  on-dark-muted: "#a9aeb8"
+  on-dark-subtle: "#7a808d"
+
+  # Hairlines & Tactile Borders
+  hairline: "#e6e5e0"
+  hairline-soft: "#efeee8"
+  hairline-strong: "#cfcdc4"
+  hairline-dark: "#2d323d"
+  hairline-dark-strong: "#3c4352"
+
+  # Warm Ink & Neutral Text Hierarchy
+  ink: "#26251e"
+  body: "#4c4a44"
+  body-strong: "#26251e"
+  muted: "#747167"
+  muted-soft: "#9c988e"
+
+  # Signature AI Timeline Pastels (Cursor — scoped strictly to agent stages / badges)
+  timeline-thinking: "#dfa88f"
+  timeline-thinking-bg: "#f8ebe4"
+  timeline-grep: "#9fc9a2"
+  timeline-grep-bg: "#eaf4eb"
+  timeline-read: "#9fbbe0"
+  timeline-read-bg: "#e9f0fa"
+  timeline-edit: "#c0a8dd"
+  timeline-edit-bg: "#f1ebf9"
+  timeline-done: "#c08532"
+  timeline-done-bg: "#f7efe1"
+
+  # Semantic Signals
+  semantic-success: "#1f8a65"
+  semantic-success-bg: "#e9f5f0"
+  semantic-success-line: "#b9dfd0"
+  semantic-warning: "#b7791f"
+  semantic-warning-bg: "#fbf3e4"
+  semantic-warning-line: "#ead2a6"
+  semantic-error: "#cf2d56"
+  semantic-error-bg: "#fcecef"
+  semantic-error-line: "#f0c2cd"
+
+elevation:
+  level-0: "none"
+  level-1: "0 1px 2px rgba(38, 37, 30, 0.04), inset 0 1px 0 rgba(255, 255, 255, 0.85)"
+  level-2: "0 1px 2px rgba(38, 37, 30, 0.06), 0 6px 18px -6px rgba(38, 37, 30, 0.09), inset 0 1px 0 rgba(255, 255, 255, 0.92)"
+  level-3: "0 2px 6px rgba(38, 37, 30, 0.07), 0 14px 32px -10px rgba(38, 37, 30, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.95)"
+  button-primary: "0 1px 2px rgba(208, 66, 0, 0.28), 0 4px 12px -3px rgba(245, 78, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.24)"
+  button-surface: "0 1px 2px rgba(38, 37, 30, 0.05), inset 0 1px 0 rgba(255, 255, 255, 0.90)"
+  dark-card: "0 1px 2px rgba(0, 0, 0, 0.32), 0 8px 20px -10px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.06)"
+  inset-well: "inset 0 1px 2px rgba(38, 37, 30, 0.06)"
+  focus-ring: "0 0 0 3px rgba(62, 106, 225, 0.24)"
+  focus-ring-primary: "0 0 0 3px rgba(245, 78, 0, 0.24)"
+
+motion:
+  ease-fluid: "cubic-bezier(0.5, 0, 0, 0.75)"
+  ease-out: "cubic-bezier(0.22, 1, 0.36, 1)"
+  duration-fluid: "0.33s"
+  duration-snappy: "0.22s"
+  duration-press: "0.14s"
+  blur-glass: "14px"
 
 typography:
-  display-serif:
-    fontFamily: Anthropic Serif
-    fontSize: 80px
-    fontWeight: 500
-    lineHeight: 1
-    letterSpacing: 0
-  display-sans:
-    fontFamily: Anthropic Sans
-    fontSize: 52px
-    fontWeight: 700
-    lineHeight: 56px
-    letterSpacing: 0
-  statement-sans:
-    fontFamily: Anthropic Sans
-    fontSize: 41px
-    fontWeight: 600
-    lineHeight: 51px
-    letterSpacing: -0.41px
-  statement-serif:
-    fontFamily: Anthropic Serif
-    fontSize: 41px
+  display-lg:
+    fontFamily: "'Inter', 'PingFang SC', 'Noto Sans SC', -apple-system, BlinkMacSystemFont, sans-serif"
+    fontSize: 36px
     fontWeight: 400
-    lineHeight: 51px
-    letterSpacing: -0.41px
-  heading-xl:
-    fontFamily: Anthropic Sans
-    fontSize: 42px
-    fontWeight: 600
-    lineHeight: 47px
-    letterSpacing: 0
-  heading-lg:
-    fontFamily: Anthropic Sans
-    fontSize: 33px
-    fontWeight: 700
-    lineHeight: 37px
-    letterSpacing: 0
-  heading-md:
-    fontFamily: Anthropic Sans
+    lineHeight: 1.2
+    letterSpacing: -0.72px
+  display-md:
+    fontFamily: "'Inter', 'PingFang SC', 'Noto Sans SC', -apple-system, sans-serif"
     fontSize: 26px
-    fontWeight: 700
-    lineHeight: 31px
-    letterSpacing: 0
-  heading-sm:
-    fontFamily: Anthropic Sans
-    fontSize: 21px
-    fontWeight: 700
-    lineHeight: 27px
-    letterSpacing: 0
+    fontWeight: 400
+    lineHeight: 1.25
+    letterSpacing: -0.32px
+  title-md:
+    fontFamily: "'Inter', 'PingFang SC', 'Noto Sans SC', -apple-system, sans-serif"
+    fontSize: 18px
+    fontWeight: 500
+    lineHeight: 1.38
+    letterSpacing: -0.18px
   title-sm:
-    fontFamily: Anthropic Sans
-    fontSize: 16px
-    fontWeight: 700
-    lineHeight: 21px
-    letterSpacing: 0
-  lead-serif:
-    fontFamily: Anthropic Serif
-    fontSize: 21px
-    fontWeight: 400
-    lineHeight: 31px
-    letterSpacing: 0
-  body-serif:
-    fontFamily: Anthropic Serif
-    fontSize: 17px
-    fontWeight: 400
-    lineHeight: 25.5px
-    letterSpacing: 0
-  body:
-    fontFamily: Anthropic Sans
-    fontSize: 17px
-    fontWeight: 400
-    lineHeight: 25.5px
-    letterSpacing: 0
-  body-sm:
-    fontFamily: Anthropic Sans
+    fontFamily: "'Inter', 'PingFang SC', 'Noto Sans SC', -apple-system, sans-serif"
+    fontSize: 15px
+    fontWeight: 500
+    lineHeight: 1.4
+    letterSpacing: -0.08px
+  body-md:
+    fontFamily: "'Inter', 'PingFang SC', 'Noto Sans SC', -apple-system, sans-serif"
     fontSize: 15px
     fontWeight: 400
-    lineHeight: 22px
+    lineHeight: 1.6
     letterSpacing: 0
-  caption:
-    fontFamily: Anthropic Sans
-    fontSize: 13px
+  body-sm:
+    fontFamily: "'Inter', 'PingFang SC', 'Noto Sans SC', -apple-system, sans-serif"
+    fontSize: 13.5px
     fontWeight: 400
-    lineHeight: 20px
-    letterSpacing: 0.13px
-  caption-strong:
-    fontFamily: Anthropic Sans
-    fontSize: 13px
-    fontWeight: 600
-    lineHeight: 20px
-    letterSpacing: 0.13px
-  micro:
-    fontFamily: Anthropic Sans
+    lineHeight: 1.5
+    letterSpacing: 0
+  caption-uppercase:
+    fontFamily: "'JetBrains Mono', 'SFMono-Regular', Menlo, ui-monospace, monospace"
     fontSize: 11px
-    fontWeight: 400
-    lineHeight: 16.5px
-    letterSpacing: 0.2px
-  label-mono:
-    fontFamily: Anthropic Mono
-    fontSize: 13px
-    fontWeight: 400
-    lineHeight: 20px
-    letterSpacing: 0.13px
-  mono-xs:
-    fontFamily: Anthropic Mono
-    fontSize: 11px
-    fontWeight: 400
-    lineHeight: 16.5px
-    letterSpacing: 0.2px
+    fontWeight: 500
+    lineHeight: 1.4
+    letterSpacing: 0.7px
+    textTransform: uppercase
   code:
-    fontFamily: JetBrains Mono
+    fontFamily: "'JetBrains Mono', 'Fira Code', Menlo, ui-monospace, monospace"
     fontSize: 13px
     fontWeight: 400
-    lineHeight: 25.5px
+    lineHeight: 1.55
+    letterSpacing: 0
+  button:
+    fontFamily: "'Inter', 'PingFang SC', 'Noto Sans SC', -apple-system, sans-serif"
+    fontSize: 13.5px
+    fontWeight: 500
+    lineHeight: 1.0
     letterSpacing: 0
 
 rounded:
   none: 0px
   xs: 4px
-  sm: 8px
-  md: 10px
+  sm: 6px
+  md: 8px
   lg: 12px
   xl: 16px
-  full: 9999px
+  pill: 9999px
 
 spacing:
   xxs: 4px
   xs: 8px
   sm: 12px
-  md: 16px
+  base: 16px
+  md: 20px
   lg: 24px
   xl: 32px
   xxl: 48px
-  gutter: 80px
-  section: 96px
-
-components:
-  button-primary:
-    backgroundColor: "{colors.primary}"
-    textColor: "{colors.on-primary}"
-    typography: "{typography.body}"
-    rounded: "{rounded.md}"
-    padding: 12px 24px
-    height: 36px
-  button-secondary:
-    backgroundColor: "{colors.surface-strong}"
-    textColor: "{colors.charcoal}"
-    typography: "{typography.body}"
-    rounded: "{rounded.md}"
-    padding: 12px 24px
-    height: 36px
-  button-wide:
-    backgroundColor: "{colors.surface-strong}"
-    textColor: "{colors.charcoal}"
-    typography: "{typography.body}"
-    rounded: "{rounded.md}"
-    padding: 12px 20px 12px 24px
-    height: 36px
-  button-light:
-    backgroundColor: "{colors.canvas}"
-    textColor: "{colors.ink}"
-    typography: "{typography.body}"
-    rounded: "{rounded.md}"
-    padding: 12px 24px
-    height: 36px
-  button-graphite:
-    backgroundColor: "{colors.charcoal}"
-    textColor: "{colors.on-primary}"
-    typography: "{typography.body}"
-    rounded: "{rounded.md}"
-    padding: 12px 24px
-    height: 36px
-  button-small:
-    backgroundColor: "{colors.surface-strong}"
-    textColor: "{colors.charcoal}"
-    typography: "{typography.caption}"
-    rounded: "{rounded.sm}"
-    padding: 8px 12px 8px 16px
-    height: 28px
-  button-small-dark:
-    backgroundColor: "{colors.charcoal}"
-    textColor: "{colors.on-primary}"
-    typography: "{typography.caption}"
-    rounded: "{rounded.sm}"
-    padding: 8px 12px 8px 16px
-    height: 28px
-  button-icon:
-    backgroundColor: "{colors.surface-card}"
-    textColor: "{colors.hairline-dark}"
-    rounded: "{rounded.sm}"
-    padding: 8px
-    size: 28px
-  button-media-control:
-    backgroundColor: "{colors.control-dark}"
-    textColor: "{colors.on-primary}"
-    rounded: "{rounded.md}"
-    size: 36px
-  button-related:
-    backgroundColor: "{colors.surface-strong}"
-    textColor: "{colors.charcoal}"
-    typography: "{typography.caption}"
-    rounded: "{rounded.full}"
-    width: 36px
-    height: 18px
-  announcement-card:
-    backgroundColor: "{colors.surface-card}"
-    textColor: "{colors.ink}"
-    typography: "{typography.heading-sm}"
-    rounded: "{rounded.xl}"
-    padding: 32px
-  spec-row:
-    textColor: "{colors.ink}"
-    typography: "{typography.body}"
-    rounded: "{rounded.none}"
-    padding: 12px 2px
-    height: 51px
-  feature-tile:
-    textColor: "{colors.ink}"
-    typography: "{typography.heading-sm}"
-    rounded: "{rounded.xs}"
-  article-grid-card:
-    textColor: "{colors.ink}"
-    typography: "{typography.title-sm}"
-    rounded: "{rounded.xs}"
-  release-row:
-    textColor: "{colors.ink}"
-    typography: "{typography.heading-sm}"
-    rounded: "{rounded.none}"
-    padding: 24px 0 32px
-  testimonial-card:
-    backgroundColor: "{colors.surface-card}"
-    textColor: "{colors.ink}"
-    typography: "{typography.body-serif}"
-    rounded: "{rounded.lg}"
-    padding: 32px
-  team-card:
-    textColor: "{colors.ink}"
-    typography: "{typography.heading-sm}"
-    rounded: "{rounded.none}"
-    padding: 24px 0 0
-  problem-column:
-    backgroundColor: "{colors.surface-dark}"
-    textColor: "{colors.on-primary}"
-    typography: "{typography.title-sm}"
-    rounded: "{rounded.none}"
-    padding: 16px 0 0
-  feature-article:
-    textColor: "{colors.ink}"
-    typography: "{typography.heading-lg}"
-    rounded: "{rounded.none}"
-    padding: 16px 0 0
-  badge-new:
-    backgroundColor: "{colors.primary}"
-    textColor: "{colors.on-primary}"
-    typography: "{typography.micro}"
-    rounded: "{rounded.xs}"
-    padding: 2px 8px
-    height: 21px
-  code-chip:
-    backgroundColor: "{colors.surface-strong}"
-    textColor: "{colors.charcoal}"
-    typography: "{typography.code}"
-    rounded: "{rounded.xs}"
-    padding: 3px 4px
-  faq-row:
-    textColor: "{colors.ink}"
-    typography: "{typography.title-sm}"
-    rounded: "{rounded.none}"
-    padding: 16px 0
-  search-input:
-    backgroundColor: "{colors.surface-card}"
-    textColor: "{colors.ink}"
-    typography: "{typography.caption}"
-    rounded: "{rounded.sm}"
-    padding: 0 16px 0 36px
-    height: 30px
-    width: 240px
-  search-input-dark:
-    backgroundColor: "{colors.control-dark}"
-    textColor: "{colors.on-primary}"
-    typography: "{typography.caption}"
-    rounded: "{rounded.sm}"
-    padding: 0 16px 0 36px
-    height: 30px
-    width: 240px
-  select-filter:
-    backgroundColor: "{colors.surface-card}"
-    textColor: "{colors.hairline-dark}"
-    typography: "{typography.caption}"
-    rounded: "{rounded.sm}"
-    padding: 8px 12px 8px 16px
-    height: 28px
-  select-filter-dark:
-    backgroundColor: "{colors.control-dark}"
-    textColor: "{colors.on-primary}"
-    typography: "{typography.caption}"
-    rounded: "{rounded.sm}"
-    padding: 8px 12px 8px 16px
-    height: 28px
-  nav-bar:
-    backgroundColor: "{colors.canvas}"
-    textColor: "{colors.ink}"
-    height: 84px
-  nav-bar-dark:
-    backgroundColor: "{colors.surface-dark}"
-    textColor: "{colors.on-primary}"
-    height: 84px
-  nav-pill:
-    backgroundColor: "{colors.surface-card}"
-    textColor: "{colors.hairline-dark}"
-    typography: "{typography.caption}"
-    rounded: "{rounded.full}"
-    padding: 8px 12px 8px 16px
-    height: 28px
-  nav-pill-active:
-    backgroundColor: "{colors.surface-strong}"
-    textColor: "{colors.charcoal}"
-    typography: "{typography.caption}"
-    rounded: "{rounded.full}"
-    padding: 8px 12px 8px 16px
-    height: 28px
-  nav-pill-dark:
-    backgroundColor: "{colors.control-dark}"
-    textColor: "{colors.on-primary}"
-    typography: "{typography.caption}"
-    rounded: "{rounded.full}"
-    padding: 8px 12px 8px 16px
-    height: 28px
-  nav-pill-dark-active:
-    backgroundColor: "{colors.charcoal}"
-    textColor: "{colors.on-primary}"
-    typography: "{typography.caption}"
-    rounded: "{rounded.full}"
-    padding: 8px 12px 8px 16px
-    height: 28px
-  footer:
-    backgroundColor: "{colors.surface-dark}"
-    textColor: "{colors.ink-subtle}"
-    typography: "{typography.caption}"
-  footer-accordion-row:
-    backgroundColor: "{colors.surface-dark}"
-    textColor: "{colors.ink-subtle}"
-    typography: "{typography.body}"
-    rounded: "{rounded.none}"
-    padding: 12px 0
-    height: 52px
-  hero-statement:
-    backgroundColor: "{colors.canvas}"
-    textColor: "{colors.ink}"
-    typography: "{typography.statement-serif}"
-  media-hero:
-    backgroundColor: "{colors.surface-dark}"
-    textColor: "{colors.on-primary}"
-    typography: "{typography.display-serif}"
-    rounded: "{rounded.none}"
-  section-count-bar:
-    textColor: "{colors.ink}"
-    typography: "{typography.label-mono}"
-    padding: 24px 0
-  article-table:
-    backgroundColor: "{colors.surface-dark}"
-    textColor: "{colors.on-primary}"
-    typography: "{typography.caption-strong}"
-    rounded: "{rounded.none}"
-    padding: 16px 0
 ---
 
-## Overview
+# agent-ctxrun 前端设计系统（Cursor × Tesla 融合规范）
 
-Anthropic's site reads like a printed research journal. The page is warm ivory paper (`{colors.canvas}`, #faf9f5), text is a soft near-black (`{colors.ink}`), and the chrome has no brand hue: every control is a tone of oat or charcoal. Color arrives only through collage artwork on cards (engravings, grids, scraps of yellow, green and red paper) and the hero video, so the interface steps back and the writing and art speak.
+## 1. 设计理念与视觉氛围
 
-Typography carries the identity. Page leads open with a few words in bold Anthropic Sans and continue, at the same size, in Anthropic Serif: "AI research and products that put safety at the frontier." turns into a serif paragraph. Model-page prose is serif; navigation, cards, buttons and metadata are sans; counters and table headers use uppercase Anthropic Mono.
+本设计系统将 **Cursor 的非扁平化温润工作台层次** 与 **Tesla 的流畅精密交互体验** 深度融合，替代原有的纯扁平象牙纸与衬线排版风格，使 `agent-ctxrun` 呈现为一款兼具温度、触感纵深与极速流畅反馈的现代 AI 工程工作台：
 
-Density is low and the grid strict: a 1280px column with 80px gutters, cards in rows of three or four separated by 1px hairlines. The rhythm is light, light, dark: ivory bands end in a near-black `{colors.surface-dark}` footer, and the Institute page inverts this, setting one light editorial band between dark ones.
+1. **温润奶油底床 + 非扁平立体层阶（来自 Cursor 的进化）**
+   - 页面基底层采用 Cursor 温润奶油画布（`#f7f7f4`），内嵌功能区采用柔奶油（`#fafaf7`），可交互卡片与输入舱采用纯白抬升表面（`#ffffff`）。
+   - 摒弃完全扁平的同色堆叠，通过 **1px 暖色精密描边 + 顶部 1px 物理微高光（`inset 0 1px 0`）+ 轻柔多阶环境投影** 建立清晰的“物理面板纵深”，让按钮、卡片、输入框、代码块和抽屉具备真实可按压的触感（Tactile Surface），同时克制而不油腻。
+2. **0.33s 流畅动效与通透毛玻璃浮层（来自 Tesla）**
+   - 沿用 Tesla 标志性的 **`0.33s cubic-bezier(0.5, 0, 0, 0.75)`** 黄金缓动曲线与 `0.22s` 轻快微交互，确保所有背景色、边框色、阴影纵深、抽屉滑入和状态切换如丝般顺滑。
+   - 顶部导航栏与底部悬浮对话输入舱采用 **半透明毛玻璃浮层**（`backdrop-filter: blur(14px)`），在滚动长对话或浏览市场卡片时保持通透流动的空间感。
+   - 右侧内核检查台与市场收尾区采用 **Tesla Carbon Dark（`#171a20`）** 深邃碳黑座舱风，搭配 `#1f232b` 微浮雕暗色卡片与顶部微弱玻璃高光，与左侧亮色奶油画布形成利落的昼夜分区。
+3. **单一品牌电压色 + AI 阶段粉彩语义**
+   - **Cursor Orange（`#f54e00`）** 为唯一品牌主电压色，专用于核心主 CTA（发送、登录主按钮、发布技能、确认主操作）与品牌标记，克制使用以保持高级感。
+   - **Tesla Electric Blue（`#3e6ae1`）** 仅作为精密交互辅助信号（键盘聚焦环、链接悬停高亮、正在同步提示），绝不与橙色按钮同屏竞艳。
+   - **Cursor AI 阶段粉彩五色**（Thinking 蜜桃 `#dfa88f`、Grep 薄荷 `#9fc9a2`、Read 雾蓝 `#9fbbe0`、Edit 薰衣草 `#c0a8dd`、Done 暖金 `#c08532`）专用于 Agent 执行时间线、执行阶段标签、HTTP 方法徽章与检查台状态语义。
 
-**Key Characteristics:**
-- Ivory canvas with oat surfaces (`{colors.surface-card}`, `{colors.surface-strong}`) and no chromatic accent in the interface.
-- Sans-bold lead phrase flowing into a serif sentence at 41px.
-- Small controls: 28px pill navigation, 28px tabs, 36px buttons at 10px radius.
-- Hairline-ruled lists and grids instead of shadows or bordered cards.
-- Near-black bands for the footer, the Institute hero and the article table.
+---
 
-## Colors
+## 2. 色彩系统与角色规范
 
-### Brand & Accent
-- **Ink Fill** (`{colors.primary}` — #141413): the model-page "Try Claude" button and the "NEW" badge.
-- **Paper on Ink** (`{colors.on-primary}` — #faf9f5): labels on dark buttons and pills, and all text on dark bands.
-- **Charcoal** (`{colors.charcoal}` — #30302e): the "Try Claude" button over the hero video, the active dark nav pill, and labels on oat buttons.
-- **Control Dark** (`{colors.control-dark}` — #262624): dark nav pills, filter tabs, search field and the video pause button.
+### 2.1 品牌与交互信号色
 
-### Surface
-- **Ivory Canvas** (`{colors.canvas}` — #faf9f5): the page, the light header, and light buttons on dark media.
-- **Oat Card** (`{colors.surface-card}` — #f5f4ed): announcement and testimonial cards, nav pills, filter tabs and the search field.
-- **Oat Strong** (`{colors.surface-strong}` — #e8e6dc): secondary and small buttons, the active nav pill, code chips, and outlines of light pills.
-- **Ink Band** (`{colors.surface-dark}` — #141413): the footer, the Institute hero and table, and the video frame.
-- **Hairline** (`{colors.hairline}` — #dedcd1): list and grid rules, spec-row dividers and button outlines on light bands.
-- **Strong Hairline** (`{colors.hairline-strong}` — #c2c0b6): the divider between FAQ questions.
-- **Dark Hairline** (`{colors.hairline-dark}` — #3d3d3a): rules on dark bands, dark-control outlines, and light nav pill labels.
-
-### Text
-- **Ink** (`{colors.ink}` — #141413): headings, statements, long-form serif copy and card titles.
-- **Muted** (`{colors.ink-muted}` — #5e5d59): dates, categories, card descriptions and attributions.
-- **Subtle** (`{colors.ink-subtle}` — #87867f): footer links, footer accordion labels and Institute problem descriptions.
-- **Faint** (`{colors.ink-faint}` — #b0aea5): mono section labels on dark bands, such as "PROBLEMS WE'RE WORKING ON".
-
-## Typography
-
-### Font Family
-Three proprietary families: Anthropic Sans for interface and headings, Anthropic Serif (a serif) for statements, model-page body and quotes, and Anthropic Mono for uppercase counters and table headers. Inline code uses JetBrains Mono. Sizes are fluid; the values below are measured at a 1440px viewport.
-
-### Hierarchy
-
-| Token | Size | Weight | Line height | Letter spacing | Use |
-|---|---|---|---|---|---|
-| `{typography.display-serif}` | 80px | 500 | 1 | 0 | Hero video title "Claude Fable 5.2 and Mythos 5.2" |
-| `{typography.display-sans}` | 52px | 700 | 56px | 0 | "The Anthropic Institute" |
-| `{typography.statement-sans}` | 41px | 600 | 51px | -0.41px | Bold lead phrase of page statements |
-| `{typography.statement-serif}` | 41px | 400 | 51px | -0.41px | Serif continuation of statements |
-| `{typography.heading-xl}` | 42px | 600 | 47px | 0 | "Explore work from other teams" |
-| `{typography.heading-lg}` | 33px | 700 | 37px | 0 | "Scenarios for our economic future" |
-| `{typography.heading-md}` | 26px | 700 | 31px | 0 | Model-page sections, "Availability and pricing" |
-| `{typography.heading-sm}` | 21px | 700 | 27px | 0 | Card and sub-section titles |
-| `{typography.title-sm}` | 16px | 700 | 21px | 0 | Grid card titles, FAQ questions |
-| `{typography.lead-serif}` | 21px | 400 | 31px | 0 | Institute intro, model subtitles |
-| `{typography.body-serif}` | 17px | 400 | 25.5px | 0 | Model-page prose, testimonial quotes |
-| `{typography.body}` | 17px | 400 | 25.5px | 0 | Base text, 36px button labels |
-| `{typography.body-sm}` | 15px | 400 | 22px | 0 | Card descriptions |
-| `{typography.caption}` | 13px | 400 | 20px | 0.13px | Pills, tabs, dates, footer links |
-| `{typography.caption-strong}` | 13px | 600 | 20px | 0.13px | Article-table titles |
-| `{typography.micro}` | 11px | 400 | 16.5px | 0.2px | "NEW" badge, copyright |
-| `{typography.label-mono}` | 13px | 400 | 20px | 0.13px | "50 ARTICLES", uppercase |
-| `{typography.mono-xs}` | 11px | 400 | 16.5px | 0.2px | Table headers, "01 / 21", uppercase |
-| `{typography.code}` | 13px | 400 | 25.5px | 0 | Inline model IDs |
-
-### Principles
-The sans-to-serif switch inside one sentence is the signature: the bold sans names the subject, the serif explains it, and both share size, line height and the -0.41px tracking so the join is seamless. Serif is reserved for reading (statements, model-page prose, quotes); sans handles anything you scan or click. Text stays at 400, headings at 600–700; small text tracks slightly open. Mono appears only uppercase, as a quiet index voice.
-
-### Note on Font Substitutes
-Anthropic Sans, Serif and Mono are not public: substitute Inter, Source Serif 4 and JetBrains Mono.
-
-## Layout
-
-### Spacing System
-An 8px base: 4–48px for components, an 80px page gutter (`{spacing.gutter}`) and 96px between sections (`{spacing.section}`). Cards pad 32px.
-
-### Grid & Container
-A 1280px content column. The home uses three 416px announcement cards and four 308px feature tiles; research grids run four columns; model pages narrow prose to a centred 632px column; the Institute hero splits into two 632px halves.
-
-### Whitespace Philosophy
-Space separates and hairlines group: generous gaps around statements, tight ruled lists, so the eye reads blocks rather than boxes.
-
-### Responsive Strategy
-
-#### Breakpoints
-| Name | Width | Behavior |
+| Token | 色值 | 角色与使用边界 |
 |---|---|---|
-| Wide | 1440px+ | Fixed 1280px column with 80px gutters |
-| Desktop | 1024–1439px | Fluid type scales down with the viewport |
-| Tablet | 768–1023px | Grids drop from four to two columns |
-| Mobile | below 768px | Single column; nav pills give way to the menu button |
+| `--primary` | `#f54e00` | Cursor Orange 主电压色：发送键、核心 CTA、品牌徽标、关键激活指示 |
+| `--primary-hover` | `#e04600` | 主 CTA 悬停态 |
+| `--primary-active` | `#d04200` | 主 CTA 按压态 |
+| `--accent-blue` | `#3e6ae1` | Tesla Electric Blue：键盘焦点环、文本链接激活、运行中精密脉冲 |
 
-#### Touch Targets
-Pills, tabs and icon buttons are 28px and buttons 36px; mobile spacing adds hit area.
+### 2.2 亮色非扁平表面层阶（Surface Ladder）
 
-#### Collapsing Strategy
-The footer is an accordion even on desktop; carousels page horizontally.
+| 层级 | Token | 色值 | 用途 |
+|---|---|---|---|
+| Level 0 底层画布 | `--canvas` | `#f7f7f4` | 主页面底床、登录页、工作台画布 |
+| Level 1 柔奶油窗格 | `--canvas-soft` | `#fafaf7` | 侧边栏、代码块内腔、文件树面板 |
+| Level 1.5 内凹槽位 | `--surface-recessed` | `#f0efe9` | 分段控件轨道、输入框微凹态、次级芯片底色 |
+| Level 2 立体纯白卡片 | `--surface-card` | `#ffffff` | 技能卡片、建议卡片、用户气泡、Composer 输入舱、表单面板 |
+| Level 2.5 强调中性面 | `--surface-strong` | `#ecebe4` | 胶囊悬停面、选中行背景、标签芯片底色 |
+| Level 3 悬浮毛玻璃 | `--surface-frost` | `rgba(247, 247, 244, 0.80)` | 顶栏与滚动过渡层（配 `blur(14px)`） |
 
-#### Image Behavior
-Card art keeps a 4px radius and fixed aspect; the video fills its band.
+### 2.3 暗色精密座舱表面（Inspector & Footer）
 
-## Elevation & Depth
-
-| Level | Treatment | Use |
+| Token | 色值 | 用途 |
 |---|---|---|
-| 0 | Flat on `{colors.canvas}` | Statements, lists, grids |
-| 1 | `{colors.surface-card}` fill, no shadow | Announcement and testimonial cards |
-| 2 | 1px `{colors.hairline}` outline on an oat fill | Buttons, pills, tabs, inputs |
-| 3 | `{colors.surface-dark}` band | Footer, Institute hero, video frame |
+| `--surface-dark` | `#171a20` | 右侧内核检查台底色、收尾页脚 |
+| `--surface-dark-elevated` | `#1f232b` | 检查台内立体 `trace-card` |
+| `--surface-dark-control` | `#262b35` | 暗色按钮、暗色标签芯片 |
+| `--hairline-dark` | `#2d323d` | 暗色模块 1px 细线分隔 |
+| `--on-dark` | `#f7f7f4` | 暗色区主文本与数值 |
+| `--on-dark-muted` | `#a9aeb8` | 暗色区次级描述与代码摘要 |
+| `--on-dark-subtle` | `#7a808d` | 暗色区字段标签与空状态提示 |
 
-### Decorative Depth
-No shadows: depth comes from tone steps (ivory, oat, ink) and collage textures.
+### 2.4 文字与边界细线
 
-## Shapes
-
-### Border Radius Scale
-| Token | Value | Use |
+| Token | 色值 | 用途 |
 |---|---|---|
-| `{rounded.none}` | 0px | Rows, bands, the video frame |
-| `{rounded.xs}` | 4px | Card art, "NEW" badge, code chips |
-| `{rounded.sm}` | 8px | Small buttons, tabs, search field, icon buttons |
-| `{rounded.md}` | 10px | 36px buttons, pause control |
-| `{rounded.lg}` | 12px | Testimonial cards |
-| `{rounded.xl}` | 16px | Announcement cards |
-| `{rounded.full}` | 9999px | Nav pills, related-dots button |
+| `--ink` | `#26251e` | 主标题、正文强调、深色次级主按钮（暖近黑，非死黑） |
+| `--body` | `#4c4a44` | 常规正文与说明文字（对比度 > 7:1） |
+| `--muted` | `#747167` | 辅助信息、时间戳、副标题（对比度 >= 4.5:1） |
+| `--muted-soft` | `#9c988e` | 占位符与禁用文字 |
+| `--hairline` | `#e6e5e0` | 默认 1px 分隔线与卡片边框 |
+| `--hairline-strong` | `#cfcdc4` | 悬停边框、输入舱外框、强调描边 |
 
-### Photography Geometry
-Collage art sits in portrait tiles on the home (308px wide) and square tiles in research grids, all at 4px. The featured carousel image is a wide 848px landscape.
+### 2.5 AI 执行时间线粉彩与语义色
 
-## Components
+| 语义 | 主色 | 柔底色 | 用途 |
+|---|---|---|---|
+| Thinking / Paused | `#dfa88f` | `#f8ebe4` | 思考中、等待确认、暂停阶段 |
+| Grep / GET | `#9fc9a2` | `#eaf4eb` | 检索阶段、只读查询方法 |
+| Read / Running | `#9fbbe0` | `#e9f0fa` | 读取上下文、活跃工具执行 |
+| Edit / Write | `#c0a8dd` | `#f1ebf9` | 编辑/写操作、POST/PUT/PATCH 标记 |
+| Done / Verified | `#c08532` | `#f7efe1` | 完结归档、版本发布态 |
+| Success | `#1f8a65` | `#e9f5f0` | 核验通过、Worker 在线、成功提示 |
+| Error | `#cf2d56` | `#fcecef` | 执行失败、拒绝/删除、错误横幅 |
 
-### Buttons
+---
 
-**`button-primary`** — "Try Claude" under the "Claude Opus" title on model pages.
-- `{colors.primary}` fill, `{colors.on-primary}` label in `{typography.body}`, `{rounded.md}`, padding 12px 24px, 36px tall, 1px border in the fill color; `button-secondary` sits 12px to its right.
+## 3. 排版规范
 
-**`button-secondary`** — "Get API access" beside "Try Claude".
-- `{colors.surface-strong}` fill, `{colors.charcoal}` label in `{typography.body}`, `{rounded.md}`, padding 12px 24px, 36px tall, with a 1px `{colors.hairline}` outline.
+### 3.1 字体栈
+- **UI & 阅读主字体**：`'Inter', 'PingFang SC', 'Noto Sans SC', -apple-system, BlinkMacSystemFont, sans-serif`
+  - 全面转向现代精密无衬线体系（移除旧版衬线体混排），兼顾 Cursor 的杂志级呼吸感与 Tesla 的工程化清晰度。
+- **代码与元数据等宽字体**：`'JetBrains Mono', 'Fira Code', Menlo, ui-monospace, monospace`
+  - 覆盖所有代码块、行内代码、执行 ID、时间线标签、HTTP Method、SHA 摘要与数值统计（启用 `font-variant-numeric: tabular-nums` 防止数字跳动）。
 
-**`button-wide`** — "Read announcement →" closing each home announcement card.
-- `{colors.surface-strong}` fill, `{colors.charcoal}` label in `{typography.body}`, `{rounded.md}`, padding 12px 20px 12px 24px, 36px tall, full 352px card width, trailing arrow, 1px `{colors.hairline}` outline.
+### 3.2 字号与字重克制原则
+- **克制字重**：大标题保持 `400`–`500` 配合微负字距（`-0.02em` ~ `-0.01em`），呈现冷静自信的杂志/展厅气质；常规正文 `400`；控件与卡片标题 `500`–`600`，避免沉重的 `700+` 堆砌。
+- **统一阅读节奏**：工作台正文 `15px / 1.65`，界面控件 `13.5px`，等宽徽章与元数据 `11px` 大写并加 `0.06em` 字距。
 
-**`button-light`** — "Read more" over the hero video; "Our research agenda" on the Institute hero.
-- `{colors.canvas}` fill, `{colors.ink}` label in `{typography.body}`, `{rounded.md}`, padding 12px 24px, 36px tall, border in the fill color; used only on dark ground.
+---
 
-**`button-graphite`** — "Try Claude" beside "Read more" in the hero video.
-- `{colors.charcoal}` fill, `{colors.on-primary}` label in `{typography.body}`, `{rounded.md}`, padding 12px 24px, 36px tall, border in the fill color: the darker partner of `button-light`.
+## 4. 非扁平立体深度与动效规范
 
-**`button-small`** — "View more →" under releases and "See more ↓" under research grids.
-- `{colors.surface-strong}` fill, `{colors.charcoal}` label in `{typography.caption}`, `{rounded.sm}`, padding 8px 12px 8px 16px, 28px tall, 1px `{colors.hairline}` outline, 16px arrow after the label.
+### 4.1 立体层阶（Tactile Elevation）
+拒绝扁平死板，也拒绝高饱和厚重投影；采用「精细描边 + 顶部 1px 高光 + 双层柔和阴影」：
+- **静态立体卡片（Level 2）**：白底 + `1px solid var(--hairline)` + 顶部 `inset 0 1px 0 rgba(255,255,255,0.92)` + 贴底接触影与柔散环境影。
+- **悬停抬升（Level 3）**：边框过渡至 `--hairline-strong`，`translateY(-1.5px)` 轻盈上浮，阴影平滑延展。
+- **按压回弹（Press Feedback）**：`:active` 时 `scale(0.985)` 与阴影收敛，形成真实按键阻尼感。
+- **内凹控件（Inset Well）**：输入框与分段轨道使用极轻内阴影 `inset 0 1px 2px rgba(38, 37, 30, 0.05)`，与凸起按钮形成明确凹凸对比。
 
-**`button-small-dark`** — "See more ↓" under the Institute article table.
-- `{colors.charcoal}` fill, `{colors.on-primary}` label in `{typography.caption}`, `{rounded.sm}`, padding 8px 12px 8px 16px, 28px tall, border in the fill color.
+### 4.2 流畅动效（Tesla Motion + Modern Web Guidance）
+- **标准时长与曲线**：颜色/边框/阴影切换统一 `0.33s cubic-bezier(0.5, 0, 0, 0.75)`；位移与微缩放使用 `0.22s cubic-bezier(0.22, 1, 0.36, 1)`，仅动画合成器属性（`transform` / `opacity`）与视觉色值。
+- **离散弹层入场**：`<dialog>` 抽屉使用 `@starting-style` + `transition-behavior: allow-discrete` 实现顺滑侧滑与遮罩淡入。
+- **无障碍与减弱动效**：所有位移动效、脉冲与侧滑动画默认在 `@media (prefers-reduced-motion: no-preference)` 下启用；在减弱动效模式下保留颜色/边框的清晰状态切换且保证元素终态完全可见。
 
-**`button-icon`** — carousel arrows around "01 / 21", and the header search and menu buttons.
-- `{colors.surface-card}` fill, `{colors.hairline-dark}` glyph, `{rounded.sm}`, padding 8px, a 28px square with a 1px `{colors.surface-strong}` outline.
+---
 
-**`button-media-control`** — the pause button in the hero video's bottom-right corner.
-- `{colors.control-dark}` fill, `{colors.on-primary}` pause glyph, `{rounded.md}`, a 36px square with a 1px `{colors.hairline-dark}` outline, 16px in from the edges.
+## 5. 核心组件设计规范
 
-**`button-related`** — the "···" control before every card's category and date.
-- `{colors.surface-strong}` fill, `{colors.charcoal}` dots in `{typography.caption}`, `{rounded.full}`, 36px wide, 18px tall, 1px `{colors.hairline}` outline; category and date follow in `{colors.ink-muted}`.
+### 5.1 毛玻璃悬浮顶栏（Topbar）
+- 高度 `56px`，采用 `var(--surface-frost)` + `backdrop-filter: blur(14px)`，底部 `1px solid var(--hairline)` + 极轻底影。
+- 品牌徽标采用 Cursor Orange 微立体方徽（`8px` 圆角 + 顶部微高光）；导航项采用立体胶囊按钮（`height: 30px`，圆角 `9999px`），激活态采用纯白抬升胶囊或碳黑高对比态，过渡流畅。
 
-### Cards & Containers
+### 5.2 按钮体系（Tactile Controls）
+- **Primary CTA（Cursor Orange）**：高度 `36px`（登录页 `40px`），圆角 `8px`，填充 `#f54e00` 配专属橙色微光投影与顶部高光，仅在每屏主操作使用。
+- **Carbon Primary（工作台高频主操作）**：如侧边栏「新建任务」，填充 `#26251e` 暖碳黑配顶部微光，高频不刺眼，悬停柔滑过渡至 `#171a20` 或带橙色微点睛。
+- **Surface Secondary（立体白按钮）**：纯白底 + `1px solid var(--hairline)` + `button-surface` 阴影，悬停边框加深并微抬。
+- **紧凑操作按钮（`28px`–`30px`）**：统一 `6px`–`8px` 圆角、清晰 hover/active/focus-visible 四态。
 
-**`announcement-card`** — the three model cards on the home page ("Introducing Claude Opus 5.5").
-- `{colors.surface-card}` fill, `{colors.ink}` title in `{typography.heading-sm}`, `{rounded.xl}`, padding 32px, 416px wide: dots row, title, `{typography.body-sm}` description, two `spec-row` lines, `button-wide`.
+### 5.3 常驻底部输入舱（Composer）
+- 融合 Tesla 底部常驻对话条与 Cursor 悬浮输入窗格：纯白微立体圆角舱体（`14px` 圆角），底部柔奶油渐变护罩防止内容硬截断；聚焦时外框平滑转为暖橙/电光蓝聚焦环，顶部带柔和立体浮升。
+- 工具芯片栏（`.tool-chip-bar`）采用胶囊芯片，选中时呈现立体深色或橙色指示点。
 
-**`spec-row`** — "Model Details" and "System Card" lines in announcement cards.
-- No fill, `{colors.ink}` text in `{typography.body}`, `{rounded.none}`, padding 12px 2px, 51px tall, 1px `{colors.hairline}` top rule; label left, links ("Opus →", "View ↓") right.
+### 5.4 右侧碳黑精密检查台（Inspector）
+- 底色 `#171a20`，内部 `trace-card` 采用 `#1f232b` + `10px` 圆角 + `dark-card` 顶部玻璃高光线，信息密度高而视觉通透。
+- 预算进度条采用微发光橙/蓝梯度填充，状态徽章使用清晰的粉彩/语义指示点。
 
-**`feature-tile`** — the four "Learn more" tiles on the home page (Institute, Alignment, Policy).
-- No fill; dots row, portrait collage art at `{rounded.xs}`, a `{colors.ink}` title in `{typography.heading-sm}`, then a `{typography.caption}` description in `{colors.ink-muted}`.
+### 5.5 卡片与列表（Skill Hub / Tool Hub）
+- Skill 卡片采用纯白非扁平抬升卡片（`12px` 圆角，`22px` 内边距），悬停轻盈上浮 `2px` 并点亮顶部边框高光；底部元数据条用 `1px` 细线分隔。
+- Tool Hub 列表项与详情卡片升级为白底微立体面板，HTTP Method 徽章按读写语义映射 Cursor 粉彩（`GET` 薄荷、`POST/PUT/PATCH` 薰衣草、`DELETE` 玫瑰红），写确认横幅（`.confirm-banner`）采用暖金微浮雕警示卡片。
 
-**`article-grid-card`** — each post in the four-column research grid.
-- No fill; dots and date row, square collage art at `{rounded.xs}`, then a two- or three-line title in `{typography.title-sm}` `{colors.ink}`; rows stack about 48px apart.
+### 5.6 原生浏览器 UI 主题化
+- 根元素设置 `color-scheme: light` 与 `accent-color: var(--primary)`。
+- 选中文本 `::selection` 采用柔橙底色（`rgba(245, 78, 0, 0.16)`）配暖墨黑文字。
+- 滚动条使用 `scrollbar-color` 统一暖灰/暗碳配色，保持默认原生宽度不缩窄点击热区。
 
-**`release-row`** — each release in the model-page "Announcements" list.
-- No fill, `{colors.ink}` title in `{typography.heading-sm}`, `{rounded.none}`, padding 24px 0 32px, 1px `{colors.hairline}` top rule; date, `{typography.body}` summary, then `button-small`.
+---
 
-**`testimonial-card`** — "Hear from our customers" quotes (GitHub, Clio).
-- `{colors.surface-card}` fill, quote in `{typography.body-serif}` `{colors.ink}`, `{rounded.lg}`, padding 32px, 409px wide; logo over a hairline at the top, name and role in `{colors.ink-muted}` below.
-
-**`team-card`** — "Economics", "Engineering", "Frontier Red Team" under "Explore work from other teams".
-- No fill, `{colors.ink}` title in `{typography.heading-sm}`, `{rounded.none}`, padding 24px 0 0, 1px `{colors.hairline}` top rule; line-art icon left, "28 posts" and a description below.
-
-**`problem-column`** — the four "Problems we're working on" columns ("AI, jobs, and the economy.").
-- `{colors.surface-dark}` ground, `{colors.on-primary}` title in `{typography.title-sm}`, `{rounded.none}`, padding 16px 0 0, 1px `{colors.hairline-dark}` top rule, `{typography.body-sm}` question in `{colors.ink-subtle}`.
-
-**`feature-article`** — the Institute lead story "Scenarios for our economic future".
-- No fill, `{colors.ink}` headline in `{typography.heading-lg}`, `{rounded.none}`, padding 16px 0 0, 1px `{colors.hairline}` top rule; a 632px chart image above, `{typography.body}` summary below.
-
-**`badge-new`** — "NEW" before the newest release date.
-- `{colors.primary}` fill, `{colors.on-primary}` text in `{typography.micro}`, `{rounded.xs}`, padding 2px 8px, 21px tall, uppercase; the only filled badge on the site.
-
-**`code-chip`** — inline model IDs such as `claude-opus-5-5` in model-page prose.
-- `{colors.surface-strong}` fill, `{colors.charcoal}` text in `{typography.code}`, `{rounded.xs}`, padding 3px 4px, 1px `{colors.hairline}` outline, sitting on the serif baseline.
-
-**`faq-row`** — "When should I use Claude Opus 5.5?" under "Frequently asked questions".
-- No fill, `{colors.ink}` question in `{typography.title-sm}`, `{rounded.none}`, padding 16px 0, 740px wide, chevron at the right, 1px `{colors.hairline-strong}` rule between questions.
-
-### Inputs & Forms
-
-**`search-input`** — "Enter search..." at the right of the research filter bar.
-- `{colors.surface-card}` fill, `{colors.ink}` text in `{typography.caption}`, `{rounded.sm}`, padding 0 16px 0 36px, 30px tall, 240px wide, 1px `{colors.surface-strong}` outline, small magnifier glyph.
-
-**`search-input-dark`** — the same field in the Institute's dark article section.
-- `{colors.control-dark}` fill, `{colors.on-primary}` text in `{typography.caption}`, `{rounded.sm}`, padding 0 16px 0 36px, 30px tall, 240px wide, 1px `{colors.hairline-dark}` outline.
-
-**`select-filter`** — "Most recent" and "Grid view" dropdowns left of the search field.
-- `{colors.surface-card}` fill, `{colors.hairline-dark}` label in `{typography.caption}`, `{rounded.sm}`, padding 8px 12px 8px 16px, 28px tall, 1px `{colors.surface-strong}` outline, trailing chevron.
-
-**`select-filter-dark`** — "Most recent" and "Table view" in the Institute's dark section.
-- `{colors.control-dark}` fill, `{colors.on-primary}` label in `{typography.caption}`, `{rounded.sm}`, padding 8px 12px 8px 16px, 28px tall, 1px `{colors.hairline-dark}` outline.
-
-### Navigation
-
-**`nav-bar`** — the 84px header on light pages.
-- `{colors.canvas}` fill, `{colors.ink}` "ANTHROP\C" wordmark centred. `nav-pill` items News, Research, Policy, Commitments at the left; Company, Try Claude and two `button-icon` squares at the right.
-
-**`nav-bar-dark`** — the same 84px header on the Institute page.
-- `{colors.surface-dark}` fill, `{colors.on-primary}` wordmark, `nav-pill-dark` items in the same positions and dark icon squares; no rule separates it from the hero.
-
-**`nav-pill`** — "Research", "Policy", "Company", "Try Claude" with chevrons; "News" without.
-- `{colors.surface-card}` fill, `{colors.hairline-dark}` label in `{typography.caption}`, `{rounded.full}`, padding 8px 12px 8px 16px, 28px tall, 1px `{colors.surface-strong}` outline.
-
-**`nav-pill-active`** — "Research" while on a research page.
-- `{colors.surface-strong}` fill, `{colors.charcoal}` label in `{typography.caption}`, `{rounded.full}`, padding 8px 12px 8px 16px, 28px tall, 1px `{colors.hairline}` outline, one step darker.
-
-**`nav-pill-dark`** — header pills on the Institute page.
-- `{colors.control-dark}` fill, `{colors.on-primary}` label in `{typography.caption}`, `{rounded.full}`, padding 8px 12px 8px 16px, 28px tall, 1px `{colors.hairline-dark}` outline.
-
-**`nav-pill-dark-active`** — "Research" in the dark header.
-- `{colors.charcoal}` fill, `{colors.on-primary}` label in `{typography.caption}`, `{rounded.full}`, padding 8px 12px 8px 16px, 28px tall, 1px border in the fill color.
-
-**`footer`** — the near-black closing band on every page.
-- `{colors.surface-dark}` fill, `{colors.ink-subtle}` text in `{typography.caption}`. Nine accordion rows on the right; below, copyright, three social icons, "Our mission" and "Log in" with `{colors.on-primary}` headings.
-
-**`footer-accordion-row`** — "Research", "Policy" … "Terms and policies".
-- `{colors.surface-dark}` fill, `{colors.ink-subtle}` label in `{typography.body}`, `{rounded.none}`, padding 12px 0, 52px tall, 1px `{colors.hairline-dark}` top rule, chevron at the right.
-
-### Signature Components
-
-**`hero-statement`** — "AI research and products that put safety at the frontier." opening the home page.
-- `{colors.canvas}` ground, `{colors.ink}` text in `{typography.statement-serif}` led by a `{typography.statement-sans}` phrase, 1280px wide; team pages add an inline dark icon tile.
-
-**`media-hero`** — the full-width video band under the home statement.
-- `{colors.surface-dark}` frame, `{colors.on-primary}` title in `{typography.display-serif}` on two staggered lines, `{rounded.none}`; centred subline, `button-light`, `button-graphite`, and `button-media-control` in the corner.
-
-**`section-count-bar`** — "50 ARTICLES" above research listings.
-- `{colors.ink}` count and `{colors.ink-subtle}` word in `{typography.label-mono}`, padding 24px 0, 1px `{colors.hairline}` bottom rule; `select-filter` and `search-input` align right below.
-
-**`article-table`** — the Institute's "Table view" list.
-- `{colors.surface-dark}` ground, `{colors.on-primary}` titles in `{typography.caption-strong}`, `{rounded.none}`, rows padded 16px 0 between `{colors.hairline-dark}` rules; `{typography.mono-xs}` headers, 24px thumbnails, a dark "···" pill per row.
-
-## Do's and Don'ts
+## 6. Do's and Don'ts
 
 ### Do
-- Keep the page on `{colors.canvas}` ivory and group content with `{colors.surface-card}` fills or `{colors.hairline}` rules, never shadows.
-- Open statements with a short `{typography.statement-sans}` phrase and continue in `{typography.statement-serif}` at the same size.
-- Set long reading copy in `{typography.body-serif}` and interface text in the sans.
-- Use `button-primary` once per view for the main action; pair it with `button-secondary`.
-- Keep navigation as 28px `nav-pill` items with `{rounded.full}` and mark the current section with `nav-pill-active`.
-- Lead every card with the `button-related` dots, category and date in `{colors.ink-muted}`.
-- End every page in the `footer` on `{colors.surface-dark}`.
+- 使用奶油画布（`#f7f7f4`）托起纯白立体卡片（`#ffffff`），用微高光与轻环境影塑造自然非扁平层次。
+- 对交互态统一应用 `0.33s cubic-bezier(0.5, 0, 0, 0.75)` 的流畅过渡，保证悬停、按压、聚焦四态完整且可区分。
+- 将 Cursor Orange（`#f54e00`）克制留给核心主 CTA 与品牌锚点；将粉彩五色限定在执行时间线与方法/状态标签内。
+- 所有代码、ID、数值指标统一使用 `JetBrains Mono` 与 `tabular-nums`。
 
 ### Don't
-- Don't introduce a brand hue for buttons or links; color belongs to the collage art.
-- Don't use the serif for buttons, pills, tabs or metadata.
-- Don't round cards beyond `{rounded.xl}` or images beyond `{rounded.xs}`.
-- Don't box list items; `release-row`, `team-card` and `footer-accordion-row` are separated by top rules only.
-- Don't enlarge controls: buttons stay 36px and tabs, pills and `button-small` stay 28px.
-- Don't set mono text in lowercase; `{typography.label-mono}` is always uppercase.
+- 不要回退到纯扁平同色无层次界面，也不要使用生硬的大黑影或霓虹渐变。
+- 不要在常规按钮、标题和正文上滥用衬线体或 `700+` 超粗字重。
+- 不要让 Cursor Orange 与 Electric Blue 作为同等权重的主按钮并排竞争。
+- 不要破坏键盘 `:focus-visible` 焦点环或忽略 `prefers-reduced-motion` 用户偏好。

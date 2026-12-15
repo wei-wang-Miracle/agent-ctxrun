@@ -29,6 +29,13 @@ import {
 } from "./state/execution";
 import "./styles.css";
 import { SkillHub } from "./SkillHub";
+import { ToolHub } from "./ToolHub";
+import {
+  buildConfirmationControlPayload,
+  formatAuthorizedToolTokens,
+  listTools,
+  type ToolRecord,
+} from "./tool-hub/api";
 
 function App() {
   const [user, setUser] = useState("");
@@ -107,7 +114,9 @@ function Workspace({
   status?: SystemStatus;
   loginError: string;
 }) {
-  const [showSkills, setShowSkills] = useState(false);
+  const [workspaceView, setWorkspaceView] = useState<"chat" | "skills" | "tools">("chat");
+  const [availableTools, setAvailableTools] = useState<ToolRecord[]>([]);
+  const [selectedToolIds, setSelectedToolIds] = useState<string[]>([]);
   const [sessions, setSessions] = useState<Session[]>([]);
   const [sessionId, setSessionId] = useState("");
   const [detail, setDetail] = useState<Detail>();
@@ -256,6 +265,9 @@ function Workspace({
           ...(files.length
             ? { input_file_ids: files.map((file) => file.file_id) }
             : {}),
+          ...(selectedToolIds.length
+            ? { authorized_tools: formatAuthorizedToolTokens(selectedToolIds) }
+            : {}),
         },
         action.current?.signal,
       );
@@ -299,6 +311,34 @@ function Workspace({
     }
   }
 
+  useEffect(() => {
+    void listTools("usable")
+      .then((rows) => setAvailableTools(rows.filter((t) => t.status === "active")))
+      .catch(() => setAvailableTools([]));
+  }, [user, workspaceView]);
+
+  async function confirmWriteOperation(
+    executionId: string,
+    operationId: string,
+    decision: "approve" | "reject",
+  ) {
+    setControlPendingId(executionId);
+    setError("");
+    try {
+      await post<Receipt>(
+        `/executions/${executionId}/controls`,
+        buildConfirmationControlPayload(requestId(""), operationId, decision),
+      );
+      setFocusedId(executionId);
+      setRevision((value) => value + 1);
+    } catch (reason) {
+      setError(message(reason));
+      setRevision((value) => value + 1);
+    } finally {
+      setControlPendingId("");
+    }
+  }
+
   const focused =
     detail?.executions.find((row) => row.execution_id === focusedId) ??
     detail?.executions.at(-1);
@@ -316,10 +356,22 @@ function Workspace({
           <button
             type="button"
             className="hub-switch-button"
-            aria-pressed={showSkills}
-            onClick={() => setShowSkills((value) => !value)}
+            aria-pressed={workspaceView === "skills"}
+            onClick={() =>
+              setWorkspaceView((v) => (v === "skills" ? "chat" : "skills"))
+            }
           >
-            {showSkills ? "返回对话工作台" : "Skill Hub"}
+            {workspaceView === "skills" ? "返回对话" : "Skill Hub"}
+          </button>
+          <button
+            type="button"
+            className="hub-switch-button"
+            aria-pressed={workspaceView === "tools"}
+            onClick={() =>
+              setWorkspaceView((v) => (v === "tools" ? "chat" : "tools"))
+            }
+          >
+            {workspaceView === "tools" ? "返回对话" : "Tool Hub"}
           </button>
           <div className="worker-state">
             <i className={status?.connected ? "led on" : "led"}></i>
@@ -350,8 +402,9 @@ function Workspace({
           </button>
         </div>
       </header>
-      {showSkills && <SkillHub />}
-      <div className="layout" hidden={showSkills}>
+      {workspaceView === "skills" && <SkillHub />}
+      {workspaceView === "tools" && <ToolHub currentUser={user} />}
+      <div className="layout" hidden={workspaceView !== "chat"}>
         <aside className="sidebar">
           <button className="new-task" onClick={createSession}>
             <span>＋</span> 新建任务{" "}
@@ -606,6 +659,13 @@ function Workspace({
                               actionName,
                             )
                           }
+                          onConfirmWrite={(opId, decision) =>
+                            void confirmWriteOperation(
+                              linkedExecution.execution_id,
+                              opId,
+                              decision,
+                            )
+                          }
                           onInspect={() => {
                             setFocusedId(executionId);
                             setInspector(true);
@@ -699,6 +759,29 @@ function Workspace({
                     {busy ? <span className="spinner" /> : "↑"}
                   </button>
                 </div>
+                {availableTools.length > 0 && (
+                  <div className="tool-chip-bar" aria-label="授权 Tool">
+                    {availableTools.map((tool) => {
+                      const active = selectedToolIds.includes(tool.tool_id);
+                      return (
+                        <button
+                          key={tool.tool_id}
+                          type="button"
+                          className={`tool-chip ${active ? "active" : ""}`}
+                          onClick={() =>
+                            setSelectedToolIds((prev) =>
+                              prev.includes(tool.tool_id)
+                                ? prev.filter((id) => id !== tool.tool_id)
+                                : [...prev, tool.tool_id],
+                            )
+                          }
+                        >
+                          {tool.display_name}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
                 {files.length > 0 && (
                   <div className="pending-files">
                     {files.map((file) => (
@@ -799,11 +882,13 @@ function ExecutionBar({
   execution,
   controlPending,
   onControl,
+  onConfirmWrite,
   onInspect,
 }: {
   execution?: Execution;
   controlPending: boolean;
   onControl: (actionName: ExecutionControlAction) => void;
+  onConfirmWrite?: (operationId: string, decision: "approve" | "reject") => void;
   onInspect: () => void;
 }) {
   if (!execution) return null;
@@ -817,6 +902,7 @@ function ExecutionBar({
           ? "status-dot paused"
           : "status-dot good";
   return (
+    <>
     <div className="execution-bar">
       <button onClick={onInspect}>
         <span className={dotClass} />
@@ -850,6 +936,46 @@ function ExecutionBar({
         查看检查台 ↗
       </button>
     </div>
+    {execution.pending_confirmation && (
+      <div className="confirm-banner" role="alert">
+        <div className="confirm-banner-info">
+          <b>待确认写操作：{execution.pending_confirmation.display_name}</b>
+          <code>
+            {execution.pending_confirmation.method}{" "}
+            {execution.pending_confirmation.preview_url}
+          </code>
+        </div>
+        <div className="confirm-banner-actions">
+          <button
+            type="button"
+            className="tool-hub-action"
+            disabled={controlPending}
+            onClick={() =>
+              onConfirmWrite?.(
+                execution.pending_confirmation!.operation_id,
+                "approve",
+              )
+            }
+          >
+            批准执行
+          </button>
+          <button
+            type="button"
+            className="tool-hub-action danger"
+            disabled={controlPending}
+            onClick={() =>
+              onConfirmWrite?.(
+                execution.pending_confirmation!.operation_id,
+                "reject",
+              )
+            }
+          >
+            拒绝
+          </button>
+        </div>
+      </div>
+    )}
+    </>
   );
 }
 

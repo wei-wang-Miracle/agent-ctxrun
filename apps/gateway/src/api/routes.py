@@ -54,7 +54,17 @@ class MessageBody(BaseModel):
 class ControlBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     request_id: str = Field(min_length=1, max_length=128)
-    action: str = Field(pattern=r"^(pause|resume|cancel)$")
+    action: str = Field(pattern=r"^(pause|resume|cancel|supplement|correct)$")
+    text: str | None = Field(default=None, max_length=65536)
+    grant_tools: list[str] = Field(default_factory=list, max_length=16)
+    revoke_tools: list[str] = Field(default_factory=list, max_length=16)
+    confirm_operation_id: str | None = Field(default=None, min_length=1, max_length=64)
+    confirm_decision: str | None = Field(default=None, pattern=r"^(approve|reject)$")
+
+
+class ToolTestRunBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    arguments: dict = Field(default_factory=dict)
 
 
 @router.get("/system/status")
@@ -129,9 +139,20 @@ async def execution(execution_id: str, request: Request, user_id: User):
 
 @router.post("/executions/{execution_id}/controls", status_code=202)
 async def control(execution_id: str, body: ControlBody, request: Request, user_id: User):
+    payload = {
+        k: v
+        for k, v in body.model_dump().items()
+        if v is not None and not (k in ("grant_tools", "revoke_tools") and v == [])
+    }
     return await request.app.state.service.control(
-        user_id, execution_id, body.model_dump()
+        user_id, execution_id, payload
     )
+
+
+@router.post("/tools/{tool_id}/test-run")
+async def test_run_tool(tool_id: str, body: ToolTestRunBody, request: Request, user_id: User):
+    """在线试调已注册 Tool：经由 Worker 适配器执行，绝不直落 Skill Hub。"""
+    return await request.app.state.worker.test_run_tool(user_id, tool_id, body.model_dump())
 
 
 _MAX_UPLOAD_BYTES = 64 * 1024 * 1024

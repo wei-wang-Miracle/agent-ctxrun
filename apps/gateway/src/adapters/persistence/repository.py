@@ -71,6 +71,7 @@ executions = Table(
     Column("completion_scope", String(32), nullable=False, server_default="goal_delivery"),
     Column("superseded_by_execution_id", String(64)),
     Column("pause_reason", Text),
+    Column("pending_confirmation_json", Text),
     Column("created_at", String),
     Column("updated_at", String),
     UniqueConstraint("user_id", "request_id"),
@@ -124,6 +125,7 @@ def projection(row) -> dict:
     }
     result["artifacts"] = json.loads(result.pop("artifacts_json") or "[]")
     result["verification"] = json.loads(result.pop("verification_json") or "null")
+    result["pending_confirmation"] = json.loads(result.pop("pending_confirmation_json", None) or "null")
     result["replayed"] = bool(result.pop("is_replayed"))
     result.pop("request_digest")
     return result
@@ -157,11 +159,23 @@ class SessionRepository:
                     insert(migrations).values(version=1, applied_at=now())
                 )
                 current = 1
-            if current > 2:
+            if current > 3:
                 raise ValueError("不支持的 Gateway 数据库版本")
             if current < 2:
                 self._migrate_to_v2(connection)
                 self._backfill_sequences(connection)
+            if current < 3:
+                self._migrate_to_v3(connection)
+
+    @staticmethod
+    def _migrate_to_v3(connection) -> None:
+        """为既有账本补充写操作待确认投影列 pending_confirmation_json。"""
+        cols = {item["name"] for item in inspect(connection).get_columns("chat_executions")}
+        if "pending_confirmation_json" not in cols:
+            connection.exec_driver_sql(
+                'ALTER TABLE "chat_executions" ADD COLUMN "pending_confirmation_json" TEXT'
+            )
+        connection.execute(insert(migrations).values(version=3, applied_at=now()))
 
     @staticmethod
     def _migrate_to_v2(connection) -> None:
@@ -676,6 +690,7 @@ class SessionRepository:
             "completion_scope": receipt.get("completion_scope", "goal_delivery"),
             "superseded_by_execution_id": receipt.get("superseded_by_execution_id"),
             "pause_reason": receipt.get("pause_reason"),
+            "pending_confirmation_json": json.dumps(receipt.get("pending_confirmation")),
             "created_at": timestamp,
             "updated_at": timestamp,
         }
@@ -922,6 +937,7 @@ class SessionRepository:
                     completion_scope=result.get("completion_scope", "goal_delivery"),
                     superseded_by_execution_id=result.get("superseded_by_execution_id"),
                     pause_reason=result.get("pause_reason"),
+                    pending_confirmation_json=json.dumps(result.get("pending_confirmation")),
                     updated_at=now(),
                 )
             ).rowcount

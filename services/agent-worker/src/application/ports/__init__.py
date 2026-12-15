@@ -24,6 +24,11 @@ from application.ports.model import (
     ToolDefinition,
 )
 from application.ports.object_store import ObjectStorePort, StoredObjectRef
+from application.ports.tool_registry import (
+    RegisteredToolSpec,
+    ToolRegistryPort,
+    ToolUnavailableError,
+)
 from application.ports.trigger import ExecutionTriggerPort
 
 __all__ = [
@@ -42,7 +47,10 @@ __all__ = [
     "ModelRole",
     "ModelTurnResult",
     "ObjectStorePort",
+    "RegisteredToolSpec",
     "StoredObjectRef",
     "ToolCallProposal",
     "ToolDefinition",
+    "ToolRegistryPort",
+    "ToolUnavailableError",
 ]

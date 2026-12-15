@@ -168,6 +168,67 @@
         "null"
       ]
     },
+    "pending_confirmation": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "当执行因写操作人工确认进入 paused 时保存的待确认动作脱敏快照，严禁包含 auth_headers 或 auth_query。",
+      "required": [
+        "operation_id",
+        "tool_token",
+        "tool_name",
+        "http_method",
+        "target_url_preview",
+        "side_effect"
+      ],
+      "properties": {
+        "operation_id": {
+          "type": "string"
+        },
+        "tool_token": {
+          "type": "string"
+        },
+        "tool_name": {
+          "type": "string"
+        },
+        "display_name": {
+          "type": "string"
+        },
+        "http_method": {
+          "type": "string",
+          "enum": [
+            "GET",
+            "POST",
+            "PUT",
+            "PATCH",
+            "DELETE"
+          ]
+        },
+        "target_url_preview": {
+          "type": "string"
+        },
+        "side_effect": {
+          "type": "string",
+          "enum": [
+            "read",
+            "write"
+          ]
+        },
+        "arguments": {
+          "type": "object"
+        },
+        "tool_call_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "requested_at": {
+          "type": "string"
+        }
+      }
+    },
     "authorized_tools": {
       "type": "array",
       "items": {

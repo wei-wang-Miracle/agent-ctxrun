@@ -1,17 +1,18 @@
 """
 模块定位：Skill Hub adapters 层 —— SQLAlchemy 持久化仓储（PostgreSQL / SQLite 双兼容）。
-核心职责：实现 `SkillHubRepositoryPort`，维护全部 `skill_*` 职能域表结构、版本迁移账本以及短事务读写。
+核心职责：实现 `SkillHubRepositoryPort`，维护全部 `skill_*` 与 `tool_*`（v2）职能域表结构、
+          版本迁移账本以及短事务读写。
 设计边界：
-    1. 严格使用 `skill_*` 职能域表名前缀，与同一 PostgreSQL 库中的 `exec_*` / `chat_*` 表互不冲突；
-    2. 全表禁止 `ON DELETE CASCADE`，所有删表/删组清理全部在事务内显式按从属顺序完成；
-    3. 严禁在写事务中触发 MinIO 网络请求或包体解压。
-协作关系：被 `bootstrap/composition.py` 实例化并注入 `SkillService` 与 `GroupService`。
+    1. 严格使用 `skill_*` / `tool_*` 职能域表名前缀，与同一 PostgreSQL 库中的 `exec_*` / `chat_*` 表互不冲突；
+    2. 全表禁止 `ON DELETE CASCADE`，所有删表/删组/删工具清理全部在事务内显式按从属顺序完成；
+    3. 严禁在写事务中触发 MinIO 网络请求或包体解压；`tool_assets` 凭据仅用于受控存储与 `runtime-spec`，公共端强制脱敏。
+协作关系：被 `bootstrap/composition.py` 实例化并注入 `SkillService`、`GroupService` 与 `ToolService`。
 """
 
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Callable
 from uuid import uuid4
 
 from sqlalchemy import (
@@ -43,8 +44,9 @@ from sqlalchemy.pool import StaticPool
 from skill_hub.core.categories import SKILL_CATEGORIES
 from skill_hub.core.domain import SkillDomainError
 from skill_hub.core.rules import compute_hot_score, evaluate_skill_access
+from skill_hub.core.tool_rules import ValidatedToolSpec, evaluate_tool_access, mask_auth_kv
 
-SKILL_SCHEMA_VERSION = 1
+SKILL_SCHEMA_VERSION = 2
 
 metadata = MetaData()
 
@@ -201,6 +203,60 @@ skill_group_grants = Table(
     comment="群组技能授权关系表：当 status='approved' 时，群组成员均可下载对应 protected 技能。",
 )
 
+tool_assets = Table(
+    "tool_assets",
+    metadata,
+    Column("tool_id", String(64), primary_key=True, comment="Tool 唯一标识（tool_<uuid4_hex[:16]>）"),
+    Column("owner_user_id", String(64), nullable=False, comment="Tool 归属作者 user_id"),
+    Column("name", String(64), nullable=False, comment="规范化工具标识 slug，与 owner_user_id 联合唯一"),
+    Column("display_name", String(128), nullable=False, comment="展示标题"),
+    Column("description", Text, nullable=False, comment="供模型阅读的工具用途与使用说明"),
+    Column("visibility", String(16), nullable=False, default="private", comment="可见性：public / protected / private"),
+    Column("status", String(16), nullable=False, default="active", comment="二分类启停状态：active / disabled"),
+    Column("http_method", String(10), nullable=False, comment="HTTP 方法：GET / POST / PUT / PATCH / DELETE"),
+    Column("url_template", String(1024), nullable=False, comment="带 {param} 路径占位符的目标 URL 模板"),
+    Column("parameters_schema_json", JSON, nullable=False, comment="OpenAPI 子集兼容参数 JSON Schema"),
+    Column("param_bindings_json", JSON, nullable=False, comment="参数位置绑定映射（path/query/header/body）"),
+    Column("static_headers_json", JSON, nullable=False, comment="非敏感固定请求头 KV"),
+    Column("auth_headers_json", JSON, nullable=False, comment="鉴权请求头 KV（受限明文，公共接口强制脱敏）"),
+    Column("auth_query_json", JSON, nullable=False, comment="鉴权查询参数 KV（受限明文，公共接口强制脱敏）"),
+    Column("side_effect", String(16), nullable=False, default="read", comment="读写属性：read / write"),
+    Column("require_confirmation", Boolean, nullable=False, default=False, comment="执行前是否需人工确认"),
+    Column("idempotent", Boolean, nullable=False, default=False, comment="远端接口是否具备幂等保证"),
+    Column("timeout_seconds", Float, nullable=False, default=15.0, comment="单次请求超时秒数上限"),
+    Column("max_response_bytes", Integer, nullable=False, default=1048576, comment="单次响应最大读取字节数"),
+    Column("created_at", String(64), nullable=False, comment="UTC 创建时间"),
+    Column("updated_at", String(64), nullable=False, comment="UTC 最近更新时间"),
+    UniqueConstraint("owner_user_id", "name", name="uk_tool_assets_owner_name"),
+    Index("idx_tool_assets_owner", "owner_user_id"),
+    Index("idx_tool_assets_visibility_status", "visibility", "status"),
+    comment="HTTP API Tool 注册主表：采用 active/disabled 二分类生命周期，不维护版本表。",
+)
+
+tool_user_grants = Table(
+    "tool_user_grants",
+    metadata,
+    Column("tool_id", String(64), ForeignKey("tool_assets.tool_id"), primary_key=True, comment="受控 Tool ID（禁止级联删除）"),
+    Column("grantee_user_id", String(64), primary_key=True, comment="获授调用权的个人账号"),
+    Column("granted_by_user_id", String(64), nullable=False, comment="执行授权的作者账号"),
+    Column("created_at", String(64), nullable=False, comment="UTC 授权时间"),
+    comment="受保护（protected）Tool 的个人账号直授白名单。",
+)
+
+tool_group_grants = Table(
+    "tool_group_grants",
+    metadata,
+    Column("tool_id", String(64), ForeignKey("tool_assets.tool_id"), primary_key=True, comment="目标 Tool ID（禁止级联删除）"),
+    Column("group_id", String(64), ForeignKey("skill_groups.group_id"), primary_key=True, comment="目标群组 ID（禁止级联删除）"),
+    Column("status", String(16), nullable=False, default="pending", comment="授权状态：approved / pending / rejected"),
+    Column("requested_by_user_id", String(64), nullable=False, comment="发起授权的 Tool 作者账号"),
+    Column("decided_by_user_id", String(64), nullable=True, comment="审批群主账号"),
+    Column("created_at", String(64), nullable=False, comment="UTC 发起时间"),
+    Column("updated_at", String(64), nullable=False, comment="UTC 审批更新时间"),
+    Index("idx_tool_group_grants_group_status", "group_id", "status"),
+    comment="群组 Tool 授权关系表：当 status='approved' 时，群组成员均可调用对应 protected Tool。",
+)
+
 
 def _semver_key(version: str) -> tuple[int, int, int]:
     """将标准 `x.y.z` 语义版本号转为整数三元组，避免 `1.10.0 < 1.2.0` 的字典序错误。"""
@@ -235,22 +291,19 @@ class SqlSkillHubRepository:
         self.ensure_schema()
 
     def ensure_schema(self) -> None:
-        """创建缺失表并在迁移账本中登记当前版本。"""
+        """创建缺失表并在迁移账本中按台阶补齐登记至当前版本。"""
         metadata.create_all(self._engine)
         now_iso = datetime.now(timezone.utc).isoformat()
         with self._engine.begin() as conn:
-            existing = conn.scalar(
-                select(skill_schema_migrations.c.version).where(
-                    skill_schema_migrations.c.version == SKILL_SCHEMA_VERSION
-                )
-            )
-            if existing is None:
-                conn.execute(
-                    skill_schema_migrations.insert().values(
-                        version=SKILL_SCHEMA_VERSION,
-                        applied_at=now_iso,
+            applied = set(conn.scalars(select(skill_schema_migrations.c.version)).all())
+            for ver in range(1, SKILL_SCHEMA_VERSION + 1):
+                if ver not in applied:
+                    conn.execute(
+                        skill_schema_migrations.insert().values(
+                            version=ver,
+                            applied_at=now_iso,
+                        )
                     )
-                )
 
     def ping(self) -> bool:
         """探活数据库连接是否可用。"""
@@ -1625,6 +1678,8 @@ class SqlSkillHubRepository:
     def delete_group(self, *, group_id: str, owner_user_id: str) -> dict[str, Any]:
         with self._engine.begin() as conn:
             self._require_group_owner(conn, group_id, owner_user_id)
+            # 严禁外键级联删除：解散群组必须在同事务内先显式清理技能与 Tool 的群组授权从表
+            conn.execute(delete(tool_group_grants).where(tool_group_grants.c.group_id == group_id))
             conn.execute(delete(skill_group_grants).where(skill_group_grants.c.group_id == group_id))
             conn.execute(delete(skill_group_join_requests).where(skill_group_join_requests.c.group_id == group_id))
             conn.execute(delete(skill_group_members).where(skill_group_members.c.group_id == group_id))
@@ -2049,3 +2104,685 @@ class SqlSkillHubRepository:
             )
             self._recount_group_skills_tx(conn, group_id)
             return {"group_id": group_id, "skill_id": skill_id, "revoked": True}
+
+    # =========================================================================
+    # HTTP API Tool 注册、脱敏查询、个人直授与群组 Tool 授权（v2）
+    # =========================================================================
+
+    def _has_tool_user_grant_expr(self, viewer_user_id: str):
+        return (
+            select(tool_user_grants.c.tool_id)
+            .where(
+                tool_user_grants.c.tool_id == tool_assets.c.tool_id,
+                tool_user_grants.c.grantee_user_id == viewer_user_id,
+            )
+            .exists()
+        )
+
+    def _has_tool_group_grant_expr(self, viewer_user_id: str):
+        return (
+            select(tool_group_grants.c.tool_id)
+            .join(
+                skill_group_members,
+                skill_group_members.c.group_id == tool_group_grants.c.group_id,
+            )
+            .where(
+                tool_group_grants.c.tool_id == tool_assets.c.tool_id,
+                tool_group_grants.c.status == "approved",
+                skill_group_members.c.user_id == viewer_user_id,
+            )
+            .exists()
+        )
+
+    def _visible_tool_filter(self, viewer_user_id: str):
+        return (tool_assets.c.owner_user_id == viewer_user_id) | (
+            tool_assets.c.visibility != "private"
+        )
+
+    def _usable_tool_filter(self, viewer_user_id: str):
+        return (
+            (tool_assets.c.owner_user_id == viewer_user_id)
+            | (tool_assets.c.visibility == "public")
+            | (
+                (tool_assets.c.visibility == "protected")
+                & (
+                    self._has_tool_user_grant_expr(viewer_user_id)
+                    | self._has_tool_group_grant_expr(viewer_user_id)
+                )
+            )
+        )
+
+    def _serialize_masked_tool(self, row: Any, *, can_invoke: bool) -> dict[str, Any]:
+        """构建公共端强制脱敏响应结构，列表与详情共用同一序列化契约。"""
+        auth_headers = dict(row["auth_headers_json"] or {})
+        auth_query = dict(row["auth_query_json"] or {})
+        return {
+            "tool_id": row["tool_id"],
+            "owner_user_id": row["owner_user_id"],
+            "name": row["name"],
+            "display_name": row["display_name"],
+            "description": row["description"],
+            "visibility": row["visibility"],
+            "status": row["status"],
+            "http_method": row["http_method"],
+            "url_template": row["url_template"],
+            "parameters_schema_json": dict(row["parameters_schema_json"] or {}),
+            "param_bindings_json": dict(row["param_bindings_json"] or {}),
+            "static_headers_json": dict(row["static_headers_json"] or {}),
+            "auth_headers_masked": mask_auth_kv(auth_headers),
+            "auth_query_masked": mask_auth_kv(auth_query),
+            "auth_header_keys": list(auth_headers.keys()),
+            "auth_query_keys": list(auth_query.keys()),
+            "side_effect": row["side_effect"],
+            "require_confirmation": bool(row["require_confirmation"]),
+            "idempotent": bool(row["idempotent"]),
+            "timeout_seconds": float(row["timeout_seconds"]),
+            "max_response_bytes": int(row["max_response_bytes"]),
+            "can_invoke": bool(can_invoke),
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def _assert_tool_owned(
+        self, conn: Any, tool_id: str, actor_user_id: str, *, for_update: bool = False
+    ):
+        """校验 Tool 作者管理权：不存在或他人私有工具返回 404，他人公开/受保护工具返回 403。"""
+        stmt = select(tool_assets).where(tool_assets.c.tool_id == tool_id)
+        if for_update:
+            stmt = stmt.with_for_update()
+        row = conn.execute(stmt).mappings().one_or_none()
+        if row is None or (row["visibility"] == "private" and row["owner_user_id"] != actor_user_id):
+            raise SkillDomainError(404, "Tool 不存在", error_code="TOOL_NOT_FOUND")
+        if row["owner_user_id"] != actor_user_id:
+            raise SkillDomainError(403, "仅 Tool 作者可执行此操作", error_code="TOOL_OWNER_REQUIRED")
+        return row
+
+    def create_tool(
+        self,
+        *,
+        owner_user_id: str,
+        spec: ValidatedToolSpec,
+        now_iso: str,
+    ) -> dict[str, Any]:
+        tool_id = f"tool_{uuid4().hex[:16]}"
+        values = {
+            "tool_id": tool_id,
+            "owner_user_id": owner_user_id,
+            "name": spec.name,
+            "display_name": spec.display_name,
+            "description": spec.description,
+            "visibility": spec.visibility,
+            "status": spec.status,
+            "http_method": spec.http_method,
+            "url_template": spec.url_template,
+            "parameters_schema_json": spec.parameters_schema_json,
+            "param_bindings_json": spec.param_bindings_json,
+            "static_headers_json": spec.static_headers_json,
+            "auth_headers_json": spec.auth_headers_json,
+            "auth_query_json": spec.auth_query_json,
+            "side_effect": spec.side_effect,
+            "require_confirmation": spec.require_confirmation,
+            "idempotent": spec.idempotent,
+            "timeout_seconds": spec.timeout_seconds,
+            "max_response_bytes": spec.max_response_bytes,
+            "created_at": now_iso,
+            "updated_at": now_iso,
+        }
+        try:
+            with self._engine.begin() as conn:
+                existing = conn.scalar(
+                    select(tool_assets.c.tool_id).where(
+                        tool_assets.c.owner_user_id == owner_user_id,
+                        tool_assets.c.name == spec.name,
+                    )
+                )
+                if existing is not None:
+                    raise SkillDomainError(
+                        409,
+                        f"您名下已存在名为 {spec.name} 的 Tool",
+                        error_code="TOOL_NAME_CONFLICT",
+                    )
+                conn.execute(tool_assets.insert().values(**values))
+        except IntegrityError as err:
+            raise SkillDomainError(
+                409,
+                f"您名下已存在名为 {spec.name} 的 Tool",
+                error_code="TOOL_NAME_CONFLICT",
+            ) from err
+        return self._serialize_masked_tool(values, can_invoke=spec.status == "active")
+
+    def list_tools(
+        self,
+        *,
+        viewer_user_id: str,
+        scope: str,
+        status: str | None,
+        side_effect: str | None,
+        group_id: str | None,
+        search_keyword: str | None,
+        page: int,
+        page_size: int,
+    ) -> dict[str, Any]:
+        with self._engine.connect() as conn:
+            stmt = select(
+                tool_assets,
+                self._has_tool_user_grant_expr(viewer_user_id).label("has_user_grant"),
+                self._has_tool_group_grant_expr(viewer_user_id).label("has_group_grant"),
+            )
+            conditions: list[Any] = [self._visible_tool_filter(viewer_user_id)]
+
+            if scope == "mine":
+                conditions.append(tool_assets.c.owner_user_id == viewer_user_id)
+            elif scope == "usable":
+                conditions.append(self._usable_tool_filter(viewer_user_id))
+            elif scope == "group" and group_id:
+                group_row = (
+                    conn.execute(select(skill_groups).where(skill_groups.c.group_id == group_id))
+                    .mappings()
+                    .one_or_none()
+                )
+                is_member = (
+                    conn.scalar(
+                        select(skill_group_members.c.user_id).where(
+                            skill_group_members.c.group_id == group_id,
+                            skill_group_members.c.user_id == viewer_user_id,
+                        )
+                    )
+                    is not None
+                )
+                if group_row is None or (group_row["visibility"] == "private" and not is_member):
+                    raise SkillDomainError(404, "群组不存在", error_code="GROUP_NOT_FOUND")
+                stmt = stmt.join(
+                    tool_group_grants,
+                    and_(
+                        tool_group_grants.c.tool_id == tool_assets.c.tool_id,
+                        tool_group_grants.c.group_id == group_id,
+                        tool_group_grants.c.status == "approved",
+                    ),
+                )
+
+            if status:
+                conditions.append(tool_assets.c.status == status)
+            if side_effect:
+                conditions.append(tool_assets.c.side_effect == side_effect)
+            if search_keyword:
+                kw = f"%{search_keyword.lower()}%"
+                conditions.append(
+                    or_(
+                        func.lower(tool_assets.c.name).like(kw),
+                        func.lower(tool_assets.c.display_name).like(kw),
+                        func.lower(tool_assets.c.description).like(kw),
+                    )
+                )
+
+            rows = (
+                conn.execute(
+                    stmt.where(*conditions).order_by(
+                        tool_assets.c.updated_at.desc(),
+                        tool_assets.c.created_at.desc(),
+                        tool_assets.c.tool_id.asc(),
+                    )
+                )
+                .mappings()
+                .all()
+            )
+            total = len(rows)
+            start = (page - 1) * page_size
+            paged = rows[start : start + page_size]
+
+            items: list[dict[str, Any]] = []
+            for row in paged:
+                decision = evaluate_tool_access(
+                    owner_user_id=row["owner_user_id"],
+                    visibility=row["visibility"],
+                    viewer_user_id=viewer_user_id,
+                    has_direct_grant=bool(row["has_user_grant"]),
+                    has_group_grant=bool(row["has_group_grant"]),
+                )
+                items.append(
+                    self._serialize_masked_tool(
+                        row,
+                        can_invoke=bool(decision.can_invoke and row["status"] == "active"),
+                    )
+                )
+
+            return {
+                "items": items,
+                "total": total,
+                "page": page,
+                "page_size": page_size,
+            }
+
+    def get_tool(self, *, tool_id: str, viewer_user_id: str) -> dict[str, Any] | None:
+        with self._engine.connect() as conn:
+            row = (
+                conn.execute(
+                    select(
+                        tool_assets,
+                        self._has_tool_user_grant_expr(viewer_user_id).label("has_user_grant"),
+                        self._has_tool_group_grant_expr(viewer_user_id).label("has_group_grant"),
+                    ).where(
+                        tool_assets.c.tool_id == tool_id,
+                        self._visible_tool_filter(viewer_user_id),
+                    )
+                )
+                .mappings()
+                .one_or_none()
+            )
+            if row is None:
+                return None
+            decision = evaluate_tool_access(
+                owner_user_id=row["owner_user_id"],
+                visibility=row["visibility"],
+                viewer_user_id=viewer_user_id,
+                has_direct_grant=bool(row["has_user_grant"]),
+                has_group_grant=bool(row["has_group_grant"]),
+            )
+            return self._serialize_masked_tool(
+                row,
+                can_invoke=bool(decision.can_invoke and row["status"] == "active"),
+            )
+
+    def update_tool(
+        self,
+        *,
+        tool_id: str,
+        actor_user_id: str,
+        merge_and_validate: Callable[[dict[str, Any]], ValidatedToolSpec],
+        now_iso: str,
+    ) -> dict[str, Any]:
+        try:
+            with self._engine.begin() as conn:
+                existing = self._assert_tool_owned(conn, tool_id, actor_user_id, for_update=True)
+                spec = merge_and_validate(dict(existing))
+                if spec.name != existing["name"]:
+                    dup = conn.scalar(
+                        select(tool_assets.c.tool_id).where(
+                            tool_assets.c.owner_user_id == existing["owner_user_id"],
+                            tool_assets.c.name == spec.name,
+                            tool_assets.c.tool_id != tool_id,
+                        )
+                    )
+                    if dup is not None:
+                        raise SkillDomainError(
+                            409,
+                            f"您名下已存在名为 {spec.name} 的 Tool",
+                            error_code="TOOL_NAME_CONFLICT",
+                        )
+
+                updates = {
+                    "name": spec.name,
+                    "display_name": spec.display_name,
+                    "description": spec.description,
+                    "visibility": spec.visibility,
+                    "status": spec.status,
+                    "http_method": spec.http_method,
+                    "url_template": spec.url_template,
+                    "parameters_schema_json": spec.parameters_schema_json,
+                    "param_bindings_json": spec.param_bindings_json,
+                    "static_headers_json": spec.static_headers_json,
+                    "auth_headers_json": spec.auth_headers_json,
+                    "auth_query_json": spec.auth_query_json,
+                    "side_effect": spec.side_effect,
+                    "require_confirmation": spec.require_confirmation,
+                    "idempotent": spec.idempotent,
+                    "timeout_seconds": spec.timeout_seconds,
+                    "max_response_bytes": spec.max_response_bytes,
+                    "updated_at": now_iso,
+                }
+                conn.execute(
+                    tool_assets.update()
+                    .where(tool_assets.c.tool_id == tool_id)
+                    .values(**updates)
+                )
+                merged_row = {**dict(existing), **updates}
+                return self._serialize_masked_tool(
+                    merged_row,
+                    can_invoke=spec.status == "active",
+                )
+        except IntegrityError as err:
+            raise SkillDomainError(
+                409,
+                "Tool 名称与名下已有 Tool 冲突",
+                error_code="TOOL_NAME_CONFLICT",
+            ) from err
+
+    def delete_tool(self, *, tool_id: str, actor_user_id: str) -> dict[str, Any]:
+        with self._engine.begin() as conn:
+            self._assert_tool_owned(conn, tool_id, actor_user_id, for_update=True)
+            # 严禁外键级联删除：必须按从属依赖顺序先删个人直授与群组授权，再删 tool_assets 主表
+            conn.execute(delete(tool_user_grants).where(tool_user_grants.c.tool_id == tool_id))
+            conn.execute(delete(tool_group_grants).where(tool_group_grants.c.tool_id == tool_id))
+            conn.execute(delete(tool_assets).where(tool_assets.c.tool_id == tool_id))
+        return {"deleted": True, "tool_id": tool_id}
+
+    def get_tool_for_runtime(self, *, tool_id: str, viewer_user_id: str) -> dict[str, Any] | None:
+        with self._engine.connect() as conn:
+            row = (
+                conn.execute(
+                    select(
+                        tool_assets,
+                        self._has_tool_user_grant_expr(viewer_user_id).label("has_user_grant"),
+                        self._has_tool_group_grant_expr(viewer_user_id).label("has_group_grant"),
+                    ).where(tool_assets.c.tool_id == tool_id)
+                )
+                .mappings()
+                .one_or_none()
+            )
+            if row is None:
+                return None
+            decision = evaluate_tool_access(
+                owner_user_id=row["owner_user_id"],
+                visibility=row["visibility"],
+                viewer_user_id=viewer_user_id,
+                has_direct_grant=bool(row["has_user_grant"]),
+                has_group_grant=bool(row["has_group_grant"]),
+            )
+            if not decision.visible:
+                return None
+            return {
+                "has_access": decision.can_invoke,
+                "status": row["status"],
+                "spec": {
+                    "tool_id": row["tool_id"],
+                    "owner_user_id": row["owner_user_id"],
+                    "name": row["name"],
+                    "display_name": row["display_name"],
+                    "description": row["description"],
+                    "status": row["status"],
+                    "http_method": row["http_method"],
+                    "url_template": row["url_template"],
+                    "parameters_schema_json": dict(row["parameters_schema_json"] or {}),
+                    "param_bindings_json": dict(row["param_bindings_json"] or {}),
+                    "static_headers_json": dict(row["static_headers_json"] or {}),
+                    "auth_headers_json": dict(row["auth_headers_json"] or {}),
+                    "auth_query_json": dict(row["auth_query_json"] or {}),
+                    "side_effect": row["side_effect"],
+                    "require_confirmation": bool(row["require_confirmation"]),
+                    "idempotent": bool(row["idempotent"]),
+                    "timeout_seconds": float(row["timeout_seconds"]),
+                    "max_response_bytes": int(row["max_response_bytes"]),
+                },
+            }
+
+    def list_tool_user_grants(self, *, tool_id: str, owner_user_id: str) -> list[dict[str, Any]]:
+        with self._engine.connect() as conn:
+            self._assert_tool_owned(conn, tool_id, owner_user_id)
+            rows = (
+                conn.execute(
+                    select(
+                        tool_user_grants.c.grantee_user_id,
+                        tool_user_grants.c.granted_by_user_id,
+                        tool_user_grants.c.created_at,
+                    )
+                    .where(tool_user_grants.c.tool_id == tool_id)
+                    .order_by(tool_user_grants.c.created_at.asc(), tool_user_grants.c.grantee_user_id.asc())
+                )
+                .mappings()
+                .all()
+            )
+            return [dict(r) for r in rows]
+
+    def put_tool_user_grant(
+        self,
+        *,
+        tool_id: str,
+        owner_user_id: str,
+        grantee_user_id: str,
+        now_iso: str,
+    ) -> dict[str, Any]:
+        with self._engine.begin() as conn:
+            tool_row = self._assert_tool_owned(conn, tool_id, owner_user_id, for_update=True)
+            if tool_row["visibility"] != "protected":
+                raise SkillDomainError(
+                    422,
+                    "仅 visibility=protected 的 Tool 支持授予个人直授权限",
+                    error_code="TOOL_NOT_PROTECTED",
+                )
+            existing = (
+                conn.execute(
+                    select(tool_user_grants).where(
+                        tool_user_grants.c.tool_id == tool_id,
+                        tool_user_grants.c.grantee_user_id == grantee_user_id,
+                    )
+                )
+                .mappings()
+                .one_or_none()
+            )
+            if existing is None:
+                conn.execute(
+                    tool_user_grants.insert().values(
+                        tool_id=tool_id,
+                        grantee_user_id=grantee_user_id,
+                        granted_by_user_id=owner_user_id,
+                        created_at=now_iso,
+                    )
+                )
+                return {
+                    "tool_id": tool_id,
+                    "grantee_user_id": grantee_user_id,
+                    "granted_by_user_id": owner_user_id,
+                    "created_at": now_iso,
+                }
+            return dict(existing)
+
+    def delete_tool_user_grant(
+        self,
+        *,
+        tool_id: str,
+        owner_user_id: str,
+        grantee_user_id: str,
+    ) -> dict[str, Any]:
+        with self._engine.begin() as conn:
+            self._assert_tool_owned(conn, tool_id, owner_user_id, for_update=True)
+            conn.execute(
+                delete(tool_user_grants).where(
+                    tool_user_grants.c.tool_id == tool_id,
+                    tool_user_grants.c.grantee_user_id == grantee_user_id,
+                )
+            )
+            return {
+                "tool_id": tool_id,
+                "grantee_user_id": grantee_user_id,
+                "revoked": True,
+            }
+
+    def list_group_tool_grants(
+        self, *, group_id: str, viewer_user_id: str, status: str | None
+    ) -> list[dict[str, Any]]:
+        with self._engine.connect() as conn:
+            group = (
+                conn.execute(select(skill_groups).where(skill_groups.c.group_id == group_id))
+                .mappings()
+                .one_or_none()
+            )
+            if group is None:
+                raise SkillDomainError(404, "群组不存在", error_code="GROUP_NOT_FOUND")
+            role = conn.scalar(
+                select(skill_group_members.c.role).where(
+                    skill_group_members.c.group_id == group_id,
+                    skill_group_members.c.user_id == viewer_user_id,
+                )
+            )
+            if group["visibility"] == "private" and role is None:
+                raise SkillDomainError(404, "群组不存在", error_code="GROUP_NOT_FOUND")
+            if role is None:
+                raise SkillDomainError(403, "仅群组成员可查看群组 Tool 授权列表", error_code="GROUP_ACCESS_DENIED")
+
+            # 非群主仅能查看已批准项，避免越权窥探待审批申请或被拒历史
+            target_status = status if (status and role == "owner") else "approved"
+            rows = (
+                conn.execute(
+                    select(
+                        tool_group_grants,
+                        tool_assets.c.name,
+                        tool_assets.c.display_name,
+                        tool_assets.c.owner_user_id,
+                        tool_assets.c.visibility,
+                        tool_assets.c.status.label("tool_status"),
+                        tool_assets.c.http_method,
+                        tool_assets.c.side_effect,
+                    )
+                    .join(tool_assets, tool_group_grants.c.tool_id == tool_assets.c.tool_id)
+                    .where(
+                        tool_group_grants.c.group_id == group_id,
+                        tool_group_grants.c.status == target_status,
+                        self._visible_tool_filter(viewer_user_id),
+                    )
+                    .order_by(tool_group_grants.c.updated_at.desc())
+                )
+                .mappings()
+                .all()
+            )
+            return [dict(r) for r in rows]
+
+    def grant_tool_to_group(
+        self,
+        *,
+        group_id: str,
+        tool_id: str,
+        actor_user_id: str,
+        now_iso: str,
+    ) -> dict[str, Any]:
+        with self._engine.begin() as conn:
+            group = (
+                conn.execute(
+                    select(skill_groups).where(skill_groups.c.group_id == group_id).with_for_update()
+                )
+                .mappings()
+                .one_or_none()
+            )
+            if group is None:
+                raise SkillDomainError(404, "群组不存在", error_code="GROUP_NOT_FOUND")
+            actor_role = conn.scalar(
+                select(skill_group_members.c.role).where(
+                    skill_group_members.c.group_id == group_id,
+                    skill_group_members.c.user_id == actor_user_id,
+                )
+            )
+            if group["visibility"] == "private" and actor_role is None:
+                raise SkillDomainError(404, "群组不存在", error_code="GROUP_NOT_FOUND")
+
+            tool_row = self._assert_tool_owned(conn, tool_id, actor_user_id, for_update=True)
+            if tool_row["visibility"] == "private":
+                raise SkillDomainError(
+                    422,
+                    "私有 Tool 不可授权给群组，请先将可见性调整为 protected 或 public",
+                    error_code="PRIVATE_TOOL_GROUP_FORBIDDEN",
+                )
+
+            existing = (
+                conn.execute(
+                    select(tool_group_grants).where(
+                        tool_group_grants.c.group_id == group_id,
+                        tool_group_grants.c.tool_id == tool_id,
+                    )
+                )
+                .mappings()
+                .one_or_none()
+            )
+            if existing is not None and existing["status"] in {"pending", "approved"}:
+                raise SkillDomainError(
+                    409,
+                    "该 Tool 已向目标群组提交过授权申请或已获批准",
+                    error_code="TOOL_GROUP_GRANT_CONFLICT",
+                )
+
+            # 群主向自己管理的群组授权名下 Tool 直接生效；非群主提交则置为 pending 待群主审批
+            next_status = "approved" if actor_role == "owner" else "pending"
+            decided_by = actor_user_id if next_status == "approved" else None
+            if existing is None:
+                conn.execute(
+                    tool_group_grants.insert().values(
+                        tool_id=tool_id,
+                        group_id=group_id,
+                        status=next_status,
+                        requested_by_user_id=actor_user_id,
+                        decided_by_user_id=decided_by,
+                        created_at=now_iso,
+                        updated_at=now_iso,
+                    )
+                )
+            else:
+                conn.execute(
+                    tool_group_grants.update()
+                    .where(
+                        tool_group_grants.c.group_id == group_id,
+                        tool_group_grants.c.tool_id == tool_id,
+                    )
+                    .values(
+                        status=next_status,
+                        requested_by_user_id=actor_user_id,
+                        decided_by_user_id=decided_by,
+                        updated_at=now_iso,
+                    )
+                )
+            return {
+                "group_id": group_id,
+                "tool_id": tool_id,
+                "status": next_status,
+                "requested_by_user_id": actor_user_id,
+                "decided_by_user_id": decided_by,
+                "updated_at": now_iso,
+            }
+
+    def decide_group_tool_grant(
+        self,
+        *,
+        group_id: str,
+        tool_id: str,
+        owner_user_id: str,
+        status: str,
+        now_iso: str,
+    ) -> dict[str, Any]:
+        with self._engine.begin() as conn:
+            self._require_group_owner(conn, group_id, owner_user_id)
+            res = conn.execute(
+                tool_group_grants.update()
+                .where(
+                    tool_group_grants.c.group_id == group_id,
+                    tool_group_grants.c.tool_id == tool_id,
+                )
+                .values(status=status, decided_by_user_id=owner_user_id, updated_at=now_iso)
+            )
+            if not res.rowcount:
+                raise SkillDomainError(404, "群组 Tool 授权申请记录不存在", error_code="TOOL_GROUP_GRANT_NOT_FOUND")
+            return {
+                "group_id": group_id,
+                "tool_id": tool_id,
+                "status": status,
+                "decided_by_user_id": owner_user_id,
+                "updated_at": now_iso,
+            }
+
+    def revoke_tool_from_group(
+        self, *, group_id: str, tool_id: str, actor_user_id: str
+    ) -> dict[str, Any]:
+        with self._engine.begin() as conn:
+            group = (
+                conn.execute(
+                    select(skill_groups).where(skill_groups.c.group_id == group_id).with_for_update()
+                )
+                .mappings()
+                .one_or_none()
+            )
+            if group is None:
+                raise SkillDomainError(404, "群组不存在", error_code="GROUP_NOT_FOUND")
+            role = conn.scalar(
+                select(skill_group_members.c.role).where(
+                    skill_group_members.c.group_id == group_id,
+                    skill_group_members.c.user_id == actor_user_id,
+                )
+            )
+            tool_owner = conn.scalar(
+                select(tool_assets.c.owner_user_id).where(tool_assets.c.tool_id == tool_id)
+            )
+            if role != "owner" and tool_owner != actor_user_id:
+                raise SkillDomainError(403, "仅群主或 Tool 作者可撤销群组共享授权", error_code="TOOL_REVOKE_DENIED")
+            conn.execute(
+                delete(tool_group_grants).where(
+                    tool_group_grants.c.group_id == group_id,
+                    tool_group_grants.c.tool_id == tool_id,
+                )
+            )
+            return {"group_id": group_id, "tool_id": tool_id, "revoked": True}

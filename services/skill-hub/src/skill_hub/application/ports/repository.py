@@ -7,7 +7,9 @@
 
 from __future__ import annotations
 
-from typing import Any, Protocol
+from typing import Any, Callable, Protocol
+
+from skill_hub.core.tool_rules import ValidatedToolSpec
 
 
 class SkillHubRepositoryPort(Protocol):
@@ -247,3 +249,100 @@ class SkillHubRepositoryPort(Protocol):
         self, *, group_id: str, skill_id: str, actor_user_id: str
     ) -> dict[str, Any]:
         """群主或技能作者撤销群组对指定技能的授权并重算计数。"""
+
+    # ---- HTTP API Tool 注册与授权（v2） ----
+
+    def create_tool(
+        self,
+        *,
+        owner_user_id: str,
+        spec: ValidatedToolSpec,
+        now_iso: str,
+    ) -> dict[str, Any]:
+        """注册新 HTTP API Tool 并返回脱敏详情。"""
+
+    def list_tools(
+        self,
+        *,
+        viewer_user_id: str,
+        scope: str,
+        status: str | None,
+        side_effect: str | None,
+        group_id: str | None,
+        search_keyword: str | None,
+        page: int,
+        page_size: int,
+    ) -> dict[str, Any]:
+        """按范围、状态、读写属性与关键字分页检索当前用户可见 Tool（强制脱敏）。"""
+
+    def get_tool(self, *, tool_id: str, viewer_user_id: str) -> dict[str, Any] | None:
+        """查询单个 Tool 脱敏详情；私有且非作者返回 None。"""
+
+    def update_tool(
+        self,
+        *,
+        tool_id: str,
+        actor_user_id: str,
+        merge_and_validate: Callable[[dict[str, Any]], ValidatedToolSpec],
+        now_iso: str,
+    ) -> dict[str, Any]:
+        """事务内锁定作者 Tool 记录、合并局部变更并落盘，返回脱敏详情。"""
+
+    def delete_tool(self, *, tool_id: str, actor_user_id: str) -> dict[str, Any]:
+        """事务内先显式删除 `tool_user_grants` 与 `tool_group_grants`，再删除 `tool_assets`。"""
+
+    def get_tool_for_runtime(self, *, tool_id: str, viewer_user_id: str) -> dict[str, Any] | None:
+        """查询运行时拉取所需的 Tool 完整记录与调用权上下文。"""
+
+    def list_tool_user_grants(self, *, tool_id: str, owner_user_id: str) -> list[dict[str, Any]]:
+        """仅作者查询 Tool 的个人直授账号明细列表。"""
+
+    def put_tool_user_grant(
+        self,
+        *,
+        tool_id: str,
+        owner_user_id: str,
+        grantee_user_id: str,
+        now_iso: str,
+    ) -> dict[str, Any]:
+        """仅作者向受保护 Tool 幂等授予个人调用权。"""
+
+    def delete_tool_user_grant(
+        self,
+        *,
+        tool_id: str,
+        owner_user_id: str,
+        grantee_user_id: str,
+    ) -> dict[str, Any]:
+        """仅作者幂等撤销个人调用权。"""
+
+    def list_group_tool_grants(
+        self, *, group_id: str, viewer_user_id: str, status: str | None
+    ) -> list[dict[str, Any]]:
+        """群成员查看群组授权 Tool 列表（群主可按状态筛选待审批项）。"""
+
+    def grant_tool_to_group(
+        self,
+        *,
+        group_id: str,
+        tool_id: str,
+        actor_user_id: str,
+        now_iso: str,
+    ) -> dict[str, Any]:
+        """Tool 作者向群组发起或直接生效 Tool 共享授权。"""
+
+    def decide_group_tool_grant(
+        self,
+        *,
+        group_id: str,
+        tool_id: str,
+        owner_user_id: str,
+        status: str,
+        now_iso: str,
+    ) -> dict[str, Any]:
+        """群主审批群组 Tool 授权申请。"""
+
+    def revoke_tool_from_group(
+        self, *, group_id: str, tool_id: str, actor_user_id: str
+    ) -> dict[str, Any]:
+        """群主或 Tool 作者撤销群组对指定 Tool 的授权。"""

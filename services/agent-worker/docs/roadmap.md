@@ -85,5 +85,5 @@ flowchart LR
 
 记录日期为 2026 年 12 月 10 日，状态为待后置修复（本次暂不修改）。
 
-- **SSRF 目标限制（P1）**：`adapters/tools/external_tools.py` 中的 `HttpExternalToolsTransport._validate_http_url` 目前仅校验 `http/https` 协议，未拒绝回环地址（`127.0.0.1`/`::1`/`localhost`）、私网网段（RFC1918）、链路本地/云元数据地址（如 `169.254.169.254`）以及 DNS 解析后的内网目标 IP；后续需补齐目标主机/解析 IP 校验策略（并在生产外网调用与测试环境间做好显式隔离）。
+- **SSRF 目标限制（P1）**：`adapters/tools/external_tools.py` 中的 `HttpExternalToolsTransport._validate_http_url` 目前仅校验 `http/https` 协议，未拒绝回环地址（`127.0.0.1`/`::1`/`localhost`）、私网网段（RFC1918）、链路本地/云元数据地址（如 `169.254.169.254`）以及 DNS 解析后的内网目标 IP；后续需补齐目标主机/解析 IP 校验策略（并在生产外网调用与测试环境间做好显式隔离）。（注：已注册 HTTP Tool 新增路径 `core/http_tool_safety.py` + `adapters/tools/http_tool_executor.py` 已实现永久云元数据/链路本地阻断、DNS 解析全 IP 校验、连接 IP 钉死防 Rebinding 与 `allowed_hosts`/`allow_private_networks` 白名单，后续可复用到内置 `external_tools.py`。）
 - **远端状态查证响应体校验（P1）**：`HttpExternalToolsTransport.check_operation` 目前在收到任意 `HTTP 200` 时直接返回 `ok=True` 与 `remote_status="confirmed"`，尚未解析响应正文中的真实状态字段（如 `pending`/`processing`/`unknown`/`failed`）；后续需收敛为按远端状态字段严格区分确认完成、处理中未知与失败。

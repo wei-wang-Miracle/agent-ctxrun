@@ -4,7 +4,7 @@
           并注册全局领域异常映射与生命周期启停回调。
 设计边界：不解析命令行参数，也不实现具体 HTTP 处理细节。
 协作关系：承接 `config.py` 输出的 `SkillHubSettings`，装配 `SqlSkillHubRepository`、`MinioObjectStore`、
-          `SkillService` 与 `GroupService`，最终把 FastAPI 实例交给 `cli.py` 启动。
+          `SkillService`、`GroupService` 与 `ToolService`，最终把 FastAPI 实例交给 `cli.py` 启动。
 """
 
 from __future__ import annotations
@@ -16,11 +16,13 @@ from fastapi.responses import JSONResponse
 
 from skill_hub.adapters.inbound.groups import router as groups_router
 from skill_hub.adapters.inbound.skills import router as skills_router
+from skill_hub.adapters.inbound.tools import router as tools_router
 from skill_hub.adapters.objects.minio_store import MinioObjectStore
 from skill_hub.adapters.persistence.repository import SqlSkillHubRepository
 from skill_hub.application.group_service import GroupService
 from skill_hub.application.ports import ObjectStorePort, SkillHubRepositoryPort
 from skill_hub.application.skill_service import SkillService
+from skill_hub.application.tool_service import ToolService
 from skill_hub.core.domain import SkillDomainError
 
 from .config import SkillHubSettings
@@ -45,6 +47,7 @@ def create_app(
         app.state.service_token = service_token.strip()
         app.state.skill_service = SkillService(repository=repository, object_store=object_store)
         app.state.group_service = GroupService(repository=repository)
+        app.state.tool_service = ToolService(repository=repository)
         try:
             yield
         finally:
@@ -62,6 +65,7 @@ def create_app(
 
     app.include_router(skills_router)
     app.include_router(groups_router)
+    app.include_router(tools_router)
     return app
 
 

@@ -90,5 +90,18 @@ async def proxy_skills(path: str, request: Request, owner: str = Depends(identit
     methods=["GET", "POST", "PATCH", "PUT", "DELETE"],
 )
 async def proxy_groups(path: str, request: Request, owner: str = Depends(identity)) -> Response:
-    """转发团队群组协作、入群审批与群组技能授权请求。"""
+    """转发团队群组协作、入群审批与群组技能/工具授权请求。"""
     return await _forward_skill_hub("groups", path, request, owner)
+
+
+@router.api_route(
+    "/api/tools{path:path}",
+    methods=["GET", "POST", "PATCH", "PUT", "DELETE"],
+)
+async def proxy_tools(path: str, request: Request, owner: str = Depends(identity)) -> Response:
+    """转发已注册 HTTP Tool 的 CRUD、授权与启停请求至 Skill Hub（test-run 由 routes.py 优先拦截至 Worker）。"""
+    # 严禁浏览器通过 Gateway 访问仅面向 Worker 的 /runtime-spec 明文凭据端点
+    segments = [seg.lower() for seg in path.split("/") if seg]
+    if "runtime-spec" in segments:
+        raise HTTPException(404, "工具服务路径不存在")
+    return await _forward_skill_hub("tools", path, request, owner)

@@ -135,6 +135,8 @@ class _ExecutionRow(_Base):
     authorized_tools_json: Mapped[list[str] | None] = mapped_column(JSON, nullable=True, comment="当前仍然有效的外部工具授权清单。")
     skill_bindings_json: Mapped[list[dict[str, str]] | None] = mapped_column(JSON, nullable=True, comment="当前锁定版本与摘要的 Skill 绑定列表。")
     pause_reason: Mapped[str | None] = mapped_column(Text, nullable=True, comment="执行进入 paused 状态时向调用方说明的阻塞原因。")
+    pending_confirmation_json: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True, comment="写操作等待人工确认的脱敏摘要（不含凭据）。")
+    confirmed_operations_json: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True, comment="已消费的写操作确认记录（防重放与传递审批结果）。")
     input_files_json: Mapped[list[dict[str, str]] | None] = mapped_column(JSON(none_as_null=True), nullable=True, comment="本次执行的有序输入附件引用。")
     verification_rule: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="本次执行绑定的专项核验规则。")
     verification_json: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True, comment="服务侧独立核验证据与规则摘要。")
@@ -159,7 +161,7 @@ class _ToolActionRow(_Base):
     execution_id: Mapped[str] = mapped_column(String(64), index=True, comment="所属执行的唯一标识。")
     epoch: Mapped[int] = mapped_column(comment="发起该工具动作时的执行代次。")
     intent_version: Mapped[int] = mapped_column(comment="发起该工具动作时对应的要求版本。")
-    tool: Mapped[str] = mapped_column(String(32), comment="工具名称。")
+    tool: Mapped[str] = mapped_column(String(128), comment="工具名称（含已注册工具及同名消歧后缀）。")
     status: Mapped[str] = mapped_column(String(16), comment="动作执行状态。")
     exit_code: Mapped[int | None] = mapped_column(comment="工具进程的退出码，适用时记录。")
 
@@ -183,6 +185,8 @@ class _ControlRow(_Base):
     revoke_tools_json: Mapped[list[str] | None] = mapped_column(JSON, nullable=True, comment="本次控制请求撤销的外部工具权限列表。")
     file_inputs_json: Mapped[list[dict[str, str]] | None] = mapped_column(JSON, nullable=True, comment="本次控制请求补充挂载的本地文件输入列表。")
     skill_overrides_json: Mapped[list[dict[str, str]] | None] = mapped_column(JSON, nullable=True, comment="调用方显式指定切换版本的 Skill 覆盖列表。")
+    confirm_operation_id: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="本次控制请求确认或拒绝的写操作标识。")
+    confirm_decision: Mapped[str | None] = mapped_column(String(16), nullable=True, comment="写操作确认决定（approve 或 reject）。")
 
 
 class _BatchShardRow(_Base):
@@ -322,7 +326,7 @@ class SqlAlchemyExecutionRepository:
                 version = connection.scalar(
                     select(_SchemaMigrationRow.version).order_by(_SchemaMigrationRow.version.desc()).limit(1)
                 )
-                if version is not None and version > 14:
+                if version is not None and version > 15:
                     raise RuntimeError("数据库结构版本高于当前 Worker 支持版本")
                 if version is None:
                     _Base.metadata.create_all(connection, checkfirst=True)
@@ -477,6 +481,12 @@ class SqlAlchemyExecutionRepository:
                     connection.execute(_SchemaMigrationRow.__table__.insert().values(
                         version=14, applied_at=datetime.now(timezone.utc),
                     ))
+                if version is None or version < 15:
+                    if version is not None:
+                        self._migrate_to_v15(connection)
+                    connection.execute(_SchemaMigrationRow.__table__.insert().values(
+                        version=15, applied_at=datetime.now(timezone.utc),
+                    ))
         except IntegrityError:
             # 并发启动初始化空库时，可能被另一实例抢先写入版本号；回读确认版本兼容即可。
             with self._engine.connect() as connection:
@@ -485,7 +495,7 @@ class SqlAlchemyExecutionRepository:
                 )
                 if version is None:
                     raise
-                if version > 14:
+                if version > 15:
                     raise RuntimeError("数据库结构版本高于当前 Worker 支持版本") from None
 
     @staticmethod
@@ -493,6 +503,28 @@ class SqlAlchemyExecutionRepository:
         if isinstance(value, str):
             return json.loads(value)
         return value
+
+    def _migrate_to_v15(self, connection) -> None:
+        """为 exec_executions 与 exec_controls 增量补充写操作确认（pending_confirmation）相关列。"""
+        db_inspector = inspect(connection)
+        exec_cols = {col["name"] for col in db_inspector.get_columns("exec_executions")}
+        for column_name, column_type in (
+            ("pending_confirmation_json", "JSON"),
+            ("confirmed_operations_json", "JSON"),
+        ):
+            if column_name not in exec_cols:
+                connection.execute(text(f"ALTER TABLE exec_executions ADD COLUMN {column_name} {column_type}"))
+
+        if db_inspector.has_table("exec_controls"):
+            ctrl_cols = {col["name"] for col in db_inspector.get_columns("exec_controls")}
+            for column_name, column_type in (
+                ("confirm_operation_id", "VARCHAR(64)"),
+                ("confirm_decision", "VARCHAR(16)"),
+            ):
+                if column_name not in ctrl_cols:
+                    connection.execute(text(f"ALTER TABLE exec_controls ADD COLUMN {column_name} {column_type}"))
+        if connection.dialect.name == "postgresql" and db_inspector.has_table("exec_tool_actions"):
+            connection.execute(text("ALTER TABLE exec_tool_actions ALTER COLUMN tool TYPE VARCHAR(128)"))
 
     def _migrate_to_v14(self, connection) -> None:
         """将旧版 exec_file_jobs 与 exec_file_graph_checkpoints 数据迁移至 exec_artifacts / exec_checkpoints / exec_executions 并清理旧表。"""
@@ -1502,6 +1534,8 @@ class SqlAlchemyExecutionRepository:
                     or (receipt.revoke_tools_json or []) != list(command.revoke_tools)
                     or (receipt.file_inputs_json or []) != list(command.file_inputs)
                     or (receipt.skill_overrides_json or []) != expected_overrides
+                    or receipt.confirm_operation_id != command.confirm_operation_id
+                    or receipt.confirm_decision != command.confirm_decision
                 ):
                     raise RequestConflictError("同一请求标识已用于不同指令")
                 return _control_receipt(receipt)
@@ -1518,6 +1552,28 @@ class SqlAlchemyExecutionRepository:
                 raise RequestConflictError("只有暂停的执行可以恢复")
             if command.action == ControlAction.PAUSE and paused:
                 raise RequestConflictError("执行已暂停")
+
+            pending_conf = dict(execution.pending_confirmation_json) if execution.pending_confirmation_json else None
+            confirmed_ops = dict(execution.confirmed_operations_json or {})
+            if command.confirm_operation_id is not None:
+                op_id = command.confirm_operation_id
+                if op_id in confirmed_ops:
+                    raise RequestConflictError("该写操作已完成确认，禁止重复提交")
+                if not paused or pending_conf is None or pending_conf.get("operation_id") != op_id:
+                    raise RequestConflictError("待确认操作不匹配或已过期")
+                confirmed_ops[op_id] = {
+                    "decision": "approved" if command.confirm_decision == "approve" else "rejected",
+                    "tool_id": pending_conf.get("tool_id"),
+                    "tool_name": pending_conf.get("tool_name"),
+                    "arguments": dict(pending_conf.get("arguments") or {}),
+                    "call_id": pending_conf.get("call_id"),
+                    "handled": False,
+                }
+                execution.confirmed_operations_json = confirmed_ops
+                execution.pending_confirmation_json = None
+                execution.pause_reason = None
+            elif paused and command.action == ControlAction.RESUME and pending_conf is not None:
+                raise RequestConflictError("当前存在待确认的写操作，请提供 confirm_operation_id 与 confirm_decision")
 
             execution.intent_version += 1
             execution.updated_at = datetime.now(timezone.utc)
@@ -1551,6 +1607,8 @@ class SqlAlchemyExecutionRepository:
                 revoke_tools_json=list(command.revoke_tools) if command.revoke_tools else None,
                 file_inputs_json=list(command.file_inputs) if command.file_inputs else None,
                 skill_overrides_json=[{"skill_id": k, "version": v} for k, v in command.skill_version_overrides] if command.skill_version_overrides else None,
+                confirm_operation_id=command.confirm_operation_id,
+                confirm_decision=command.confirm_decision,
             )
             session.add(receipt)
             return _control_receipt(receipt)
@@ -1885,6 +1943,7 @@ class SqlAlchemyExecutionRepository:
         expected_intent_version: int,
         used_model_steps: int,
         reason: str,
+        pending_confirmation: dict[str, Any] | None = None,
     ) -> CommitOutcome:
         """在租约与意图版本有效的前提下原子将执行置为 `paused` 并记录阻断原因。"""
         return await asyncio.to_thread(
@@ -1894,6 +1953,7 @@ class SqlAlchemyExecutionRepository:
             expected_intent_version,
             used_model_steps,
             reason,
+            pending_confirmation,
         )
 
     def _pause_execution(
@@ -1903,6 +1963,7 @@ class SqlAlchemyExecutionRepository:
         expected_intent_version: int,
         used_model_steps: int,
         reason: str,
+        pending_confirmation: dict[str, Any] | None = None,
     ) -> CommitOutcome:
         with self._write_transaction() as session:
             result = session.execute(
@@ -1923,6 +1984,7 @@ class SqlAlchemyExecutionRepository:
                 .values(
                     state=ExecutionState.PAUSED.value,
                     pause_reason=reason,
+                    pending_confirmation_json=pending_confirmation,
                     used_model_steps=used_model_steps,
                     lease_holder=None,
                     lease_expires_at=None,
@@ -1939,6 +2001,33 @@ class SqlAlchemyExecutionRepository:
             if row.epoch != expected_epoch or row.lease_expires_at is None or row.lease_expires_at <= session.scalar(select(self._database_seconds())):
                 return CommitOutcome(CommitStatus.STALE_EPOCH, _snapshot(row))
             return CommitOutcome(CommitStatus.INTENT_PREEMPTED, _snapshot(row))
+
+    async def mark_confirmation_handled(
+        self,
+        *,
+        execution_id: str,
+        operation_id: str,
+        handled_status: str,
+    ) -> None:
+        await asyncio.to_thread(self._mark_confirmation_handled, execution_id, operation_id, handled_status)
+
+    def _mark_confirmation_handled(
+        self,
+        execution_id: str,
+        operation_id: str,
+        handled_status: str,
+    ) -> None:
+        with self._write_transaction() as session:
+            row = session.get(_ExecutionRow, execution_id)
+            if row is None:
+                return
+            ops = dict(row.confirmed_operations_json or {})
+            entry = dict(ops.get(operation_id) or {})
+            entry["handled"] = True
+            entry["handled_status"] = handled_status
+            ops[operation_id] = entry
+            row.confirmed_operations_json = ops
+            row.updated_at = datetime.now(timezone.utc)
 
     async def resolve_dependencies(
         self,
@@ -2064,6 +2153,10 @@ def _snapshot(row: _ExecutionRow) -> ExecutionSnapshot:
         input_files=tuple(dict(item) for item in (row.input_files_json or ())),
         verification_rule=row.verification_rule,
         verification=row.verification_json,
+        pending_confirmation=dict(row.pending_confirmation_json) if row.pending_confirmation_json else None,
+        confirmed_operations={
+            str(k): dict(v) for k, v in (row.confirmed_operations_json or {}).items()
+        },
     )
 
 

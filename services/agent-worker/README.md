@@ -1,6 +1,6 @@
 # Agent Worker
 
-Agent Worker 是 `agent-ctxrun` 的唯一运行时执行内核，提供统一 Agent 执行循环（纯文本对话、通用文件/脚本处理与 CSV 专项核验）、隔离沙箱、执行账本与断点恢复、运行中控制与导向完成介入（阶段快照、单向接力与工作区继承）、有界输出与上下文预算治理、v14 多产物分层交付（`primary` / `supporting`）以及可选的 Skill Hub 与外部工具能力。首发模型适配为 OpenAI-compatible LangChain 客户端，可接 DeepSeek 公域 API 或兼容该协议的私有模型服务。
+Agent Worker 是 `agent-ctxrun` 的唯一运行时执行内核，提供统一 Agent 执行循环（纯文本对话、通用文件/脚本处理与 CSV 专项核验）、隔离沙箱、执行账本与断点恢复、运行中控制与导向完成介入（阶段快照、单向接力与工作区继承）、有界输出与上下文预算治理、v15 多产物分层交付（`primary` / `supporting`）与写操作人工确认（`pending_confirmation`），以及可选的 Skill Hub 版本锁定与已注册 HTTP Tool（API as Tool，带 SSRF/DNS 钉死与 `/v1/tools/{tool_id}/test-run` 在线试调）能力。首发模型适配为 OpenAI-compatible LangChain 客户端，可接 DeepSeek 公域 API 或兼容该协议的私有模型服务。
 
 ## 本地启动
 

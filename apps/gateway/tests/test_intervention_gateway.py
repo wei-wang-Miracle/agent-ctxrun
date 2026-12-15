@@ -431,7 +431,7 @@ def test_v1_migration_backfills_legacy_execution_sequences(tmp_path):
     assert [(row["execution_id"], row["session_seq"]) for row in detail["executions"]] == [("e1", 1), ("e2", 2)]
     assert repository.create_session("alice", "new") ["last_seq"] == 0
     with repository.engine.connect() as connection:
-        assert connection.execute(text("SELECT MAX(version) FROM sys_schema_migrations")).scalar_one() == 2
+        assert connection.execute(text("SELECT MAX(version) FROM sys_schema_migrations")).scalar_one() == 3
     repository.close()
 
 

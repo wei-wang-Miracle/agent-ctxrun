@@ -117,6 +117,9 @@ budget:
 #   enabled: true
 #   timeout_seconds: 10.0
 #   max_transient_retries: 2
+#   # 已注册 HTTP Tool（API as Tool）SSRF 网络白名单：默认拒绝私网且永久禁止 169.254.0.0/16 等元数据网段
+#   allowed_hosts: []
+#   allow_private_networks: false
 #   # 可选：自定义搜索引擎网关与异步写入操作状态查证地址
 #   # search_endpoint: http://127.0.0.1:8090/search
 #   # status_endpoint: http://127.0.0.1:8090/operations
