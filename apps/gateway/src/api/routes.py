@@ -151,7 +151,7 @@ async def control(execution_id: str, body: ControlBody, request: Request, user_i
 
 @router.post("/tools/{tool_id}/test-run")
 async def test_run_tool(tool_id: str, body: ToolTestRunBody, request: Request, user_id: User):
-    """在线试调已注册 Tool：经由 Worker 适配器执行，绝不直落 Skill Hub。"""
+    """在线试调已注册 Tool：经由 Worker 适配器执行，绝不直落 Capability Hub。"""
     return await request.app.state.worker.test_run_tool(user_id, tool_id, body.model_dump())
 
 

@@ -24,7 +24,7 @@ _MAX_SKILL_FILES = 512
 
 
 class HttpSkillHubClient:
-    """对接 `services/skill-hub` 的 HTTP 技能注册表适配器。"""
+    """对接 `services/capability-hub` 的 HTTP 技能注册表适配器。"""
 
     def __init__(
         self,

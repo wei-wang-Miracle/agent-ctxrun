@@ -1,4 +1,4 @@
-/** 独立 Skill Hub 工作区主入口：市场发现、个人中心、群组协作、技能详情与发布抽屉。 */
+/** Skill Hub 工作区主入口（承载于 Capability Hub 服务体系）：市场发现、个人中心、群组协作、技能详情与发布抽屉。 */
 import { useCallback, useEffect, useState } from "react";
 import { api } from "./api/client";
 import { GroupsView } from "./skill-hub/GroupsView";
@@ -508,7 +508,7 @@ export function SkillHub() {
       </main>
       <footer className="hub-footer">
         <div className="hub-footer-inner">
-          <span className="hub-footer-brand">agent-ctxrun · Skill Hub</span>
+          <span className="hub-footer-brand">agent-ctxrun · Capability Hub · Skill Hub</span>
           <span className="hub-footer-meta">DESIGN STANDARD · APPS/WEB/DESIGN.MD · POSTGRESQL + MINIO</span>
         </div>
       </footer>

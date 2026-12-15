@@ -15,7 +15,7 @@ from application.ports.tool_registry import RegisteredToolSpec, ToolUnavailableE
 
 
 class HttpToolRegistryClient:
-    """对接 `services/skill-hub` `/tools/{tool_id}/runtime-spec` 的 HTTP 客户端。"""
+    """对接 `services/capability-hub` `/tools/{tool_id}/runtime-spec` 的 HTTP 客户端。"""
 
     def __init__(
         self,

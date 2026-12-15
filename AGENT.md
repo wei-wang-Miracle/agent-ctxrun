@@ -18,7 +18,7 @@
 - **里程碑与施工清单**：[交付路线图](services/agent-worker/docs/roadmap.md) · [A 阶段分步搭建清单](services/agent-worker/docs/superpowers/plans/2026-12-08-phase-a-steps.md)
 
 **推进纪律：**
-1. Worker 代码直接落在 `services/agent-worker/` 下（避免后续搬迁路径）；`apps/gateway/`、`apps/web/` 与 `services/skill-hub/` 已按阶段落地，但仍**禁止提前为尚未实施的周边能力服务（如 `memory-service`、`knowledge-service`）创建空壳目录或占位文件**；按当前所处台阶只创建当下有职责、有验收手段的模块。
+1. Worker 代码直接落在 `services/agent-worker/` 下（避免后续搬迁路径）；`apps/gateway/`、`apps/web/` 与 `services/capability-hub/` 已按阶段落地，但仍**禁止提前为尚未实施的周边能力服务（如 `memory-service`、`knowledge-service`）创建空壳目录或占位文件**；按当前所处台阶只创建当下有职责、有验收手段的模块。
 2. 任何会改变对外状态机、权限边界、恢复方式或交付语义的设计调整，必须先改设计文档与验收场景，再动代码。
 
 ---
@@ -37,9 +37,9 @@
    - 交付核验由沙箱外的服务侧代码（`application/verification.py`）独立执行，绝不把模型口头回复或沙箱自检脚本的 `exit 0` 当成通过证据。
 4. **控制与凭据不越界**
    - 控制指令与执行状态严格分离；`*_env` 配置只保存环境变量名，凭据不得写入数据库检查点、日志、模型上下文、沙箱环境或下游 `dependencies`。
-   - **受限例外登记（`tool_assets` 静态 API 凭据）**：因业务 HTTP API 的鉴权前缀与键值对位置多变，首期允许在 `services/skill-hub` 的 `tool_assets` 表中以 JSON 明文保存 `auth_headers_json` 与 `auth_query_json`（结构保留在存储层原位升级为加密列而不变更 API 契约的能力），但**以下四条下游红线绝不放宽**：
+   - **受限例外登记（`tool_assets` 静态 API 凭据）**：因业务 HTTP API 的鉴权前缀与键值对位置多变，首期允许在 `services/capability-hub` 的 `tool_assets` 表中以 JSON 明文保存 `auth_headers_json` 与 `auth_query_json`（结构保留在存储层原位升级为加密列而不变更 API 契约的能力），但**以下四条下游红线绝不放宽**：
      1. 面向用户/前端的 `GET /tools`、`GET /tools/{tool_id}` 等公共接口强制脱敏，只返回键名与掩码（`****`），永不回传明文值；
-     2. 仅内部受控端点 `GET /tools/{tool_id}/runtime-spec`（需校验 `Authorization: Bearer <SKILL_HUB_TOKEN>` + 合法 `X-User-Id` + 调用权 + `status == "active"`）向 `services/agent-worker` 返回完整鉴权 KV；
+     2. 仅内部受控端点 `GET /tools/{tool_id}/runtime-spec`（需校验 `Authorization: Bearer <CAPABILITY_HUB_TOKEN>`，环境变量优先读取 `CAPABILITY_HUB_TOKEN` 并兼容回退旧 `SKILL_HUB_TOKEN` + 合法 `X-User-Id` + 调用权 + `status == "active"`）向 `services/agent-worker` 返回完整鉴权 KV；
      3. `services/agent-worker` 仅在内存短生命周期内组装 `httpx` 请求头与查询串，**严禁写入** `exec_executions`、`exec_tool_actions`、`pending_confirmation_json`、LangGraph checkpoint、沙箱环境变量、日志输出、模型上下文/工具返回文本或下游 `dependencies`；
      4. 对外返回或展示给用户确认的参数摘要（含 `pending_confirmation`）仅包含模型传入的业务参数，不含任何静态 `auth_headers` / `auth_query`。
 
@@ -197,7 +197,7 @@ def commit_artifact_manifest(
 为保证本地启动、新成员上手与多 Agent 协作始终“看模板就能配对”，凡涉及运行配置或环境变量的代码改动，必须同步维护示例模板：
 
 1. **配置改动必须同步更新模板**：
-   - 在任何服务中新增、修改或删除 YAML 配置项（如 `bootstrap/config.py` 中的校验字段）或环境变量引用（`*_env`、启动脚本/服务读取的变量）时，**必须在同一次提交/改动中同步更新**对应的 `*.example.yaml` 与 `.env.example`（例如 `services/agent-worker/config/worker.example.yaml`、`services/agent-worker/.env.example`、`apps/gateway/config/gateway.example.yaml`、`apps/gateway/.env.example`）。
+   - 在任何服务中新增、修改或删除 YAML 配置项（如 `bootstrap/config.py` 中的校验字段）或环境变量引用（`*_env`、启动脚本/服务读取的变量）时，**必须在同一次提交/改动中同步更新**对应的 `*.example.yaml` 与 `.env.example`（例如 `services/agent-worker/config/worker.example.yaml`、`services/agent-worker/.env.example`、`services/capability-hub/config/capability-hub.example.yaml`、`services/capability-hub/.env.example`、`apps/gateway/config/gateway.example.yaml`、`apps/gateway/.env.example`）。
 2. **模板必须自带简体中文说明**：
    - 每一个配置键和环境变量上方都必须用简体中文写清楚：**用途（做什么的）、是否必填、合法取值/格式示例、默认值及安全边界**（如哪些字段只能填环境变量名、哪些凭据严禁入沙箱）。
 3. **严禁真实凭据与破坏默认可测试性**：

@@ -55,8 +55,8 @@ budget:
 
 # 【可选】隔离沙箱运行时配置（sandbox，可与 MinIO files 解耦单独开启）
 # 说明：
-#   - 保持注释状态时：若未配置 files 但启用了 skill_hub，系统仍会自动启用默认隔离沙箱保证授权 Skill 完整可执行；
-#     若同时未配置 skill_hub 与 files，则仅启用纯文本对话与外置工具（不暴露本地沙箱工具）。
+#   - 保持注释状态时：若未配置 files 但启用了 capability_hub，系统仍会自动启用默认隔离沙箱保证授权 Skill 完整可执行；
+#     若同时未配置 capability_hub 与 files，则仅启用纯文本对话与外置工具（不暴露本地沙箱工具）。
 #   - 取消下方注释后：即使不配置 MinIO 对象存储（files），也可独立开启隔离沙箱执行内置工具与 Skill 脚本。
 #   - 若只需纯文本/外置工具且显式禁止沙箱（未配 files 时），可将 enabled 设为 false。
 # sandbox:
@@ -96,16 +96,17 @@ budget:
 #   secret_key_env: MINIO_SECRET_KEY
 
 # -----------------------------------------------------------------------------
-# 6. 可选 · Skill Hub 技能注册表配置（skill_hub，阶段 C2）
+# 6. 可选 · Capability Hub 能力注册中心配置（capability_hub，阶段 C2；兼容旧 skill_hub 字段）
 # -----------------------------------------------------------------------------
-#   - 保持注释状态时：不启用远程 Skill Hub 授权加载，仅保留基础能力；
-#   - 取消下方注释并设置好服务间令牌环境变量后：支持按调用方身份加载、锁定 Skill 版本并在恢复期重核权限。
-# skill_hub:
-#   # Skill Hub HTTP 服务地址
+#   - 保持注释状态时：不启用远程 Capability Hub 授权加载，仅保留基础能力；
+#   - 取消下方注释并设置好服务间令牌环境变量后：支持按调用方身份加载、锁定 Skill 版本并在恢复期重核权限，以及拉取已注册 HTTP Tool 运行时规格；
+#   - 兼容说明：若旧配置仍使用 `skill_hub:` 与 `SKILL_HUB_TOKEN`，可平滑回退加载（但禁止与 `capability_hub:` 同时存在）。
+# capability_hub:
+#   # Capability Hub HTTP 服务地址
 #   base_url: http://127.0.0.1:8012
-#   # 指向服务间共享 Bearer Token 的环境变量名（须与 Skill Hub 的 SKILL_HUB_TOKEN 一致）
-#   token_env: SKILL_HUB_TOKEN
-#   # 单次向 Skill Hub 查询/下载包的请求超时秒数（默认 10 秒）
+#   # 指向服务间共享 Bearer Token 的环境变量名（须与 Capability Hub 的 CAPABILITY_HUB_TOKEN 一致，兼容旧 SKILL_HUB_TOKEN）
+#   token_env: CAPABILITY_HUB_TOKEN
+#   # 单次向 Capability Hub 查询/下载包的请求超时秒数（默认 10 秒）
 #   timeout_seconds: 10.0
 #
 # -----------------------------------------------------------------------------

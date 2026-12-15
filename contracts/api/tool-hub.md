@@ -1,16 +1,17 @@
 # Tool Hub（API as Tool）独立服务与网关接口契约
 
-本文档定义 `apps/gateway` / `services/agent-worker` 与 `services/skill-hub`（承载 Tool 注册中心模块）之间的 HTTP 接口、数据脱敏、授权与错误语义契约。
+本文档定义 `apps/gateway` / `services/agent-worker` 与宿主服务 `services/capability-hub`（Capability Hub 独立服务，统一承载 Skill 市场、HTTP API Tool 注册中心与群组授权）之间的 HTTP 接口、数据脱敏、授权与错误语义契约。
 
-- 复用现有 `services/skill-hub` 进程（默认 `http://127.0.0.1:8012`，零新增进程/端口）及 PostgreSQL `ctxrun` 数据库（表名统一使用 `tool_*` 职能前缀：`tool_assets`、`tool_user_grants`、`tool_group_grants`，Schema 版本 `SKILL_SCHEMA_VERSION = 2`）。
+- 宿主服务为 `services/capability-hub`（默认 `http://127.0.0.1:8012`，零新增进程/端口，契约文件保留 `contracts/api/tool-hub.md` 命名不变），**数据库表与 MinIO 桶复用策略不变**：复用 PostgreSQL `ctxrun` 数据库（表名统一使用 `tool_*` 职能前缀：`tool_assets`、`tool_user_grants`、`tool_group_grants`，Schema 版本 `SKILL_SCHEMA_VERSION = 2`）。
 - 复用现有 `skill_groups` 与 `skill_group_members` 群组协作表，所有关联删除在短事务内按从属顺序显式执行，严禁使用 `ON DELETE CASCADE`。
+- **环境变量向后兼容**：服务与调用方优先读取 `CAPABILITY_HUB_*`（如 `CAPABILITY_HUB_TOKEN`），未设置时自动兼容回退旧 `SKILL_HUB_*`（如 `SKILL_HUB_TOKEN`）。
 - 采用二分类生命周期（`active` / `disabled`），不维护历史版本表；远端 HTTP API 变更通过实时编辑与停用生效。
 
 ## 1. 认证与身份透传
 
 - 浏览器仅通过同源 `apps/gateway` 访问 `/api/tools*` 与 `/api/groups/{group_id}/tool-grants*`，身份来源于已验签的 `ctxrun_session` HttpOnly Cookie，浏览器手写 `X-User-Id` 无效（`POST /api/tools/{tool_id}/test-run` 由 Gateway 转发至 `services/agent-worker`，见 [Web 与 Gateway 契约](web-gateway.md)）。
-- Gateway 与 Worker 向独立 `services/skill-hub` 发起请求时，必须携带：
-  - `Authorization: Bearer <SKILL_HUB_TOKEN>`
+- Gateway 与 Worker 向独立宿主服务 `services/capability-hub` 发起请求时，必须携带：
+  - `Authorization: Bearer <CAPABILITY_HUB_TOKEN>`（环境变量优先读取 `CAPABILITY_HUB_TOKEN`，未设置时兼容回退旧 `SKILL_HUB_TOKEN`）
   - `X-User-Id: <已验签 user_id>`（格式校验 `^[a-zA-Z0-9_-]{1,64}$`）
 - 除 `GET /health` 外，缺失或错误服务令牌、`X-User-Id` 缺失或非法的请求统一返回 `401`。
 
@@ -138,7 +139,7 @@
 
 ### 3.6 `GET /tools/{tool_id}/runtime-spec`（Worker 运行时定义拉取）
 
-- **调用方**：仅供 `services/agent-worker` 通过 `ToolRegistryPort` 调用（需携带 `Authorization: Bearer <SKILL_HUB_TOKEN>` 与合法 `X-User-Id`）。
+- **调用方**：仅供 `services/agent-worker` 通过 `ToolRegistryPort` 向 `services/capability-hub` 调用（需携带 `Authorization: Bearer <CAPABILITY_HUB_TOKEN>`，兼容回退旧 `SKILL_HUB_TOKEN`，以及合法 `X-User-Id`）。
 - **校验顺序与状态码**：
   1. 令牌或 `X-User-Id` 非法 → `401`；
   2. `tool_id` 不存在，或 `visibility == "private"` 且 `owner_user_id != caller` → `404`；
@@ -193,7 +194,7 @@
 
 | HTTP 状态码 | 典型场景 |
 | --- | --- |
-| `401` | 缺少或错误 `Authorization: Bearer <SKILL_HUB_TOKEN>`，或 `X-User-Id` 缺失/格式非法 |
+| `401` | 缺少或错误 `Authorization: Bearer <CAPABILITY_HUB_TOKEN>`（兼容回退旧 `SKILL_HUB_TOKEN`），或 `X-User-Id` 缺失/格式非法 |
 | `403` | 非作者修改/删除/授权他人工具；非群主审批；`protected` 工具未获授权调用 `runtime-spec`；非群成员查看群授权 |
 | `404` | `tool_id` / `group_id` / 授权记录不存在，或访问他人 `private` 工具 |
 | `409` | 同作者注册重复 `name` 工具；群组重复提交冲突申请 |

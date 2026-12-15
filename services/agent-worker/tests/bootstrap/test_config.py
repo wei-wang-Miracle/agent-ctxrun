@@ -254,3 +254,107 @@ files:
     with pytest.raises(ConfigError, match="配置校验失败"):
         load_config(conflict, environ={"DB_DSN": "sqlite:///b.db", "KEY": "secret", "AK": "ak", "SK": "sk"})
 
+
+def test_capability_hub_config_loads_and_supports_legacy_skill_hub_compat(tmp_path) -> None:
+    """验证 YAML 优先读取 capability_hub，兼容旧 skill_hub 回退，且两者同时存在时报错。"""
+    from pydantic import SecretStr
+
+    from bootstrap.config import (
+        CapabilityHubConfig,
+        DatabaseConfig,
+        ModelConfig,
+        SkillHubConfig,
+        WorkerConfig,
+        WorkerSettings,
+    )
+
+    assert SkillHubConfig is CapabilityHubConfig
+
+    new_cfg_path = tmp_path / "new_hub.yaml"
+    new_cfg_path.write_text(
+        """version: 1
+worker: {max_concurrent_executions: 1}
+database: {dsn_env: DB_DSN, sqlite_user_id: local-u}
+model: {adapter: openai_compatible, provider: deepseek, name: deepseek-chat, api_key_env: KEY}
+capability_hub:
+  base_url: http://127.0.0.1:8012
+  token_env: CAPABILITY_HUB_TOKEN
+  timeout_seconds: 12.5
+""",
+        encoding="utf-8",
+    )
+    new_cfg = load_config(
+        new_cfg_path,
+        environ={"DB_DSN": "sqlite:///new.db", "KEY": "secret", "CAPABILITY_HUB_TOKEN": "cap-tok"},
+    )
+    assert new_cfg.capability_hub is not None
+    assert new_cfg.capability_hub.base_url == "http://127.0.0.1:8012"
+    assert new_cfg.capability_hub.token.get_secret_value() == "cap-tok"
+    assert new_cfg.capability_hub.timeout_seconds == 12.5
+    assert new_cfg.skill_hub is new_cfg.capability_hub
+
+    legacy_cfg_path = tmp_path / "legacy_hub.yaml"
+    legacy_cfg_path.write_text(
+        """version: 1
+worker: {max_concurrent_executions: 1}
+database: {dsn_env: DB_DSN, sqlite_user_id: local-u}
+model: {adapter: openai_compatible, provider: deepseek, name: deepseek-chat, api_key_env: KEY}
+skill_hub:
+  base_url: http://127.0.0.1:8012
+  token_env: SKILL_HUB_TOKEN
+""",
+        encoding="utf-8",
+    )
+    legacy_cfg = load_config(
+        legacy_cfg_path,
+        environ={"DB_DSN": "sqlite:///old.db", "KEY": "secret", "SKILL_HUB_TOKEN": "old-tok"},
+    )
+    assert legacy_cfg.capability_hub is not None
+    assert legacy_cfg.capability_hub.token.get_secret_value() == "old-tok"
+    assert legacy_cfg.skill_hub is legacy_cfg.capability_hub
+
+    both_cfg_path = tmp_path / "both_hub.yaml"
+    both_cfg_path.write_text(
+        """version: 1
+worker: {max_concurrent_executions: 1}
+database: {dsn_env: DB_DSN, sqlite_user_id: local-u}
+model: {adapter: openai_compatible, provider: deepseek, name: deepseek-chat, api_key_env: KEY}
+capability_hub: {base_url: http://127.0.0.1:8012, token_env: CAPABILITY_HUB_TOKEN}
+skill_hub: {base_url: http://127.0.0.1:8012, token_env: SKILL_HUB_TOKEN}
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="只保留 capability_hub"):
+        load_config(
+            both_cfg_path,
+            environ={
+                "DB_DSN": "sqlite:///both.db",
+                "KEY": "secret",
+                "CAPABILITY_HUB_TOKEN": "cap-tok",
+                "SKILL_HUB_TOKEN": "old-tok",
+            },
+        )
+
+    # 直接以旧参数名 skill_hub 构造 WorkerSettings 也保持向后兼容
+    direct = WorkerSettings(
+        version=1,
+        worker=WorkerConfig(max_concurrent_executions=1),
+        database=DatabaseConfig(dsn_env="DB_DSN", dsn=SecretStr("sqlite:///d.db"), sqlite_user_id="u"),
+        model=ModelConfig(
+            adapter="openai_compatible",
+            provider="deepseek",
+            name="deepseek-chat",
+            api_key_env="KEY",
+            api_key=SecretStr("secret"),
+            base_url="https://api.deepseek.com",
+        ),
+        skill_hub=SkillHubConfig(
+            base_url="http://127.0.0.1:8012",
+            token_env="SKILL_HUB_TOKEN",
+            token=SecretStr("direct-tok"),
+        ),
+    )
+    assert direct.capability_hub is not None
+    assert direct.capability_hub.token.get_secret_value() == "direct-tok"
+    assert direct.skill_hub is direct.capability_hub
+

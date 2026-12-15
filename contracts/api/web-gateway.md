@@ -16,9 +16,9 @@
 | `POST /api/executions/{execution_id}/controls` | JSON `request_id`、`action`（`pause`/`resume`/`cancel`/`correct`/`supplement`）及可选 `text`、`grant_tools`、`revoke_tools`、`file_ids`、`skill_version_overrides`、`confirm_operation_id`、`confirm_decision`（`approve`/`reject`）。透传 Worker 控制回执。 |
 | `POST /api/files` | multipart `file`，返回文件元数据，默认单件上限 64 MiB（超限返回 413）。 |
 | `GET /api/executions/{execution_id}/artifacts/{artifact_id}/download` | 按执行的正式产物清单授权下载阶段或最终产物，包含已提交阶段快照中的产物。 |
-| `ALL /api/tools*`（不含 `/test-run`） | 反向代理至 `services/skill-hub` 的 `/tools*`（见 [Tool Hub 契约](tool-hub.md)），剥离浏览器伪造 `X-User-Id` 并注入已验签用户身份与服务令牌，响应强制脱敏。 |
+| `ALL /api/tools*`（不含 `/test-run`） | 反向代理至 `services/capability-hub` 的 `/tools*`（见 [Tool Hub 契约](tool-hub.md)），剥离浏览器伪造 `X-User-Id` 并注入已验签用户身份与服务令牌（`CAPABILITY_HUB_TOKEN`，兼容回退旧 `SKILL_HUB_TOKEN`），响应强制脱敏。 |
 | `POST /api/tools/{tool_id}/test-run` | JSON `{"arguments": {...}}`，验签 Cookie 后转发至 Worker `POST /v1/tools/{tool_id}/test-run`（`mock` 模式返回确定性模拟试调结果）。 |
-| `ALL /api/groups/{group_id}/tool-grants*` | 随 `/api/groups*` 反向代理至 `services/skill-hub`，管理群组 Tool 授权与审批（见 [Tool Hub 契约](tool-hub.md)）。 |
+| `ALL /api/groups/{group_id}/tool-grants*` | 随 `/api/groups*` 反向代理至 `services/capability-hub`，管理群组 Tool 授权与审批（见 [Tool Hub 契约](tool-hub.md)）。 |
 
 不存在及跨用户访问统一返回 404。错误响应以 `detail` 提供错误码或参数校验详情。文件能力未开启返回 501。
 
