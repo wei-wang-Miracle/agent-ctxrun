@@ -41,7 +41,7 @@ curl -X POST http://127.0.0.1:8000/v1/executions \
 
 ## 文件任务、沙箱与多产物交付
 
-- **沙箱可独立开启**：配置示例中的 `sandbox` 段可在不启用 MinIO `files` 的情况下独立提供隔离沙箱；当配置了 `files` 或 `skill_hub` 时也会启用隔离沙箱。
+- **沙箱可独立开启**：配置示例中的 `sandbox` 段可在不启用 MinIO `files` 的情况下独立提供隔离沙箱；当配置了 `files` 或 `capability_hub`（兼容旧 `skill_hub`）时也会启用隔离沙箱。
 - **文件上传与产物治理**：启用示例的 `files` 段并通过环境变量提供 MinIO 访问凭据（部署方预先创建 Bucket）。`POST /v1/files` 流式接收任意格式文件，默认单文件上限 **64 MiB**（由 `files.max_input_bytes` 控制）；阶段产物默认上限 **16 MiB**，工作区快照归档默认上限 **64 MiB**。服务端上传后回读对象并核对摘要。
 - **隔离后端**：
   - `docker` 为默认后端。预先执行 `docker pull python:3.12-slim`，每个执行独占一个无网络、只读根文件系统的非 root 容器。
@@ -62,9 +62,9 @@ curl -X POST http://127.0.0.1:8000/v1/file-executions \
 
 轮询 `GET /v1/executions/{execution_id}` 获取 `artifacts`（区分 `primary` / `supporting` 及 `final` / `stage`）和 `verification`。完成后通过 `GET /v1/executions/{execution_id}/artifacts/{artifact_id}/download` 下载已核验/已发布的字节，兼容 `/artifact` 简短入口。下载前会核对归属、摘要和大小。
 
-## 可选扩展配置（Skill Hub 与外部工具）
+## 可选扩展配置（Capability Hub 与外部工具）
 
-- **`skill_hub`**：取消 `config/worker.example.yaml` 中 `skill_hub` 段注释并配置 `SKILL_HUB_TOKEN` 后，Worker 可按调用方身份向独立 `services/skill-hub` 拉取并锁定不可变 Skill 版本，在暂停恢复或接管时重新核验权限与版本可用性。
+- **`capability_hub`**（兼容旧 `skill_hub`）：取消 `config/worker.example.yaml` 中 `capability_hub` 段注释并配置 `CAPABILITY_HUB_TOKEN`（兼容旧 `SKILL_HUB_TOKEN`）后，Worker 可按调用方身份向独立 `services/capability-hub` 拉取并锁定不可变 Skill 版本及已注册 HTTP Tool 运行时规格，在暂停恢复或接管时重新核验权限与版本可用性。
 - **`external_tools`**：显式配置 `external_tools.enabled: true` 后启用受控外部网络工具（`web_search`、`web_read`、`file_download`、`api_request`），仍受每次执行逐项授权与不可信边界约束。
 - 所有配置项与环境变量说明详见 [worker.example.yaml](config/worker.example.yaml) 与 [.env.example](.env.example)。
 

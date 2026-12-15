@@ -39,7 +39,7 @@ def create_application(
         1. 充当整个 Worker 的依赖注入总装配入口；
         2. 无论是否启用 `files`，统一经 `AgentExecutionRunner` + `UnifiedExecutionGraph` 执行；
         3. 根据 `settings.files` 动态决定是否启用沙箱工具、MinIO 对象存储与 `/v1/files` 接口；
-        4. 按 `settings.skill_hub` 与 `settings.external_tools` 在全配置组合下装配扩展能力。
+        4. 按 `settings.capability_hub` 与 `settings.external_tools` 在全配置组合下装配扩展能力。
     """
     # 第一步：组装业务数据库仓储，启动时建表并检查版本。
     repository = SqlAlchemyExecutionRepository.from_dsn(
@@ -47,25 +47,25 @@ def create_application(
     )
     model = model_adapter or create_model_adapter(settings.model)
 
-    # 第二步：按 `settings.skill_hub` 配置或测试注入，初始化 C2 Skill Hub 与 Tool Registry 客户端。
+    # 第二步：按 `settings.capability_hub` 配置或测试注入，初始化 C2 Capability Hub（Skill + Tool Registry）客户端。
     resolved_skill_registry = skill_registry
-    if resolved_skill_registry is None and settings.skill_hub is not None:
+    if resolved_skill_registry is None and settings.capability_hub is not None:
         from adapters.skills.skill_hub_client import HttpSkillHubClient
 
         resolved_skill_registry = HttpSkillHubClient(
-            base_url=settings.skill_hub.base_url,
-            service_token=settings.skill_hub.token.get_secret_value(),
-            timeout_seconds=settings.skill_hub.timeout_seconds,
+            base_url=settings.capability_hub.base_url,
+            service_token=settings.capability_hub.token.get_secret_value(),
+            timeout_seconds=settings.capability_hub.timeout_seconds,
         )
 
     resolved_tool_registry = tool_registry
-    if resolved_tool_registry is None and settings.skill_hub is not None:
+    if resolved_tool_registry is None and settings.capability_hub is not None:
         from adapters.skills.tool_registry_client import HttpToolRegistryClient
 
         resolved_tool_registry = HttpToolRegistryClient(
-            base_url=settings.skill_hub.base_url,
-            service_token=settings.skill_hub.token.get_secret_value(),
-            timeout_seconds=settings.skill_hub.timeout_seconds,
+            base_url=settings.capability_hub.base_url,
+            service_token=settings.capability_hub.token.get_secret_value(),
+            timeout_seconds=settings.capability_hub.timeout_seconds,
         )
 
     ext_cfg = settings.external_tools

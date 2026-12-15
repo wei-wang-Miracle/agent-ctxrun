@@ -1,17 +1,18 @@
 # Skill Hub 独立服务与网关接口契约
 
-本文档定义 `apps/gateway`（面向浏览器/可信业务入口）与 `services/skill-hub`（独立技能编目、版本管理与分发服务）之间的 HTTP 接口与错误语义契约。
+本文档定义 `apps/gateway`（面向浏览器/可信业务入口）与宿主服务 `services/capability-hub`（Capability Hub 独立服务，统一承载 Skill 技能市场、HTTP API Tool 注册中心与群组授权）之间面向 **Skill 编目、不可变版本管理与群组分发** 能力的 HTTP 接口与错误语义契约。
 
-- 当前阶段聚焦 **Skill 资产的独立管理与分发**，暂不耦合 `services/agent-worker` 执行链路。
-- 复用现有 PostgreSQL 实例的 `ctxrun` 数据库（表名统一使用 `skill_*` 职能前缀）与现有 MinIO 实例的 `agent-worker` 桶（对象键统一使用可配置前缀，默认 `skill-hub/`）。
+- 宿主服务为 `services/capability-hub`（默认 `http://127.0.0.1:8012`，契约文件保留 `contracts/api/skill-hub.md` 命名不变），同时支撑 `apps/gateway` 的管理/UI 代理与 `services/agent-worker` 在显式启用时的授权拉包与版本锁定。
+- **存储复用策略不变**：复用现有 PostgreSQL 实例的 `ctxrun` 数据库（表名统一使用 `skill_*` 职能前缀）与现有 MinIO 实例的 `agent-worker` 桶（对象键统一使用可配置前缀隔离，新对象默认 `capability-hub/`，历史已入库对象按数据库记录的完整 `object_key` 如 `skill-hub/` 读取）。
+- **环境变量向后兼容**：服务与调用方优先读取 `CAPABILITY_HUB_*`（如 `CAPABILITY_HUB_TOKEN`），未设置时自动兼容回退旧 `SKILL_HUB_*`（如 `SKILL_HUB_TOKEN`）。
 
 ## 1. 认证与身份透传
 
 - 浏览器仅通过同源 `apps/gateway` 访问 `/api/skills*` 与 `/api/groups*`，身份来源于已验签的 `ctxrun_session` HttpOnly Cookie，浏览器手写 `X-User-Id` 无效。
-- Gateway 向独立 `services/skill-hub`（默认 `http://127.0.0.1:8012`）转发请求时，必须携带：
-  - `Authorization: Bearer <SKILL_HUB_TOKEN>`
+- Gateway（及按契约拉包的 Worker）向独立宿主服务 `services/capability-hub`（默认 `http://127.0.0.1:8012`）转发或发起请求时，必须携带：
+  - `Authorization: Bearer <CAPABILITY_HUB_TOKEN>`（环境变量优先读取 `CAPABILITY_HUB_TOKEN`，未设置时兼容回退旧 `SKILL_HUB_TOKEN`）
   - `X-User-Id: <已验签 user_id>`（格式校验 `^[a-zA-Z0-9_-]{1,64}$`）
-- 除 `GET /health` 外，独立 Hub 对缺少或错误服务令牌、`X-User-Id` 非法的请求统一返回 `401`。
+- 除 `GET /health` 外，Capability Hub 对缺少或错误服务令牌、`X-User-Id` 非法的请求统一返回 `401`。
 
 ## 2. 统一可见性与权限模型
 

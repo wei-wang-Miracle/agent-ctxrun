@@ -557,17 +557,17 @@ def test_large_api_response_externalized_and_test_run_endpoint(tmp_path) -> None
 
 
 def test_real_skill_hub_contract_roundtrip(tmp_path) -> None:
-    """跨服务真实契约联调：真实 Skill Hub create_app <-> HttpToolRegistryClient <-> HttpRegisteredToolExecutor。"""
+    """跨服务真实契约联调：真实 Capability Hub create_app <-> HttpToolRegistryClient <-> HttpRegisteredToolExecutor。"""
     import sys
     from pathlib import Path
 
-    hub_src = Path(__file__).resolve().parents[3] / "skill-hub" / "src"
+    hub_src = Path(__file__).resolve().parents[3] / "capability-hub" / "src"
     if str(hub_src) not in sys.path:
         sys.path.insert(0, str(hub_src))
 
     from adapters.skills.tool_registry_client import HttpToolRegistryClient
-    from skill_hub.adapters.persistence.repository import SqlSkillHubRepository
-    from skill_hub.bootstrap.composition import create_app as create_hub_app
+    from capability_hub.adapters.persistence.repository import SqlSkillHubRepository
+    from capability_hub.bootstrap.composition import create_app as create_hub_app
 
     class _MemStore:
         def put_bytes(self, key: str, data: bytes) -> None:

@@ -2,7 +2,7 @@
 
 **文档定位：** 本文面向后续接手实现各模块的开发工程师与 AI 助手，定义整个 **`agent-ctxrun`** 平台（**Harness = Runtime + Context**）的顶层包结构、服务职能边界与跨服务调用链。
 
-> **核心理念：** `agent-ctxrun` 把智能体执行拆成两半——**Runtime（`agent-worker`）** 是唯一的执行与工具派发内核，负责在硬隔离边界内把单次执行推进到可验证的结束状态；**周边能力服务（`memory-service`、`knowledge-service`、`skill-hub`）** 分别从外部为运行时供给记忆、知识与技能规程上下文；**`gateway`** 作为面向 Web 与外部产品调用方的统一入口，负责身份、会话与上下文装配。
+> **核心理念：** `agent-ctxrun` 把智能体执行拆成两半——**Runtime（`agent-worker`）** 是唯一的执行与工具派发内核，负责在硬隔离边界内把单次执行推进到可验证的结束状态；**周边能力服务（`memory-service`、`knowledge-service`、`capability-hub`）** 分别从外部为运行时供给记忆、知识与技能/工具能力上下文；**`gateway`** 作为面向 Web 与外部产品调用方的统一入口，负责身份、会话与上下文装配。
 
 相关底层设计基线：
 - [Agent Worker 职责契约](../../services/agent-worker/docs/superpowers/specs/2026-12-07-agent-worker-design.md)（Runtime 对外行为不可违背的底线）
@@ -22,7 +22,7 @@ agent-ctxrun/
 │   ├── agent-worker/           # 【Runtime】唯一执行内核：沙箱隔离、执行状态机、账本、工具派发、断点恢复与独立验货（首阶段直接落位于此）
 │   ├── memory-service/         # 【周边能力】跨任务记忆管理：事实抽取、去重合并、冲突处理、检索与遗忘
 │   ├── knowledge-service/      # 【周边能力】知识库管理与检索（RAG / 全文 / 图谱等均可作为内部实现）
-│   └── skill-hub/              # 【周边能力】Skill 编目、不可变版本管理、完整性校验与只读包分发
+│   └── capability-hub/         # 【周边能力】Capability Hub：Skill 编目与不可变版本分发、HTTP API Tool 注册中心与群组授权
 ├── contracts/                  # 跨服务传输契约（定义外部 API 与 DTO，不作为内部共享领域模型或表结构）
 │   ├── api/                    # OpenAPI / 接口协议与错误语义定义（gateway ↔ 各 service、web ↔ gateway）
 │   └── schemas/                # 跨服务传输数据结构（如 ExecutionSubmit、Outcome、SkillRef、KnowledgeHit 等）
@@ -36,11 +36,11 @@ agent-ctxrun/
 | 模块 | 核心职能（做什么） | 严格边界（刻意不管什么） | 独立数据归属 |
 | --- | --- | --- | --- |
 | **`apps/web`** | 对话界面、文件上传/下载入口、执行进度与产物展示、暂停/纠偏/取消交互 | **不保存任何服务凭据**，不感知沙箱路径，不自行拼接 `user_id` 越权访问 | 仅浏览器本地 UI 状态 |
-| **`apps/gateway`** | 面向 Web 与外部产品调用方的统一入口：用户认证、会话（`session_id`）管理、维护 `session ↔ execution_id` 映射、调用 `memory-service`/`skill-hub` 预装配上下文、向 `agent-worker` 传递可信 `user_id` 与范围受限的授权声明、处理跨执行接续（`dependencies`），以及决定何时向 `memory-service` 提交记忆候选（内部服务间调用按各自契约直连，周边服务可保留独立管理入口） | **不拥有模型执行循环与工具派发权**，不跑沙箱，不直接读写任何 `service` 的数据库，不自行实现记忆抽取/去重算法，不替业务强行代理 Worker 的终态裁决 | 账号、会话消息流、业务任务编排记录 |
+| **`apps/gateway`** | 面向 Web 与外部产品调用方的统一入口：用户认证、会话（`session_id`）管理、维护 `session ↔ execution_id` 映射、调用 `memory-service`/`capability-hub` 预装配上下文并代理 Skill/Tool 管理、向 `agent-worker` 传递可信 `user_id` 与范围受限的授权声明、处理跨执行接续（`dependencies`），以及决定何时向 `memory-service` 提交记忆候选（内部服务间调用按各自契约直连，周边服务可保留独立管理入口） | **不拥有模型执行循环与工具派发权**，不跑沙箱，不直接读写任何 `service` 的数据库，不自行实现记忆抽取/去重算法，不替业务强行代理 Worker 的终态裁决 | 账号、会话消息流、业务任务编排记录 |
 | **`services/agent-worker`**<br>*(Runtime)* | 唯一执行出口：把单次执行推进到可验证终态（`running` / `paused` / `ended`）；校验可信调用方与授权范围；管理沙箱硬隔离、`epoch` 租约、`request_id` 去重、分批恢复与独立核验 | **不管理用户账号与登录态**；不扫会话猜测输入归属；不做跨任务长期记忆；不自行授予自己权限；不替换调用方决定的业务规则 | 执行账本 DB（含 LangGraph checkpoint）、MinIO 产物、任务沙箱 |
 | **`services/memory-service`**<br>*(周边能力)* | 跨任务记忆全生命周期管理：从候选材料中抽取记忆事实、去重、合并、冲突处理、按 `user_id` 检索与遗忘 | **不直接参与单次执行循环控制**，不被 `agent-worker` 内核直接写入 | 记忆向量库 / 记忆关系库 |
 | **`services/knowledge-service`**<br>*(周边能力)* | 文档入库切片、索引、权限过滤、多路检索（RAG 等）与溯源引用返回 | **不拥有工具授权裁决权**；被 Worker 检索时受 `user_id` 与本次查询配额限制，返回内容只作为数据 | 知识库文档与索引库 |
-| **`services/skill-hub`**<br>*(周边能力)* | Skill 元数据编目、不可变版本发布（如 `v1.2.0`）、脚本/资料完整性校验与只读包分发 | **不负责授予某次执行权限**，也不跳过 Worker 的版本锁（冷恢复遇到版本下线须由 Worker 报停） | Skill 仓库元数据与包对象存储 |
+| **`services/capability-hub`**<br>*(周边能力 · Capability Hub)* | 统一承载 Skill 市场（元数据编目、不可变版本发布如 `v1.2.0`、脚本/资料完整性校验与只读包分发）、HTTP API Tool 注册中心（脱敏目录与受控 `/runtime-spec` 下发）与个人/群组授权；环境变量主名 `CAPABILITY_HUB_*` 并兼容回退旧 `SKILL_HUB_*` | **不负责授予某次执行权限**，也不跳过 Worker 的版本锁（冷恢复遇到版本下线须由 Worker 报停）；公共接口绝不泄露 Tool 明文鉴权 KV | PostgreSQL `ctxrun` 复用库内 `skill_*` / `tool_*` 职能表域与 MinIO `agent-worker` 复用桶独立前缀 |
 | **`contracts/`** | 统一跨服务传输 API、错误语义与核心字段字典（`execution_id`、`request_id`、`user_id`、`state`、`outcome` 等全平台同名同义） | **不作为各服务内部 ORM 或领域模型的强制共享库**，各服务内部自主映射与持久化 | 纯跨服务传输契约 |
 
 > **关键独立性原则：** `services/agent-worker` 必须永远保持一个可独立测试、独立启动的 Python 包。**即使移除 `apps/` 与全部周边能力服务，`agent-worker` 的内核单测、无扩展端到端基线测试与契约替身测试依然能全部通过**；各扩展能力的真实联调测试才依赖对应周边服务。
@@ -59,7 +59,7 @@ sequenceDiagram
     actor User as 用户 (apps/web)
     participant GW as apps/gateway
     participant MEM as services/memory-service
-    participant HUB as services/skill-hub
+    participant HUB as services/capability-hub (Capability Hub)
     participant WK as services/agent-worker (Runtime)
     participant KN as services/knowledge-service
 
@@ -70,8 +70,8 @@ sequenceDiagram
         GW->>MEM: 2a. 检索与本次目标相关的跨任务长期记忆
         MEM-->>GW: 返回记忆片段（只读文本；失败时按网关策略降级跳过）
     and
-        GW->>HUB: 2b. 校验本次开放的 Skill 目录与允许版本范围
-        HUB-->>GW: 返回开放清单（名称 + 约束版本）
+        GW->>HUB: 2b. 校验本次开放的 Skill / Tool 能力目录与允许范围
+        HUB-->>GW: 返回开放清单（Skill 名称与约束版本、脱敏 Tool 目录）
     end
 
     GW->>WK: 3. 经可信通道提交执行（request_id, user_id, 目标, 记忆上下文, 开放Skill清单, 授权列表与范围受限的本次授权声明, 附件）
@@ -79,9 +79,9 @@ sequenceDiagram
     GW-->>User: 返回任务已提交（可轮询/订阅进度）
 
     Note over WK: 以下在 Worker 内部执行循环（带沙箱与账本）
-    opt 本次开放了 Skill 且模型决定启用
-        WK->>HUB: 4a. 按名称与允许版本只读拉取 Skill 包（锁定具体版本号写入账本）
-        HUB-->>WK: 返回不可变 Skill 资料与脚本（只读投影进沙箱）
+    opt 本次开放了 Skill 或注册 Tool 且模型决定启用
+        WK->>HUB: 4a. 按名称与允许版本只读拉取 Skill 包（锁定版本号），或凭服务令牌拉取已授权 Tool 的 runtime-spec
+        HUB-->>WK: 返回不可变 Skill 资料与脚本（只读投影进沙箱）或受控 Tool 运行时定义（仅驻留 Worker 内存）
     end
     opt 模型提出知识检索 且 本次获准 knowledge_search 权限
         WK->>KN: 4b. 携带可信 Worker 实例身份 + 网关签发的受限授权声明检索知识库
@@ -107,7 +107,7 @@ sequenceDiagram
 
 **这条链路定死的三条归属红线：**
 1. **`memory-service` 独立管记忆，只和 `gateway` 对话**：`gateway` 只决定“是否提交记忆候选以及送出哪些结果”，**记忆事实的抽取、去重、合并、冲突处理与遗忘全部留在 `memory-service` 内部**；`agent-worker` 不在内核里读写跨任务长期记忆。
-2. **`skill-hub` 是“授权在前、拉包在后”**：`gateway` 决定**允许用哪几个 Skill**；`agent-worker` 在用到时再去 `skill-hub` 拉取确定版本、把版本号记进账本并只读投影进沙箱。冷恢复时只认已锁定版本，不静默换版。
+2. **`capability-hub`（Capability Hub）是“授权在前、拉取在后”**：`gateway` 决定**允许用哪几个 Skill 与已注册 HTTP Tool**；`agent-worker` 在用到时再去 `capability-hub` 拉取确定版本的 Skill 包（把版本号记进账本并只读投影进沙箱）或通过内部受控端点 `/runtime-spec` 拉取已授权 Tool 运行时定义（明文鉴权 KV 仅驻留内存、严禁落库或入沙箱）。冷恢复时 Skill 只认已锁定版本，不静默换版。
 3. **`knowledge-service` 只是受控工具**：若无需实时检索，`gateway` 可在提交前预检索并塞入上下文；若需要执行中多轮检索，则由 `gateway` 授予权限后，由 `agent-worker` 作为外部工具按需调用（计入执行预算）。
 
 ---
@@ -119,12 +119,12 @@ sequenceDiagram
    - **Worker → Knowledge Service（受限范围授权声明）**：仅靠请求里带一个裸 `user_id` 不足以代表查询授权。`gateway` 须在提交执行时下发**可验证、范围受限、带有效期的本次授权声明**（明确签发方、关联的 `user_id`/`execution_id`、允许访问的知识库/集合范围及配额）；Worker 检索时向 `knowledge-service` 同时传递**可信 Worker 实例身份 + 该受限授权声明**，由 `knowledge-service` 独立验签并校验范围与配额。**严禁 `knowledge-service` 仅信任裸 `user_id`，也严禁把 Worker 的长期服务凭据当成用户的全库权限；同时该授权声明不进沙箱、不进检查点、不进日志。**
 2. **周边服务返回内容的信任分级**：
    - **纯数据**（`memory-service` 与 `knowledge-service` 返回的检索文本）：只作为上下文材料，绝不能修改执行优先级、扩大文件范围或授予额外工具权限。
-   - **专业指引与受限脚本**（`skill-hub` 返回的 Skill 包）：可提供步骤与专项检查，但仍受沙箱只读挂载、禁网与本次工具授权的硬约束，不可覆盖内核规则。
+   - **专业指引与受限脚本**（`capability-hub` 返回的 Skill 包）：可提供步骤与专项检查，但仍受沙箱只读挂载、禁网与本次工具授权的硬约束，不可覆盖内核规则。
    - **有效授权**：仅来自可信 `gateway` 本次提交或运行时有效补充指令里的明确授权。
 3. **周边能力服务不可用或超时时的处理**：
    - **`memory-service` 异常**：是否跳过记忆检索或延后补写沉淀，由 `gateway` 的产品策略决定，**不阻塞 `agent-worker` 接受并执行主任务**。
    - **`knowledge-service` 异常**：作为外部工具调用失败，严格遵循 Worker 外部工具契约（临时故障有限重试、无匹配交由模型改词或结束、写/状态不明按未知处理）。
-   - **`skill-hub` 异常或已锁定版本下线**：遵循 C2 契约——在需要使用该 Skill 的步骤前保存现场、进入 `paused` 并指明所缺 Skill 版本，由调用方决定换版或调整要求，不静默降级。
+   - **`capability-hub` 异常、已锁定 Skill 版本下线或目标 Tool 已停用**：Skill 遵循 C2 契约——在需要使用该 Skill 的步骤前保存现场、进入 `paused` 并指明所缺 Skill 版本，由调用方决定换版或调整要求，不静默降级；已停用（`410`）或未授权（`403`）的 Tool 直接拒绝执行，不静默跳过。
 
 ---
 
@@ -178,7 +178,7 @@ sequenceDiagram
 
 ## 3. 写给实现者的落地纪律（目录一步到位，服务分步建）
 
-> **当前落地进展：** 第一阶段（`services/agent-worker/`）、第二阶段（`contracts/`、`apps/gateway/`、`apps/web/`、`scripts/dev.sh`）以及第三阶段的 `services/skill-hub/` 均已按本规范落地；`services/memory-service/` 与 `services/knowledge-service/` 尚未进入实施，继续遵守“进入实施前不建空壳目录”的纪律。
+> **当前落地进展：** 第一阶段（`services/agent-worker/`）、第二阶段（`contracts/`、`apps/gateway/`、`apps/web/`、`scripts/dev.sh`）以及第三阶段的 `services/capability-hub/`（原 `services/skill-hub/`，统一承载 Skill 市场、HTTP API Tool 注册中心与群组授权；环境变量优先 `CAPABILITY_HUB_*` 并兼容回退 `SKILL_HUB_*`，PostgreSQL `skill_*`/`tool_*` 表域与 MinIO `agent-worker` 桶复用策略不变）均已按本规范落地；`services/memory-service/` 与 `services/knowledge-service/` 尚未进入实施，继续遵守“进入实施前不建空壳目录”的纪律。
 
 按本规划确定 `agent-ctxrun` Monorepo 根目录结构并分阶段落地各服务，严禁提前创建尚未进入实施的周边服务空壳目录或占位服务，避免未来搬迁改路径，也避免被空服务拖慢节奏：
 
@@ -186,7 +186,7 @@ sequenceDiagram
 | --- | --- | --- |
 | **第一阶段：打透 Runtime 主路径** | 仅实际开发 `services/agent-worker/`（按 [A 阶段分步搭建清单](../../services/agent-worker/docs/superpowers/plans/2026-12-08-phase-a-steps.md) 从 `A0 → A4`，并推进 `B` 的基本受理/查询/下载/恢复契约） | 用 `curl` 和测试脚手架验证 Worker 的服务契约。**此时不建 `apps/` 与三个周边能力服务的空壳。** 出口：提交、控制、查询、产物下载与基础中断恢复链路稳定。 |
 | **第二阶段：分步挂接薄接入层** | 无需搬迁 `services/agent-worker/`；按需新建最薄的 `contracts/`、`apps/gateway/` 与 `apps/web/` | **无需等 Worker 的 C1/D 全部做完即可挂接。** 出口：真实调用方走完「浏览器提交 → `gateway` 鉴权转发 → `agent-worker` 独立交付 → 浏览器下载成品」；同时 Worker 内核测试依然零外部依赖通过。 |
-| **第三阶段：按需接入周边能力服务** | 按需求独立逐项新建并接入：`services/skill-hub/`、`services/knowledge-service/`、`services/memory-service/`（可与 Worker C1/C2/D 并行按需推进） | 每接入一个周边服务，更新对应 `contracts/` 并跑通联调、授权声明验证与故障降级测试；同时回归校验：**去掉该服务或关闭相关授权时，`agent-worker` 的无扩展基线测试依然全部通过。** |
+| **第三阶段：按需接入周边能力服务** | 按需求独立逐项新建并接入：`services/capability-hub/`、`services/knowledge-service/`、`services/memory-service/`（可与 Worker C1/C2/D 并行按需推进） | 每接入一个周边服务，更新对应 `contracts/` 并跑通联调、授权声明验证与故障降级测试；同时回归校验：**去掉该服务或关闭相关授权时，`agent-worker` 的无扩展基线测试依然全部通过。** |
 
 ### 实现红线自检清单（提交代码前逐条核对）
 - [ ] `agent-worker` 代码是否直接建在 `services/agent-worker/` 下，且没有提前建出 `apps/` 或其他 `services/*` 的空壳目录？

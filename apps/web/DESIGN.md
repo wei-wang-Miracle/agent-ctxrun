@@ -299,7 +299,8 @@ spacing:
 - 底色 `#171a20`，内部 `trace-card` 采用 `#1f232b` + `10px` 圆角 + `dark-card` 顶部玻璃高光线，信息密度高而视觉通透。
 - 预算进度条采用微发光橙/蓝梯度填充，状态徽章使用清晰的粉彩/语义指示点。
 
-### 5.5 卡片与列表（Skill Hub / Tool Hub）
+### 5.5 卡片与列表（Skill Hub / Tool Hub，承载于 Capability Hub 体系）
+- Skill Hub 与 Tool Hub 前端视图统一对接底层 `Capability Hub` 服务（`services/capability-hub`），保持独立工作区导航与视觉规范一致。
 - Skill 卡片采用纯白非扁平抬升卡片（`12px` 圆角，`22px` 内边距），悬停轻盈上浮 `2px` 并点亮顶部边框高光；底部元数据条用 `1px` 细线分隔。
 - Tool Hub 列表项与详情卡片升级为白底微立体面板，HTTP Method 徽章按读写语义映射 Cursor 粉彩（`GET` 薄荷、`POST/PUT/PATCH` 薰衣草、`DELETE` 玫瑰红），写确认横幅（`.confirm-banner`）采用暖金微浮雕警示卡片。
 

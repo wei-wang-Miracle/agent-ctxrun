@@ -23,15 +23,17 @@ def _login(client: TestClient, user_id: str = "alice") -> None:
 
 
 def test_gateway_proxies_tools_crud_with_cookie_user_and_strips_forged_header(tmp_path, monkeypatch) -> None:
-    """Cookie 验签后转发 /api/tools* 至 Skill Hub，并剥离客户端伪造的 X-User-Id。"""
+    """Cookie 验签后转发 /api/tools* 至 Capability Hub，并剥离客户端伪造的 X-User-Id。"""
     seen: list[tuple[str, str, str | None]] = []
 
     def handler(req: httpx.Request) -> httpx.Response:
         seen.append((req.method, req.url.path, req.headers.get("x-user-id")))
         return httpx.Response(200, json={"items": []})
 
-    monkeypatch.setenv("SKILL_HUB_URL", "http://skill-hub.local")
-    monkeypatch.setenv("SKILL_HUB_TOKEN", "hub-svc-token")
+    monkeypatch.delenv("SKILL_HUB_URL", raising=False)
+    monkeypatch.delenv("SKILL_HUB_TOKEN", raising=False)
+    monkeypatch.setenv("CAPABILITY_HUB_URL", "http://capability-hub.local")
+    monkeypatch.setenv("CAPABILITY_HUB_TOKEN", "hub-svc-token")
     orig_client = httpx.AsyncClient
 
     def mock_client(*args, **kwargs):
@@ -54,7 +56,7 @@ def test_gateway_proxies_tools_crud_with_cookie_user_and_strips_forged_header(tm
 
 
 def test_gateway_forwards_test_run_to_worker_and_supports_mock_mode(tmp_path) -> None:
-    """POST /api/tools/{id}/test-run 走 Worker 适配器而非直接回落到 Skill Hub。"""
+    """POST /api/tools/{id}/test-run 走 Worker 适配器而非直接回落到 Capability Hub。"""
     with TestClient(create_app(_settings(tmp_path))) as client:
         _login(client, "alice")
         resp = client.post("/api/tools/tool_demo1/test-run", json={"arguments": {"id": "42"}})

@@ -240,8 +240,10 @@ def test_skill_and_group_proxy_forwards_query_headers_and_identity(tmp_path, mon
         return real_client(transport=httpx.MockTransport(handler), **kwargs)
 
     monkeypatch.setenv("ALL_PROXY", "socks5://127.0.0.1:1")
-    monkeypatch.setenv("SKILL_HUB_URL", "http://skill-hub.local:8012")
-    monkeypatch.setenv("SKILL_HUB_TOKEN", "hub-secret")
+    monkeypatch.delenv("SKILL_HUB_URL", raising=False)
+    monkeypatch.delenv("SKILL_HUB_TOKEN", raising=False)
+    monkeypatch.setenv("CAPABILITY_HUB_URL", "http://capability-hub.local:8012")
+    monkeypatch.setenv("CAPABILITY_HUB_TOKEN", "hub-secret")
     monkeypatch.setattr(skills.httpx, "AsyncClient", mock_client)
 
     with TestClient(create_app(settings(tmp_path))) as client:
@@ -259,12 +261,43 @@ def test_skill_and_group_proxy_forwards_query_headers_and_identity(tmp_path, mon
         assert captured["x_user_id"] == "alice"
         assert captured["authorization"] == "Bearer hub-secret"
         assert captured["checksum"] == "deadbeef"
-        assert captured["url"] == "http://skill-hub.local:8012/skills/s1/versions/1.0.0/download?source=web"
+        assert captured["url"] == "http://capability-hub.local:8012/skills/s1/versions/1.0.0/download?source=web"
 
         grp = client.get("/api/groups/my?keyword=ai")
         assert grp.status_code == 200
         assert grp.json() == [{"group_id": "g1", "name": "核心组"}]
-        assert captured["url"] == "http://skill-hub.local:8012/groups/my?keyword=ai"
+        assert captured["url"] == "http://capability-hub.local:8012/groups/my?keyword=ai"
+
+
+def test_capability_hub_proxy_falls_back_to_legacy_skill_hub_env(tmp_path, monkeypatch):
+    """未配置 CAPABILITY_HUB_* 时，代理仍兼容回退读取旧 SKILL_HUB_URL / SKILL_HUB_TOKEN。"""
+    import httpx
+    from api import skills
+
+    captured = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["url"] = str(request.url)
+        captured["authorization"] = request.headers.get("authorization")
+        return httpx.Response(200, json=[])
+
+    real_client = httpx.AsyncClient
+
+    def mock_client(**kwargs):
+        return real_client(transport=httpx.MockTransport(handler), **kwargs)
+
+    monkeypatch.delenv("CAPABILITY_HUB_URL", raising=False)
+    monkeypatch.delenv("CAPABILITY_HUB_TOKEN", raising=False)
+    monkeypatch.setenv("SKILL_HUB_URL", "http://legacy-skill-hub.local:8012")
+    monkeypatch.setenv("SKILL_HUB_TOKEN", "legacy-secret")
+    monkeypatch.setattr(skills.httpx, "AsyncClient", mock_client)
+
+    with TestClient(create_app(settings(tmp_path))) as client:
+        login(client, "alice")
+        resp = client.get("/api/groups/my")
+        assert resp.status_code == 200
+        assert captured["url"] == "http://legacy-skill-hub.local:8012/groups/my"
+        assert captured["authorization"] == "Bearer legacy-secret"
 
 
 def test_session_message_accepts_phase_c_params_and_syncs_paused_to_ended(tmp_path):
