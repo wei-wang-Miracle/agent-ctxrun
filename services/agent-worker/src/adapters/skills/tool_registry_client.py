@@ -41,6 +41,7 @@ class HttpToolRegistryClient:
             base_url=self._base_url,
             timeout=self._timeout_seconds,
             transport=self._transport,
+            trust_env=False,
         )
 
     @staticmethod

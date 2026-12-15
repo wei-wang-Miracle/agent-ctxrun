@@ -12,7 +12,7 @@ import {
 } from "./tool-hub/api";
 
 export function ToolHub({ currentUser }: { currentUser: string }) {
-  const [scope, setScope] = useState<"usable" | "mine" | "public">("usable");
+  const [scope, setScope] = useState<"usable" | "mine" | "all">("usable");
   const [items, setItems] = useState<ToolRecord[]>([]);
   const [selectedId, setSelectedId] = useState("");
   const [loading, setLoading] = useState(false);
@@ -163,14 +163,14 @@ export function ToolHub({ currentUser }: { currentUser: string }) {
     <div className="tool-hub-shell">
       <div className="tool-hub-toolbar">
         <div className="tool-hub-tabs">
-          {(["usable", "mine", "public"] as const).map((tab) => (
+          {(["usable", "mine", "all"] as const).map((tab) => (
             <button
               key={tab}
               type="button"
               className={`tool-hub-tab ${scope === tab ? "active" : ""}`}
               onClick={() => setScope(tab)}
             >
-              {tab === "usable" ? "可用" : tab === "mine" ? "我创建的" : "公开目录"}
+              {tab === "usable" ? "可用" : tab === "mine" ? "我创建的" : "全部"}
             </button>
           ))}
         </div>

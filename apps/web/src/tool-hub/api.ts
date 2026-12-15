@@ -84,7 +84,7 @@ export function buildDefaultSchemaAndBindings(urlTemplate: string): {
 }
 
 export async function listTools(
-  scope: "usable" | "mine" | "public" = "usable",
+  scope: "usable" | "mine" | "all" = "usable",
 ): Promise<ToolRecord[]> {
   const data = await api<{ items: ToolRecord[] }>(`/tools?scope=${scope}`);
   return data.items || [];

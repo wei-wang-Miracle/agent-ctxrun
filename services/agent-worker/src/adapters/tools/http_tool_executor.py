@@ -169,7 +169,7 @@ class HttpRegisteredToolExecutor:
             )
             req_headers["Host"] = host_header
             if sni_bytes is not None:
-                request_extensions["sni_hostname"] = sni_bytes
+                request_extensions["sni_hostname"] = sni_bytes.decode("ascii")
 
         # 写操作非幂等严禁重试；仅只读或显式幂等允许瞬时故障重试
         can_retry = spec.side_effect == "read" or spec.idempotent
@@ -181,6 +181,7 @@ class HttpRegisteredToolExecutor:
                     follow_redirects=False,
                     timeout=spec.timeout_seconds,
                     transport=self._transport,
+                    trust_env=False,
                 ) as client:
                     req = client.build_request(
                         method=rendered.method,
