@@ -12,11 +12,13 @@ from datetime import datetime, timezone
 from typing import Any
 
 from capability_hub.application.ports import SkillHubRepositoryPort
-from capability_hub.core.domain import SkillDomainError
+from capability_hub.core.categories import normalize_category_id
+from capability_hub.core.domain import DEFAULT_CATEGORY_ID, SkillDomainError
 from capability_hub.core.rules import validate_user_id
 from capability_hub.core.tool_rules import (
     VALID_SIDE_EFFECTS,
     VALID_TOOL_STATUSES,
+    VALID_TOOL_VISIBILITIES,
     ValidatedToolSpec,
     merge_auth_kv,
     validate_tool_definition,
@@ -29,6 +31,8 @@ _NON_NULL_PATCH_FIELDS = frozenset(
         "name",
         "display_name",
         "description",
+        "category_id",
+        "tags",
         "visibility",
         "status",
         "http_method",
@@ -95,6 +99,9 @@ class ToolService:
         *,
         viewer_user_id: str,
         scope: str = "all",
+        category_id: str | None = None,
+        tag: str | None = None,
+        visibility: str | None = None,
         status: str | None = None,
         side_effect: str | None = None,
         group_id: str | None = None,
@@ -102,9 +109,20 @@ class ToolService:
         page: int = 1,
         page_size: int = 20,
     ) -> dict[str, Any]:
-        """按范围、状态、读写属性与关键词分页检索当前用户可见 Tool（强制脱敏）。"""
+        """按范围、分类、标签、可见性、状态、读写属性与关键词分页检索当前用户可见 Tool（强制脱敏）。"""
         if scope not in _VALID_TOOL_SCOPES:
             raise SkillDomainError(422, f"不支持的 Tool 查询范围：{scope}", error_code="INVALID_SCOPE")
+
+        clean_category_id = (
+            normalize_category_id(category_id)
+            if (category_id and category_id.strip() and category_id.strip().lower() != "all")
+            else None
+        )
+        clean_tag = tag.strip().lower() if (tag and tag.strip()) else None
+
+        clean_visibility = visibility.strip() if (visibility and visibility.strip()) else None
+        if clean_visibility is not None and clean_visibility not in VALID_TOOL_VISIBILITIES:
+            raise SkillDomainError(422, f"不支持的可见性过滤：{clean_visibility}", error_code="INVALID_VISIBILITY")
 
         clean_status = status.strip() if status and status.strip() else None
         if clean_status is not None and clean_status not in VALID_TOOL_STATUSES:
@@ -127,6 +145,9 @@ class ToolService:
         return self._repo.list_tools(
             viewer_user_id=viewer_user_id,
             scope=scope,
+            category_id=clean_category_id,
+            tag=clean_tag,
+            visibility=clean_visibility,
             status=clean_status,
             side_effect=clean_side_effect,
             group_id=clean_group_id,
@@ -134,6 +155,10 @@ class ToolService:
             page=safe_page,
             page_size=safe_page_size,
         )
+
+    def list_categories(self, *, viewer_user_id: str) -> list[dict[str, Any]]:
+        """返回当前用户可见 Tool 的动态分类聚合目录（严格隔离他人私有工具分类）。"""
+        return self._repo.list_tool_categories_with_counts(viewer_user_id=viewer_user_id)
 
     def get_tool(self, *, tool_id: str, viewer_user_id: str) -> dict[str, Any]:
         """获取单个 Tool 脱敏详情；不存在或他人私有工具返回 404。"""
@@ -162,6 +187,18 @@ class ToolService:
             for field in _COPYABLE_SPEC_FIELDS:
                 if field in patch:
                     merged[field] = patch[field]
+
+            # 分类与标签在持久化表中对应 category_id / tags_json，PATCH 时按显式传入覆写、未传保留原值
+            merged["category_id"] = (
+                patch["category_id"]
+                if "category_id" in patch
+                else (existing.get("category_id") or DEFAULT_CATEGORY_ID)
+            )
+            merged["tags"] = (
+                patch["tags"]
+                if "tags" in patch
+                else list(existing.get("tags_json") or [])
+            )
 
             # 关键安全边界：仅当客户端显式传入变更字典或删除键列表时才重算对应鉴权 KV，否则原样保留库中凭据
             if "auth_headers_json" in patch or "remove_auth_header_keys" in patch:

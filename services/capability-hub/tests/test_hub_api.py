@@ -106,6 +106,35 @@ def test_full_market_detail_preview_interactions_and_version_lifecycle():
         assert next(c for c in cats if c["category_id"] == "software-development")["count"] == 1
         assert next(c for c in cats if c["category_id"] == "automation-ops")["count"] == 1
 
+        # 自定义分类发布、隔离与筛选验证
+        raw_gamma = _build_skill_zip("gamma-skill", "自定义分类技能")
+        gamma_pub = client.post(
+            "/skills",
+            headers=_headers("alice"),
+            data={"version": "1.0.0", "category_id": "知识工程", "tags": "domain-kb", "visibility": "public"},
+            files={"file": ("gamma.zip", raw_gamma, "application/zip")},
+        )
+        assert gamma_pub.status_code == 201
+        assert gamma_pub.json()["category_id"] == "知识工程"
+        assert gamma_pub.json()["category_name"] == "知识工程"
+
+        raw_priv = _build_skill_zip("priv-skill", "私有分类技能")
+        priv_pub = client.post(
+            "/skills",
+            headers=_headers("alice"),
+            data={"version": "1.0.0", "category_id": "私有秘境", "visibility": "private"},
+            files={"file": ("priv.zip", raw_priv, "application/zip")},
+        )
+        assert priv_pub.status_code == 201
+
+        bob_cats = client.get("/skills/categories", headers=_headers("bob")).json()
+        assert any(c["category_id"] == "知识工程" and c["count"] == 1 for c in bob_cats)
+        assert all(c["category_id"] != "私有秘境" for c in bob_cats)
+
+        filtered_gamma = client.get("/skills", params={"category_id": "知识工程"}, headers=_headers("bob")).json()
+        assert filtered_gamma["total"] == 1
+        assert filtered_gamma["items"][0]["name"] == "gamma-skill"
+
         tags = client.get("/skills/tags", headers=_headers("bob")).json()
         assert any(item["tag"] == "python" for item in tags)
 

@@ -2,7 +2,7 @@
 
 本文档定义 `apps/gateway` / `services/agent-worker` 与宿主服务 `services/capability-hub`（Capability Hub 独立服务，统一承载 Skill 市场、HTTP API Tool 注册中心与群组授权）之间的 HTTP 接口、数据脱敏、授权与错误语义契约。
 
-- 宿主服务为 `services/capability-hub`（默认 `http://127.0.0.1:8012`，零新增进程/端口，契约文件保留 `contracts/api/tool-hub.md` 命名不变），**数据库表与 MinIO 桶复用策略不变**：复用 PostgreSQL `ctxrun` 数据库（表名统一使用 `tool_*` 职能前缀：`tool_assets`、`tool_user_grants`、`tool_group_grants`，Schema 版本 `SKILL_SCHEMA_VERSION = 2`）。
+- 宿主服务为 `services/capability-hub`（默认 `http://127.0.0.1:8012`，零新增进程/端口，契约文件保留 `contracts/api/tool-hub.md` 命名不变），**数据库表与 MinIO 桶复用策略不变**：复用 PostgreSQL `ctxrun` 数据库（表名统一使用 `tool_*` 职能前缀：`tool_assets`、`tool_user_grants`、`tool_group_grants`，Schema 版本 `SKILL_SCHEMA_VERSION = 3`，v2→v3 增量迁移为 `tool_assets` 补齐 `category_id` 与 `tags_json` 列）。
 - 复用现有 `skill_groups` 与 `skill_group_members` 群组协作表，所有关联删除在短事务内按从属顺序显式执行，严禁使用 `ON DELETE CASCADE`。
 - **环境变量向后兼容**：服务与调用方优先读取 `CAPABILITY_HUB_*`（如 `CAPABILITY_HUB_TOKEN`），未设置时自动兼容回退旧 `SKILL_HUB_*`（如 `SKILL_HUB_TOKEN`）。
 - 采用二分类生命周期（`active` / `disabled`），不维护历史版本表；远端 HTTP API 变更通过实时编辑与停用生效。
@@ -41,7 +41,8 @@
 
 | 方法与路径 | 权限与核心语义 | 关键状态码 |
 | --- | --- | --- |
-| `GET /tools` | 检索可见 Tool 列表（支持筛选、分页，强制脱敏返回） | `200` / `401` / `422` |
+| `GET /tools` | 检索可见 Tool 列表（支持范围、分类、标签、状态等筛选与分页，强制脱敏返回） | `200` / `401` / `422` |
+| `GET /tools/categories` | 返回当前用户可见 Tool 的动态分类列表与计数（含自定义分类，严格隔离他人私有分类） | `200` / `401` |
 | `POST /tools` | 注册新 HTTP API Tool（校验参数、URL 模板与保留名，强制脱敏返回） | `201` / `401` / `409` / `422` |
 | `GET /tools/{tool_id}` | 获取单个 Tool 详情（强制脱敏返回，含当前用户可调用标记） | `200` / `401` / `404` |
 | `PATCH /tools/{tool_id}` | 仅作者修改定义、启停 `status` 或更新鉴权 KV（未传键保留原值） | `200` / `401` / `403` / `404` / `409` / `422` |
@@ -52,12 +53,19 @@
 
 - **Query 参数**：
   - `scope`: `all` | `mine` | `group` | `usable`（默认 `all`；`usable` 仅返回当前用户有调用权的 Tool）
+  - `category_id`: 可选分类过滤（匹配当前 `category_id`；传 `all` 或空表示不过滤）
+  - `tag`: 可选单个标签精确过滤（忽略大小写）
+  - `visibility`: 可选 `public` | `protected` | `private`
   - `status`: 可选 `active` | `disabled`
   - `side_effect`: 可选 `read` | `write`
   - `group_id`: 当 `scope=group` 时指定群组标识
-  - `search_keyword`: 可选关键词（匹配 `name`、`display_name`、`description`）
+  - `search_keyword`: 可选关键词（匹配 `name`、`display_name`、`description`、`url_template`）
   - `page`: 页码（默认 `1`，`>= 1`）；`page_size`: 每页条数（默认 `20`，`1 ~ 100`）
 - **响应体（`200`）**：`{"items": [<MaskedToolSummary>, ...], "total": int, "page": int, "page_size": int}`。
+
+### 3.1.1 `GET /tools/categories`（动态分类目录与可见计数）
+
+- 聚合当前用户可见 Tool 的 `category_id`，返回 `[{"category_id": str, "category_name": str, "count": int}, ...]`，按 `count` 降序、名称升序排列；他人 `private` 工具独占的分类绝不出现在结果中。
 
 ### 3.2 `POST /tools`（注册 HTTP API Tool）
 
@@ -65,6 +73,8 @@
   - `name` (`str`, 必填): 规范化工具标识 slug，匹配 `^[a-z][a-z0-9_-]{1,63}$`，与 `owner_user_id` 联合唯一；**禁止与内置工具重名**：`ls`、`glob`、`grep`、`read`、`write`、`str_replace`、`bash`、`publish_artifacts`、`web_search`、`web_read`、`file_download`、`api_request`。
   - `display_name` (`str`, 必填, `1..128`)
   - `description` (`str`, 必填, `1..2048`): 供模型理解的工具说明。
+  - `category_id` (`str`, 可选, 默认 `"general"`): 分类标识，支持预设分类或创建者自定义分类（清洗后 `1..32` 字符，保留字 `"all"` 禁止作为分类）。
+  - `tags` (`list[str]`, 可选, 默认 `[]`): 细粒度标签列表（如所属业务系统/模块，最多 8 个，单标签 `1..32` 字符）。
   - `visibility` (`"public" | "protected" | "private"`, 默认 `"private"`)
   - `status` (`"active" | "disabled"`, 默认 `"active"`)
   - `http_method` (`"GET" | "POST" | "PUT" | "PATCH" | "DELETE"`, 必填)
@@ -94,6 +104,9 @@
     "name": "query_order",
     "display_name": "查询订单详情",
     "description": "根据订单号查询当前状态",
+    "category_id": "订单中心",
+    "category_name": "订单中心",
+    "tags": ["erp", "order"],
     "visibility": "protected",
     "status": "active",
     "http_method": "GET",

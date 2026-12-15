@@ -1,6 +1,10 @@
 /** Skill 详情页：文档渲染、包内文件树预览、版本治理、可见性与群组/个人授权。 */
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 import { api } from "../api/client";
+import {
+  CategoryCombobox,
+  PRESET_CAPABILITY_CATEGORIES,
+} from "../components/CategoryCombobox";
 import { MarkdownView } from "./MarkdownView";
 import { VersionFileTree } from "./VersionFileTree";
 import {
@@ -551,21 +555,21 @@ export function SkillDetailView({
                 </label>
 
                 <label>
-                  <span>分类调整</span>
-                  <select
-                    aria-label="修改分类"
+                  <span>分类调整（可选或输入自定义分类）</span>
+                  <CategoryCombobox
+                    commitOnBlur={false}
                     disabled={busy}
                     value={detail.category_id}
-                    onChange={(e) =>
-                      void updateMetadata({ category_id: e.target.value }, "分类已更新")
-                    }
-                  >
-                    {categories.map((cat) => (
-                      <option key={cat.category_id} value={cat.category_id}>
-                        {cat.category_name}
-                      </option>
-                    ))}
-                  </select>
+                    categories={categories}
+                    presets={PRESET_CAPABILITY_CATEGORIES}
+                    ariaLabel="修改分类"
+                    placeholder="选择或输入新分类后回车"
+                    onChange={(nextCat) => {
+                      if (nextCat && nextCat !== detail.category_id) {
+                        void updateMetadata({ category_id: nextCat }, "分类已更新");
+                      }
+                    }}
+                  />
                 </label>
               </div>
 

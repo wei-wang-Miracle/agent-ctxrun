@@ -20,11 +20,22 @@ from capability_hub.core import (
 
 
 def test_categories_and_tags_normalization():
-    """验证分类受控映射与标签中英文逗号解析去重规则。"""
+    """验证预设分类兼容、自定义分类保留/清洗与标签中英文逗号解析去重规则。"""
     assert normalize_category_id(" software-development ") == "software-development"
-    assert normalize_category_id("unknown-type") == DEFAULT_CATEGORY_ID
+    assert normalize_category_id("软件开发") == "software-development"
+    assert normalize_category_id("") == DEFAULT_CATEGORY_ID
+    assert normalize_category_id(None) == DEFAULT_CATEGORY_ID
+    assert normalize_category_id(" 知识   检索 ") == "知识 检索"
     assert category_label("data-analysis") == "数据分析"
+    assert category_label("知识检索") == "知识检索"
     assert category_label(None) == "通用能力"
+
+    with pytest.raises(SkillDomainError):
+        normalize_category_id("all")
+    with pytest.raises(SkillDomainError):
+        normalize_category_id("line1\nline2")
+    with pytest.raises(SkillDomainError):
+        normalize_category_id("x" * 33)
 
     assert normalize_tags("python, Python，数据分析 , ") == ["python", "数据分析"]
     assert normalize_tags(["a", "b", "A"], max_count=2) == ["a", "b"]
