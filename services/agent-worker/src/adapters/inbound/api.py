@@ -5,17 +5,23 @@
 """
 
 from __future__ import annotations
+import asyncio
 from contextlib import asynccontextmanager
+import json
 from typing import Any, AsyncIterator, Literal
 from uuid import uuid4
 
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Query
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from adapters.runtime.event_bus import InProcessExecutionEventBus
 from application.control import ExecutionControl
+from application.ports.execution_events import ExecutionEventBusPort, ExecutionStreamFrame
 from application.ports.execution_repository import ControlAction, ControlCommand, ControlReceipt
 from application.ports.tool_registry import ToolUnavailableError
 from application.ports.trigger import ExecutionTriggerPort
+from core.events import ExecutionEventInput
 from core.execution import ExecutionTerminalError, RequestConflictError
 
 
@@ -115,6 +121,15 @@ class ExecutionResponse(BaseModel):
     completion_scope: str = "goal_delivery"
     superseded_by_execution_id: str | None = None
     pending_confirmation: dict[str, Any] | None = None
+    current_report: dict[str, Any] | None = None
+
+
+class ExecutionEventsResponse(BaseModel):
+    """单次执行的持久化阶段汇报与轨迹事件分页响应。"""
+
+    execution_id: str
+    events: list[dict[str, Any]] = Field(default_factory=list)
+    last_seq: int = 0
 
 
 class ToolTestRunBody(BaseModel):
@@ -125,8 +140,13 @@ class ToolTestRunBody(BaseModel):
     arguments: dict[str, Any] = Field(default_factory=dict)
 
 
-def create_app(control: ExecutionControl, *, trigger: ExecutionTriggerPort) -> FastAPI:
-    """创建可注入控制用例的 FastAPI 应用，供生产组装和 HTTP 场景测试复用。"""
+def create_app(
+    control: ExecutionControl,
+    *,
+    trigger: ExecutionTriggerPort,
+    event_bus: ExecutionEventBusPort | None = None,
+) -> FastAPI:
+    """创建可注入控制用例与实时事件总线的 FastAPI 应用，供生产组装和 HTTP 场景测试复用。"""
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
@@ -156,6 +176,11 @@ def create_app(control: ExecutionControl, *, trigger: ExecutionTriggerPort) -> F
     app = FastAPI(title="Agent Worker", version="1", lifespan=lifespan)
     app.state.control = control
     app.state.trigger = trigger
+    app.state.event_bus = event_bus or InProcessExecutionEventBus()
+
+    def _resolve_repository():
+        """优先从 app.state 获取仓储，测试直接调 create_app 时回退读取 control.repository。"""
+        return getattr(app.state, "repository", None) or getattr(control, "repository", None)
 
     def _require_user_id(raw_user_id: str) -> str:
         """
@@ -218,6 +243,11 @@ def create_app(control: ExecutionControl, *, trigger: ExecutionTriggerPort) -> F
         describe_files = getattr(app.state, "describe_files", None)
         if describe_files is not None:
             artifacts, verification = await describe_files(execution)
+        current_report = None
+        repo = _resolve_repository()
+        get_report = getattr(repo, "get_latest_user_report", None)
+        if get_report is not None:
+            current_report = await get_report(execution.execution_id)
         return ExecutionResponse(
             artifacts=artifacts, verification=verification,
             execution_id=execution.execution_id,
@@ -236,6 +266,160 @@ def create_app(control: ExecutionControl, *, trigger: ExecutionTriggerPort) -> F
             completion_scope=execution.completion_scope,
             superseded_by_execution_id=execution.superseded_by_execution_id,
             pending_confirmation=execution.pending_confirmation,
+            current_report=current_report,
+        )
+
+    @app.get("/v1/executions/{execution_id}/events", response_model=ExecutionEventsResponse)
+    async def list_execution_events(
+        execution_id: str,
+        after_seq: int = Query(default=0, ge=0),
+        limit: int = Query(default=500, ge=1, le=1000),
+        x_user_id: str = Header(alias="X-User-ID", min_length=1),
+    ) -> ExecutionEventsResponse:
+        """按归属校验后返回 `after_seq` 之后的持久化阶段汇报与轨迹事件。"""
+        user_id = _require_user_id(x_user_id)
+        execution = await control.get(user_id=user_id, execution_id=execution_id)
+        if execution is None:
+            raise HTTPException(status_code=404, detail="执行不存在")
+        repo = _resolve_repository()
+        list_fn = getattr(repo, "list_events", None)
+        if list_fn is None:
+            return ExecutionEventsResponse(execution_id=execution_id, events=[], last_seq=after_seq)
+        events = await list_fn(execution_id, after_seq=after_seq, limit=limit)
+        serialized = [item.to_dict() for item in events]
+        last_seq = serialized[-1]["seq"] if serialized else after_seq
+        return ExecutionEventsResponse(execution_id=execution_id, events=serialized, last_seq=last_seq)
+
+    @app.get("/v1/executions/{execution_id}/stream")
+    async def stream_execution_events(
+        execution_id: str,
+        after_seq: int = Query(default=0, ge=0),
+        x_user_id: str = Header(alias="X-User-ID", min_length=1),
+        last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
+    ) -> StreamingResponse:
+        """
+        功能：SSE 实时执行事件流端点（支持 `after_seq` 与 `Last-Event-ID` 断点续传）。
+        作用：作为与 `exec_events` 账本一致的低延迟通知通道，不替代 REST 作为状态权威来源。
+        """
+        user_id = _require_user_id(x_user_id)
+        execution = await control.get(user_id=user_id, execution_id=execution_id)
+        if execution is None:
+            raise HTTPException(status_code=404, detail="执行不存在")
+
+        cursor = after_seq
+        if last_event_id and last_event_id.strip().isdigit():
+            cursor = max(cursor, int(last_event_id.strip()))
+
+        repo = _resolve_repository()
+        list_fn = getattr(repo, "list_events", None)
+        get_report_fn = getattr(repo, "get_latest_user_report", None)
+        bus: ExecutionEventBusPort = app.state.event_bus
+
+        def _format_sse(frame: ExecutionStreamFrame) -> str:
+            lines: list[str] = []
+            if frame.event_id is not None:
+                lines.append(f"id: {frame.event_id}")
+            lines.append(f"event: {frame.event}")
+            lines.append(f"data: {json.dumps(frame.data, ensure_ascii=False)}")
+            return "\n".join(lines) + "\n\n"
+
+        async def _generator() -> AsyncIterator[str]:
+            seen_seq = cursor
+            # 先挂订阅再补查数据库，确保订阅与回放交界处不漏发事件，再按 seq 去重。
+            async with bus.subscribe(execution_id) as queue:
+                if list_fn is not None:
+                    backlog = await list_fn(execution_id, after_seq=seen_seq, limit=1000)
+                    for item in backlog:
+                        if item.seq <= seen_seq:
+                            continue
+                        seen_seq = item.seq
+                        yield _format_sse(
+                            ExecutionStreamFrame(
+                                event="trace_event",
+                                data=item.to_dict(),
+                                event_id=item.seq,
+                            )
+                        )
+                latest = await control.get(user_id=user_id, execution_id=execution_id)
+                if latest is None:
+                    return
+                latest_report = await get_report_fn(execution_id) if get_report_fn is not None else None
+                yield _format_sse(
+                    ExecutionStreamFrame(
+                        event="execution_state",
+                        data={
+                            "execution_id": latest.execution_id,
+                            "state": latest.state.value,
+                            "outcome": latest.outcome.value if latest.outcome else None,
+                            "used_model_steps": latest.used_model_steps,
+                            "max_model_steps": latest.max_model_steps,
+                            "current_report": latest_report,
+                            "pause_reason": latest.pause_reason,
+                            "failure_reason": latest.failure_reason,
+                        },
+                    )
+                )
+                if latest.state.value == "ended":
+                    return
+
+                while True:
+                    try:
+                        frame = await asyncio.wait_for(queue.get(), timeout=15.0)
+                    except asyncio.TimeoutError:
+                        # 定时保活并复查权威账本状态，防止多进程切换或终态信号错过导致长连接挂死。
+                        current = await control.get(user_id=user_id, execution_id=execution_id)
+                        if current is None:
+                            return
+                        if list_fn is not None:
+                            missed = await list_fn(execution_id, after_seq=seen_seq, limit=200)
+                            for item in missed:
+                                if item.seq <= seen_seq:
+                                    continue
+                                seen_seq = item.seq
+                                yield _format_sse(
+                                    ExecutionStreamFrame(
+                                        event="trace_event",
+                                        data=item.to_dict(),
+                                        event_id=item.seq,
+                                    )
+                                )
+                        if current.state.value == "ended":
+                            latest_report = await get_report_fn(execution_id) if get_report_fn is not None else None
+                            yield _format_sse(
+                                ExecutionStreamFrame(
+                                    event="execution_state",
+                                    data={
+                                        "execution_id": current.execution_id,
+                                        "state": current.state.value,
+                                        "outcome": current.outcome.value if current.outcome else None,
+                                        "used_model_steps": current.used_model_steps,
+                                        "max_model_steps": current.max_model_steps,
+                                        "current_report": latest_report,
+                                        "pause_reason": current.pause_reason,
+                                        "failure_reason": current.failure_reason,
+                                    },
+                                )
+                            )
+                            return
+                        yield ": keepalive\n\n"
+                        continue
+
+                    if frame.event == "trace_event" and frame.event_id is not None:
+                        if frame.event_id <= seen_seq:
+                            continue
+                        seen_seq = frame.event_id
+                    yield _format_sse(frame)
+                    if frame.event == "execution_state" and frame.data.get("state") == "ended":
+                        return
+
+        return StreamingResponse(
+            _generator(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
         )
 
     @app.post("/v1/executions/{execution_id}/controls", status_code=202)
@@ -272,6 +456,75 @@ def create_app(control: ExecutionControl, *, trigger: ExecutionTriggerPort) -> F
             raise HTTPException(409, str(error)) from None
         if receipt is None:
             raise HTTPException(404, "执行不存在")
+        repo = _resolve_repository()
+        append_fn = getattr(repo, "append_event", None)
+        if append_fn is not None and not getattr(receipt, "replayed", False):
+            is_confirm = bool(body.confirm_operation_id and body.confirm_decision)
+            action_labels = {
+                "pause": "已收到暂停指令",
+                "resume": "已恢复执行",
+                "cancel": "已收到取消指令",
+                "correct": "已收到纠偏指令",
+                "supplement": "已收到补充要求",
+            }
+            if is_confirm:
+                title = "你已批准写操作，继续执行" if body.confirm_decision == "approve" else "你已拒绝写操作"
+                event_type = "confirmation_resolved"
+                phase = "working" if body.confirm_decision == "approve" else "paused"
+            else:
+                title = action_labels.get(body.action.value, f"收到控制指令：{body.action.value}")
+                event_type = "control_applied"
+                phase = "paused" if body.action == ControlAction.PAUSE else ("failed" if body.action == ControlAction.CANCEL else "working")
+            saved = await append_fn(
+                ExecutionEventInput(
+                    execution_id=execution_id,
+                    step_index=0,
+                    audience="user_report",
+                    event_type=event_type,
+                    phase=phase,
+                    status="paused" if body.action == ControlAction.PAUSE else "info",
+                    title=title,
+                    detail=(body.text or "").strip()[:160] or None,
+                    payload={
+                        "action": body.action.value,
+                        "intent_version": receipt.intent_version,
+                        "confirm_operation_id": body.confirm_operation_id,
+                        "confirm_decision": body.confirm_decision,
+                    },
+                )
+            )
+            app.state.event_bus.publish(
+                execution_id,
+                ExecutionStreamFrame(
+                    event="trace_event",
+                    data=saved.to_dict(),
+                    event_id=saved.seq,
+                ),
+            )
+            latest = await control.get(user_id=user_id, execution_id=execution_id)
+            if latest is not None:
+                app.state.event_bus.publish(
+                    execution_id,
+                    ExecutionStreamFrame(
+                        event="execution_state",
+                        data={
+                            "execution_id": latest.execution_id,
+                            "state": latest.state.value,
+                            "outcome": latest.outcome.value if latest.outcome else None,
+                            "used_model_steps": latest.used_model_steps,
+                            "max_model_steps": latest.max_model_steps,
+                            "current_report": {
+                                "phase": saved.phase,
+                                "title": saved.title,
+                                "detail": saved.detail,
+                                "step_index": saved.step_index,
+                                "started_at": saved.created_at,
+                            },
+                            "pause_reason": latest.pause_reason,
+                            "failure_reason": latest.failure_reason,
+                        },
+                    ),
+                )
         return receipt
 
     @app.get("/v1/executions/{execution_id}/controls/{request_id}")

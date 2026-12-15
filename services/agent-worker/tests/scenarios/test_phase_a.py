@@ -323,12 +323,13 @@ def test_create_schema_builds_current_execution_tables_in_empty_database(tmp_pat
             "exec_executions",
             "exec_artifacts",
             "exec_checkpoints",
+            "exec_events",
             "exec_file_uploads",
             "exec_request_receipts",
             "sys_schema_migrations",
         } <= table_names
         assert not {"executions", "file_jobs", "exec_file_jobs", "exec_file_graph_checkpoints", "request_receipts", "schema_migrations"} & table_names
-        assert connection.scalar(text("SELECT MAX(version) FROM sys_schema_migrations")) == 15
+        assert connection.scalar(text("SELECT MAX(version) FROM sys_schema_migrations")) == 16
     repository.close()
 
 

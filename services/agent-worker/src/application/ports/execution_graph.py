@@ -16,6 +16,7 @@ from application.ports.external_tools import ExternalToolsPort
 from application.ports.skill_registry import LoadedSkillPackage
 from application.verification import FileTaskPlan
 from core.capabilities import ExternalToolPermission
+from core.events import ExecutionEventInput
 
 
 @dataclass(frozen=True)
@@ -63,6 +64,8 @@ class ExecutionGraphPort(Protocol):
         persist_artifacts: bool = True,
         check_interrupt: Callable[[], Awaitable[str | None]] | None = None,
         on_keep_running_snapshot: Callable[[tuple[dict, ...], bytes | None, tuple[dict, ...], bool], Awaitable[None]] | None = None,
+        emit_event: Callable[[ExecutionEventInput], Awaitable[None]] | None = None,
+        emit_stream_delta: Callable[[str, int, str], None] | None = None,
     ) -> ExecutionGraphResult:
         """
         功能：推进统一模型与工具循环（支持纯对话直出、外置工具、Skill 及按需沙箱），返回最终结果对象。

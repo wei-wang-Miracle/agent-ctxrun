@@ -4,7 +4,7 @@ import mimetypes
 from typing import BinaryIO
 
 import httpx
-from ports.worker import Download, WorkerError
+from ports.worker import Download, EventStream, WorkerError
 
 
 class HttpWorkerClient:
@@ -99,7 +99,63 @@ class HttpWorkerClient:
             "completion_scope": result.get("completion_scope", "goal_delivery"),
             "superseded_by_execution_id": result.get("superseded_by_execution_id"),
             "pending_confirmation": result.get("pending_confirmation"),
+            "current_report": result.get("current_report"),
         }
+
+    async def events(
+        self, user_id: str, execution_id: str, *, after_seq: int = 0, limit: int = 500
+    ) -> dict:
+        """查询 Worker 持久化的阶段汇报与执行轨迹事件。"""
+        result = await self.request(
+            "GET",
+            f"/v1/executions/{execution_id}/events",
+            user_id,
+            params={"after_seq": after_seq, "limit": limit},
+        )
+        return {
+            "execution_id": result.get("execution_id", execution_id),
+            "events": result.get("events") or [],
+            "last_seq": int(result.get("last_seq", after_seq)),
+        }
+
+    async def stream(
+        self,
+        user_id: str,
+        execution_id: str,
+        *,
+        after_seq: int = 0,
+        last_event_id: str | None = None,
+    ) -> EventStream:
+        """建立到 Worker SSE 端点的无读超时长连接，逐块透传给浏览器并在断开时释放。"""
+        headers = self.headers(user_id)
+        headers["Accept"] = "text/event-stream"
+        if last_event_id:
+            headers["Last-Event-ID"] = last_event_id
+        request = self.client.build_request(
+            "GET",
+            f"/v1/executions/{execution_id}/stream",
+            params={"after_seq": after_seq},
+            headers=headers,
+            timeout=httpx.Timeout(connect=10.0, read=None, write=10.0, pool=10.0),
+        )
+        try:
+            response = await self.client.send(request, stream=True)
+        except httpx.HTTPError:
+            raise WorkerError(502, "worker_unreachable") from None
+        if response.status_code >= 400:
+            await response.aread()
+            await response.aclose()
+            raise WorkerError(response.status_code, "stream_unavailable")
+
+        async def chunks():
+            try:
+                async for chunk in response.aiter_bytes():
+                    if chunk:
+                        yield chunk
+            finally:
+                await response.aclose()
+
+        return EventStream(chunks())
 
     async def control(self, user_id: str, execution_id: str, body: dict) -> dict:
         return await self.request(

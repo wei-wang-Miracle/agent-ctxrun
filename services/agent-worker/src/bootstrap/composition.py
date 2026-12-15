@@ -13,6 +13,7 @@ from adapters.graph.unified_graph import UnifiedExecutionGraph
 from adapters.inbound.api import create_app
 from adapters.models.factory import create_model_adapter
 from adapters.persistence.execution_repository import SqlAlchemyExecutionRepository
+from adapters.runtime.event_bus import InProcessExecutionEventBus
 from adapters.runtime.in_process_trigger import InProcessExecutionTrigger
 from adapters.tools.http_tool_executor import HttpRegisteredToolExecutor
 from application.agent_execution import AgentExecutionRunner
@@ -145,6 +146,7 @@ def create_application(
             settings.files.max_stage_artifact_bytes if settings.files else None
         ),
     )
+    event_bus = InProcessExecutionEventBus()
     runner = AgentExecutionRunner(
         repository,
         unified_graph,
@@ -160,6 +162,7 @@ def create_application(
         external_tools=resolved_external_tools,
         tool_registry=resolved_tool_registry,
         http_tool_executor=resolved_http_tool_executor,
+        event_bus=event_bus,
     )
 
     async def get_coordination_phase(execution_id: str) -> str | None:
@@ -184,6 +187,7 @@ def create_application(
 
     # 第六步：创建 FastAPI 应用，按需挂载文件路由，并把资源句柄挂到 app.state 供停机 lifespan 统一释放。
     app = create_app(control, trigger=trigger)
+    app.state.event_bus = event_bus
     if settings.database.sqlite_user_id is not None:
         owner = settings.database.sqlite_user_id
 

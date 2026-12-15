@@ -1520,16 +1520,19 @@ button:disabled {
 
 .trace-card dl {
   display: grid;
-  grid-template-columns: 100px minmax(0, 1fr);
-  gap: 8px;
+  grid-template-columns: minmax(118px, 136px) minmax(0, 1fr);
+  gap: 8px 10px;
   margin: 0;
 }
 
 .trace-card dt {
   font-family: var(--mono);
-  font-size: 11px;
+  font-size: 10.5px;
   color: var(--on-dark-subtle);
   text-transform: uppercase;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  line-height: 1.45;
 }
 
 .trace-card dd {
@@ -1537,6 +1540,7 @@ button:disabled {
   font-family: var(--mono);
   font-size: 12px;
   color: var(--on-dark);
+  min-width: 0;
   overflow-wrap: anywhere;
   font-variant-numeric: tabular-nums;
 }
@@ -4074,5 +4078,711 @@ button:disabled {
   .confirm-banner {
     flex-direction: column;
     align-items: flex-start;
+  }
+}
+
+/* ============================================================
+   左右分离对话回合（你右 / Agent 左）、阶段性汇报与检查台轨迹
+   严格遵循 DESIGN.md Cursor × Tesla 色彩与层级体系
+   ============================================================ */
+
+.turn {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 20px 0 26px;
+}
+
+.turn + .turn {
+  border-top: 1px solid var(--hairline-soft);
+}
+
+/* 右侧：「你」—— 紧凑燕麦气泡，只承载意图与附件 */
+.turn-user {
+  display: flex;
+  justify-content: flex-end;
+  width: 100%;
+}
+
+.user-bubble {
+  max-width: min(74%, 560px);
+  background: var(--surface-strong);
+  border: 1px solid var(--hairline);
+  border-radius: 16px 16px 4px 16px;
+  padding: 12px 16px;
+  color: var(--ink);
+  font-family: var(--sans);
+  font-size: 15px;
+  line-height: 1.62;
+  overflow-wrap: anywhere;
+}
+
+.user-bubble-text {
+  white-space: pre-wrap;
+}
+
+.user-bubble .attachment-list {
+  margin-top: 10px;
+}
+
+/* 左侧：「Agent」—— 开放文档流，承接汇报、确认、正文与产物 */
+.turn-agent {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 12px;
+  width: 100%;
+}
+
+.agent-header {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--ink-subtle);
+}
+
+.agent-name {
+  color: var(--ink-muted);
+}
+
+.agent-superseded-pill {
+  margin-left: 6px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--surface-recessed);
+  border: 1px solid var(--hairline);
+  color: var(--ink-subtle);
+  font-size: 10.5px;
+  letter-spacing: 0.02em;
+  text-transform: none;
+}
+
+/* 阶段性汇报区（面向用户，低噪高安心） */
+.agent-report.active {
+  background: var(--surface-card);
+  border: 1px solid var(--hairline);
+  border-left: 3px solid var(--primary);
+  border-radius: var(--r-md);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.agent-report.active.tone-paused {
+  border-left-color: #b7791f;
+}
+
+.agent-report-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.agent-report-headline {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  min-width: 0;
+  flex: 1;
+}
+
+.agent-report-title-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.agent-report-title {
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--ink);
+  line-height: 1.45;
+}
+
+.agent-report-detail {
+  font-size: 12.5px;
+  color: var(--ink-muted);
+  line-height: 1.45;
+}
+
+.agent-report-activity {
+  font-size: 12px;
+  color: var(--ink-subtle);
+  line-height: 1.4;
+}
+
+.agent-report-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.report-timer {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--ink-subtle);
+  font-variant-numeric: tabular-nums;
+  padding-right: 4px;
+}
+
+.report-ctrl-btn {
+  height: 26px;
+  padding: 0 9px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--hairline);
+  background: var(--canvas-soft);
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.16s ease, border-color 0.16s ease;
+}
+
+.report-ctrl-btn:hover:not(:disabled) {
+  background: var(--surface-strong);
+  border-color: var(--hairline-strong);
+}
+
+.report-ctrl-btn.danger:hover:not(:disabled) {
+  background: #fcecef;
+  border-color: #f0c2cd;
+  color: #cf2d56;
+}
+
+.report-trace-link {
+  height: 26px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--ink-muted);
+  font-family: var(--mono);
+  font-size: 11px;
+  cursor: pointer;
+  transition: color 0.16s ease, background 0.16s ease;
+}
+
+.report-trace-link:hover {
+  color: var(--ink);
+  background: var(--surface-recessed);
+}
+
+.report-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  margin-top: 6px;
+  background: var(--ink-subtle);
+}
+
+.agent-report-collapsed .report-dot {
+  margin-top: 0;
+}
+
+.report-dot.running {
+  background: var(--primary);
+  box-shadow: 0 0 0 3px rgba(245, 78, 0, 0.18);
+  animation: reportPulse 1.6s ease-in-out infinite;
+}
+
+.report-dot.complete {
+  background: #1f8a65;
+}
+
+.report-dot.paused {
+  background: #b7791f;
+}
+
+.report-dot.failed {
+  background: #cf2d56;
+}
+
+@keyframes reportPulse {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.55;
+    transform: scale(0.86);
+  }
+}
+
+/* 终态自动收起态：低调一行，不抢正文视觉 */
+.agent-report.ended {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.agent-report-collapsed {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 10px;
+  border-radius: var(--r-sm);
+  background: var(--surface-recessed);
+  border: 1px solid var(--hairline-soft);
+}
+
+.agent-report-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: var(--ink-muted);
+  font-size: 12.5px;
+  cursor: pointer;
+  min-width: 0;
+}
+
+.agent-report-toggle:hover {
+  color: var(--ink);
+}
+
+.report-summary-text {
+  font-weight: 500;
+}
+
+.report-caret {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--ink-subtle);
+}
+
+/* 阶段里程碑列表 */
+.agent-report-milestones {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px 6px 12px;
+  border-left: 1px solid var(--hairline);
+  margin-left: 3px;
+}
+
+.milestone-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--ink-muted);
+}
+
+.milestone-row.status-running {
+  color: var(--ink);
+  font-weight: 500;
+}
+
+.milestone-marker {
+  width: 14px;
+  text-align: center;
+  flex-shrink: 0;
+  font-size: 11px;
+  margin-top: 2px;
+  color: #1f8a65;
+}
+
+.milestone-row.status-running .milestone-marker {
+  color: var(--primary);
+}
+
+.milestone-row.status-failed .milestone-marker {
+  color: #cf2d56;
+}
+
+.milestone-row.status-paused .milestone-marker {
+  color: #b7791f;
+}
+
+.milestone-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.milestone-body small {
+  font-size: 12px;
+  color: var(--ink-subtle);
+}
+
+.milestone-empty {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--ink-subtle);
+}
+
+.agent-inline-alert {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: var(--r-sm);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.agent-inline-alert.warning {
+  background: #fbf3e4;
+  border: 1px solid #ead2a6;
+  color: #7c5213;
+}
+
+.agent-inline-alert.danger {
+  background: #fcecef;
+  border: 1px solid #f0c2cd;
+  color: #9b1d3d;
+}
+
+.confirm-banner.in-agent {
+  margin-top: 2px;
+}
+
+/* 左侧 Agent 正文流与打字机光标 */
+.agent-answer {
+  font-family: var(--sans);
+  font-size: 15.5px;
+  line-height: 1.72;
+  color: var(--ink);
+  padding-left: 2px;
+}
+
+.agent-answer.streaming {
+  position: relative;
+}
+
+.stream-cursor {
+  display: inline-block;
+  width: 7px;
+  height: 15px;
+  margin-left: 3px;
+  vertical-align: -2px;
+  border-radius: 2px;
+  background: var(--primary);
+  animation: cursorBlink 0.9s steps(2, start) infinite;
+}
+
+@keyframes cursorBlink {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0; }
+}
+
+/* ============================================================
+   内核检查台升级：紧凑总览 + 彩色时间线 + 可展开载荷详情
+   ============================================================ */
+
+.trace-overview {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.overview-metrics {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.overview-metric {
+  background: var(--surface-dark-control, #262b35);
+  border: 1px solid var(--hairline-dark, #2d323d);
+  border-radius: var(--r-sm);
+  padding: 8px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.overview-metric small {
+  font-family: var(--mono);
+  font-size: 9.5px;
+  letter-spacing: 0.06em;
+  color: var(--on-dark-subtle);
+}
+
+.overview-metric strong {
+  font-family: var(--mono);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--on-dark);
+  font-variant-numeric: tabular-nums;
+}
+
+.overview-metric strong i {
+  font-style: normal;
+  font-weight: 400;
+  color: var(--on-dark-subtle);
+}
+
+.meta-collapse-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px solid var(--hairline-dark, #2d323d);
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--on-dark-muted);
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.meta-collapse-toggle:hover {
+  background: var(--surface-dark-control, #262b35);
+  color: var(--on-dark);
+}
+
+.trace-meta-dl {
+  padding-top: 4px;
+}
+
+.timeline-count {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--on-dark-subtle);
+}
+
+.timeline-filters {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 10px;
+  flex-wrap: wrap;
+}
+
+.timeline-filter-pill {
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid var(--hairline-dark, #2d323d);
+  background: transparent;
+  color: var(--on-dark-muted);
+  font-size: 11px;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.timeline-filter-pill:hover {
+  border-color: var(--hairline-dark-strong, #3c4352);
+  color: var(--on-dark);
+}
+
+.timeline-filter-pill.active {
+  background: var(--surface-dark-control, #262b35);
+  border-color: var(--primary);
+  color: var(--on-dark);
+}
+
+.trace-timeline-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.timeline-item {
+  border-radius: var(--r-sm);
+  border: 1px solid transparent;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.timeline-item.open {
+  background: rgba(255, 255, 255, 0.03);
+  border-color: var(--hairline-dark, #2d323d);
+}
+
+.timeline-row-btn {
+  width: 100%;
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 7px 8px;
+  border: 0;
+  background: transparent;
+  color: var(--on-dark);
+  text-align: left;
+  cursor: pointer;
+  border-radius: var(--r-sm);
+}
+
+.timeline-row-btn:hover {
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.timeline-node {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  margin-top: 5px;
+  background: #dfa88f;
+}
+
+.timeline-node.tone-thinking { background: #dfa88f; }
+.timeline-node.tone-read { background: #9fbbe0; }
+.timeline-node.tone-edit { background: #c0a8dd; }
+.timeline-node.tone-done { background: #9fc9a2; }
+.timeline-node.tone-error { background: #cf2d56; }
+
+.timeline-row-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.timeline-row-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.timeline-title {
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--on-dark);
+  overflow-wrap: anywhere;
+}
+
+.timeline-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--on-dark-subtle);
+}
+
+.timeline-step {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--surface-dark-control, #262b35);
+  color: var(--on-dark-muted);
+}
+
+.timeline-dur {
+  font-variant-numeric: tabular-nums;
+}
+
+.timeline-sub {
+  font-size: 11.5px;
+  color: var(--on-dark-muted);
+  overflow-wrap: anywhere;
+}
+
+.timeline-detail-panel {
+  padding: 0 10px 10px 25px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.detail-block {
+  background: #14171d;
+  border: 1px solid var(--hairline-dark, #2d323d);
+  border-radius: var(--r-sm);
+  overflow: hidden;
+}
+
+.detail-block-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--hairline-dark, #2d323d);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--on-dark-subtle);
+}
+
+.detail-block-head button {
+  border: 0;
+  background: transparent;
+  color: var(--on-dark-muted);
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.detail-block-head button:hover {
+  color: var(--on-dark);
+}
+
+.detail-block pre {
+  margin: 0;
+  padding: 8px;
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--on-dark);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 220px;
+  overflow: auto;
+}
+
+.live-thinking-box {
+  margin-top: 10px;
+  background: #14171d;
+  border: 1px solid rgba(223, 168, 143, 0.35);
+  border-radius: var(--r-sm);
+  overflow: hidden;
+}
+
+.live-thinking-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 9px;
+  border-bottom: 1px solid var(--hairline-dark, #2d323d);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: #dfa88f;
+}
+
+.live-thinking-head .report-dot {
+  margin-top: 0;
+}
+
+.live-thinking-box pre {
+  margin: 0;
+  padding: 8px 9px;
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--on-dark-muted);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 160px;
+  overflow: auto;
+}
+
+@media (max-width: 768px) {
+  .user-bubble {
+    max-width: 88%;
+  }
+  .agent-report-head {
+    flex-direction: column;
   }
 }

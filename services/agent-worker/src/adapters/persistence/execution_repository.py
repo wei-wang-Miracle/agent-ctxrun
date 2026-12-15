@@ -32,6 +32,7 @@ from application.ports.execution_repository import (
     ExecutionSnapshot,
     StageSnapshot,
 )
+from core.events import ExecutionEvent, ExecutionEventInput, build_current_report
 from core.execution import (
     ExecutionOutcome,
     ExecutionState,
@@ -229,6 +230,26 @@ class _StageSnapshotRow(_Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, comment="快照提交时间。")
 
 
+class _ExecutionEventRow(_Base):
+    """只追加保存执行阶段汇报与内核轨迹事件，供历史回放与 SSE 断点续传。"""
+
+    __tablename__ = "exec_events"
+    __table_args__ = {"comment": "执行事件轨迹账本：按单执行单调序号保存脱敏阶段汇报与步骤明细。"}
+
+    execution_id: Mapped[str] = mapped_column(String(64), primary_key=True, comment="所属执行的稳定唯一标识。")
+    seq: Mapped[int] = mapped_column(Integer, primary_key=True, comment="单次执行内严格递增的事件序号。")
+    step_index: Mapped[int] = mapped_column(Integer, nullable=False, default=0, comment="所属模型步序号。")
+    audience: Mapped[str] = mapped_column(String(16), nullable=False, comment="受众分类：user_report 或 trace。")
+    event_type: Mapped[str] = mapped_column(String(32), nullable=False, comment="结构化事件类型。")
+    phase: Mapped[str] = mapped_column(String(32), nullable=False, comment="面向用户的业务阶段标识。")
+    status: Mapped[str] = mapped_column(String(16), nullable=False, comment="事件状态：running/succeeded/failed/paused/info。")
+    title: Mapped[str] = mapped_column(String(255), nullable=False, comment="简明可读事件标题。")
+    detail: Mapped[str | None] = mapped_column(Text, nullable=True, comment="可选补充说明文本。")
+    payload_json: Mapped[dict[str, Any] | None] = mapped_column(JSON(none_as_null=True), nullable=True, comment="脱敏后的结构化事件明细，严禁包含凭据。")
+    duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="动作耗时（毫秒）。")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, comment="事件落库时间（UTC）。")
+
+
 class _SchemaMigrationRow(_Base):
     """记录已应用的 A1 账本结构版本。"""
 
@@ -326,7 +347,7 @@ class SqlAlchemyExecutionRepository:
                 version = connection.scalar(
                     select(_SchemaMigrationRow.version).order_by(_SchemaMigrationRow.version.desc()).limit(1)
                 )
-                if version is not None and version > 15:
+                if version is not None and version > 16:
                     raise RuntimeError("数据库结构版本高于当前 Worker 支持版本")
                 if version is None:
                     _Base.metadata.create_all(connection, checkfirst=True)
@@ -487,6 +508,12 @@ class SqlAlchemyExecutionRepository:
                     connection.execute(_SchemaMigrationRow.__table__.insert().values(
                         version=15, applied_at=datetime.now(timezone.utc),
                     ))
+                if version is None or version < 16:
+                    if version is not None:
+                        self._migrate_to_v16(connection)
+                    connection.execute(_SchemaMigrationRow.__table__.insert().values(
+                        version=16, applied_at=datetime.now(timezone.utc),
+                    ))
         except IntegrityError:
             # 并发启动初始化空库时，可能被另一实例抢先写入版本号；回读确认版本兼容即可。
             with self._engine.connect() as connection:
@@ -495,7 +522,7 @@ class SqlAlchemyExecutionRepository:
                 )
                 if version is None:
                     raise
-                if version > 15:
+                if version > 16:
                     raise RuntimeError("数据库结构版本高于当前 Worker 支持版本") from None
 
     @staticmethod
@@ -503,6 +530,10 @@ class SqlAlchemyExecutionRepository:
         if isinstance(value, str):
             return json.loads(value)
         return value
+
+    def _migrate_to_v16(self, connection) -> None:
+        """为存量库幂等创建执行事件轨迹表 exec_events。"""
+        _ExecutionEventRow.__table__.create(connection, checkfirst=True)
 
     def _migrate_to_v15(self, connection) -> None:
         """为 exec_executions 与 exec_controls 增量补充写操作确认（pending_confirmation）相关列。"""
@@ -2118,6 +2149,107 @@ class SqlAlchemyExecutionRepository:
                 }
                 for r in rows
             ]
+
+    async def append_event(self, event: ExecutionEventInput) -> ExecutionEvent:
+        """在短事务内为单次执行分配递增序号并追加持久化事件。"""
+        return await asyncio.to_thread(self._append_event, event)
+
+    def _append_event(self, event: ExecutionEventInput) -> ExecutionEvent:
+        now = datetime.now(timezone.utc)
+        with self._write_transaction():
+            with self._sessions() as session:
+                max_seq = session.scalar(
+                    select(func.max(_ExecutionEventRow.seq)).where(
+                        _ExecutionEventRow.execution_id == event.execution_id
+                    )
+                )
+                next_seq = int(max_seq or 0) + 1
+                row = _ExecutionEventRow(
+                    execution_id=event.execution_id,
+                    seq=next_seq,
+                    step_index=max(0, int(event.step_index)),
+                    audience=event.audience,
+                    event_type=event.event_type,
+                    phase=event.phase,
+                    status=event.status,
+                    title=event.title[:255],
+                    detail=event.detail,
+                    payload_json=dict(event.payload) if event.payload else None,
+                    duration_ms=event.duration_ms,
+                    created_at=now,
+                )
+                session.add(row)
+                session.commit()
+                return _event_from_row(row)
+
+    async def list_events(
+        self,
+        execution_id: str,
+        *,
+        after_seq: int = 0,
+        limit: int = 500,
+    ) -> tuple[ExecutionEvent, ...]:
+        """按序号升序读取 `after_seq` 之后的持久化执行事件。"""
+        return await asyncio.to_thread(self._list_events, execution_id, after_seq, limit)
+
+    def _list_events(
+        self,
+        execution_id: str,
+        after_seq: int,
+        limit: int,
+    ) -> tuple[ExecutionEvent, ...]:
+        bounded = max(1, min(int(limit), 1000))
+        with self._sessions() as session:
+            rows = session.scalars(
+                select(_ExecutionEventRow)
+                .where(
+                    _ExecutionEventRow.execution_id == execution_id,
+                    _ExecutionEventRow.seq > max(0, int(after_seq)),
+                )
+                .order_by(_ExecutionEventRow.seq.asc())
+                .limit(bounded)
+            ).all()
+            return tuple(_event_from_row(row) for row in rows)
+
+    async def get_latest_user_report(self, execution_id: str) -> dict[str, Any] | None:
+        """读取最新一条面向用户的阶段性汇报并构建快照摘要。"""
+        return await asyncio.to_thread(self._get_latest_user_report, execution_id)
+
+    def _get_latest_user_report(self, execution_id: str) -> dict[str, Any] | None:
+        with self._sessions() as session:
+            row = session.scalar(
+                select(_ExecutionEventRow)
+                .where(
+                    _ExecutionEventRow.execution_id == execution_id,
+                    _ExecutionEventRow.audience == "user_report",
+                )
+                .order_by(_ExecutionEventRow.seq.desc())
+                .limit(1)
+            )
+            if row is None:
+                return None
+            return build_current_report(_event_from_row(row))
+
+
+def _event_from_row(row: _ExecutionEventRow) -> ExecutionEvent:
+    """将 ORM 事件行转换为不可变领域事件值对象。"""
+    created = row.created_at
+    if created.tzinfo is None:
+        created = created.replace(tzinfo=timezone.utc)
+    return ExecutionEvent(
+        seq=int(row.seq),
+        execution_id=row.execution_id,
+        step_index=int(row.step_index),
+        audience=row.audience,
+        event_type=row.event_type,
+        phase=row.phase,
+        status=row.status,
+        title=row.title,
+        detail=row.detail,
+        payload=dict(row.payload_json or {}),
+        duration_ms=row.duration_ms,
+        created_at=created.isoformat(),
+    )
 
 
 def _snapshot(row: _ExecutionRow) -> ExecutionSnapshot:

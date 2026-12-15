@@ -1,26 +1,32 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
   ApiError,
   api,
+  consumeExecutionStream,
   downloadUrl,
+  fetchExecutionEvents,
   post,
   type Artifact,
   type Detail,
   type Execution,
   type ExecutionControlAction,
+  type ExecutionEvent,
   type InputFile,
   type Receipt,
   type Session,
   type SystemStatus,
 } from "./api/client";
+import { AgentProgressReport } from "./components/AgentProgressReport";
 import { ArtifactPreviewDrawer } from "./components/ArtifactPreviewDrawer";
+import { ExecutionInspector } from "./components/ExecutionInspector";
 import { MarkdownView } from "./components/MarkdownView";
 import {
-  executionControlActions,
-  executionDisplay,
+  buildConversationTurns,
   focusedExecutionAfterReceipt,
   executionsToRefresh,
+  mergeDetailMonotonic,
+  mergeExecutionEvents,
   mergePendingFile,
   pollUntilEnded,
   requestId,
@@ -138,7 +144,14 @@ function Workspace({
     executionId: string;
     artifact: Artifact;
   } | null>(null);
+  const [eventsByExec, setEventsByExec] = useState<Record<string, ExecutionEvent[]>>({});
+  const [loadedEventsExecs, setLoadedEventsExecs] = useState<Record<string, boolean>>({});
+  const [loadingEventsId, setLoadingEventsId] = useState("");
+  const [streamedAnswers, setStreamedAnswers] = useState<Record<string, string>>({});
+  const [streamedThinking, setStreamedThinking] = useState<Record<string, string>>({});
   const action = useRef<AbortController | null>(null);
+  const eventsRef = useRef<Record<string, ExecutionEvent[]>>({});
+  eventsRef.current = eventsByExec;
   useEffect(() => {
     const controller = new AbortController();
     action.current = controller;
@@ -163,8 +176,28 @@ function Workspace({
     setFiles([]);
     setError("");
     setNotice("");
+    setStreamedAnswers({});
+    setStreamedThinking({});
     setSessionId(id);
   }
+  const ensureExecutionEvents = useCallback(async (executionId: string) => {
+    if (!executionId) return;
+    const existing = eventsRef.current[executionId] ?? [];
+    const afterSeq = existing.length ? existing[existing.length - 1].seq : 0;
+    setLoadingEventsId(executionId);
+    try {
+      const page = await fetchExecutionEvents(executionId, afterSeq, 500, action.current?.signal);
+      setEventsByExec((prev) => ({
+        ...prev,
+        [executionId]: mergeExecutionEvents(prev[executionId] ?? [], page.events),
+      }));
+      setLoadedEventsExecs((prev) => ({ ...prev, [executionId]: true }));
+    } catch {
+      // 网络抖动或旧执行无事件时不打断主对话体验
+    } finally {
+      setLoadingEventsId((cur) => (cur === executionId ? "" : cur));
+    }
+  }, []);
   useEffect(() => {
     if (!sessionId) return;
     const controller = new AbortController();
@@ -187,7 +220,7 @@ function Workspace({
           ),
         };
       },
-      () => setDetail(fresh),
+      () => setDetail((prev) => mergeDetailMonotonic(prev, fresh)),
       signal,
     )
       .then(() => {
@@ -339,9 +372,164 @@ function Workspace({
     }
   }
 
+  const syncExecutionAndSession = useCallback(
+    async (execId: string) => {
+      if (!sessionId) return;
+      const sig = action.current?.signal;
+      try {
+        // 关键顺序：先调 GET /executions/{id} 驱动 Gateway 从 Worker 同步权威终态并落盘 assistant 消息，
+        // 再读 GET /sessions/{id} 刷新完整会话投影，彻底避免读回未同步的旧 running 造成闪烁循环。
+        await api<Execution>(`/executions/${execId}`, { signal: sig });
+        const synced = await api<Detail>(`/sessions/${sessionId}`, { signal: sig });
+        setDetail((prev) => mergeDetailMonotonic(prev, synced));
+        await reloadSessions();
+      } catch {
+        // 网络抖动时交由兜底轮询在下一周期补同步
+      }
+    },
+    [sessionId, reloadSessions],
+  );
+
+  const runningExecutionKey = useMemo(() => {
+    if (!detail) return "";
+    return detail.executions
+      .filter((row) => row.state === "running")
+      .map((row) => row.execution_id)
+      .sort()
+      .join(",");
+  }, [detail]);
+
+  // 为当前会话所有 running 执行建立 SSE 实时流，毫秒级更新阶段汇报、检查台轨迹与打字机正文
+  useEffect(() => {
+    if (!runningExecutionKey) return;
+    const ids = runningExecutionKey.split(",").filter(Boolean);
+    const controller = new AbortController();
+    const { signal } = controller;
+
+    for (const execId of ids) {
+      void (async () => {
+        while (!signal.aborted) {
+          const existing = eventsRef.current[execId] ?? [];
+          const afterSeq = existing.length ? existing[existing.length - 1].seq : 0;
+          let streamEnded = false;
+          try {
+            await consumeExecutionStream(execId, {
+              afterSeq,
+              signal,
+              onTraceEvent: (ev) => {
+                setEventsByExec((prev) => ({
+                  ...prev,
+                  [execId]: mergeExecutionEvents(prev[execId] ?? [], [ev]),
+                }));
+                setLoadedEventsExecs((prev) => ({ ...prev, [execId]: true }));
+                if (ev.event_type === "tool_started" || ev.event_type === "stage_report") {
+                  setStreamedAnswers((prev) =>
+                    prev[execId] ? { ...prev, [execId]: "" } : prev,
+                  );
+                }
+                if (ev.audience === "user_report") {
+                  setDetail((prev) => {
+                    if (!prev) return prev;
+                    return {
+                      ...prev,
+                      executions: prev.executions.map((row) =>
+                        row.execution_id === execId
+                          ? {
+                              ...row,
+                              current_report: {
+                                phase: ev.phase,
+                                title: ev.title,
+                                detail: ev.detail ?? null,
+                                step_index: ev.step_index,
+                                started_at: ev.created_at,
+                              },
+                            }
+                          : row,
+                      ),
+                    };
+                  });
+                }
+              },
+              onAnswerDelta: (payload) => {
+                setStreamedAnswers((prev) => ({
+                  ...prev,
+                  [execId]: (prev[execId] ?? "") + payload.delta,
+                }));
+              },
+              onThinkingDelta: (payload) => {
+                setStreamedThinking((prev) => ({
+                  ...prev,
+                  [execId]: (prev[execId] ?? "") + payload.delta,
+                }));
+              },
+              onState: (st) => {
+                setDetail((prev) => {
+                  if (!prev) return prev;
+                  return {
+                    ...prev,
+                    executions: prev.executions.map((row) => {
+                      if (row.execution_id !== execId) return row;
+                      if (row.state === "ended" && st.state !== "ended") return row;
+                      return {
+                        ...row,
+                        state: st.state,
+                        outcome: st.outcome,
+                        progress: {
+                          used_model_steps: st.used_model_steps,
+                          max_model_steps: st.max_model_steps,
+                        },
+                        current_report: st.current_report ?? row.current_report,
+                        pause_reason: st.pause_reason ?? row.pause_reason,
+                        failure_reason: st.failure_reason ?? row.failure_reason,
+                      };
+                    }),
+                  };
+                });
+                if (st.state === "ended" || st.state === "paused") {
+                  streamEnded = true;
+                  setStreamedAnswers((prev) => {
+                    if (!(execId in prev)) return prev;
+                    const next = { ...prev };
+                    delete next[execId];
+                    return next;
+                  });
+                  setStreamedThinking((prev) => {
+                    if (!(execId in prev)) return prev;
+                    const next = { ...prev };
+                    delete next[execId];
+                    return next;
+                  });
+                  void syncExecutionAndSession(execId);
+                }
+              },
+            });
+          } catch {
+            // 连接中断时下方按 1.5s 退避重连，同时仍有 pollUntilEnded 兜底
+          }
+          if (streamEnded || signal.aborted) break;
+          await new Promise((resolve) => setTimeout(resolve, 1500));
+        }
+      })();
+    }
+
+    return () => controller.abort();
+  }, [runningExecutionKey, syncExecutionAndSession]);
+
   const focused =
     detail?.executions.find((row) => row.execution_id === focusedId) ??
     detail?.executions.at(-1);
+
+  useEffect(() => {
+    if (!inspector || !focused) return;
+    if (focused.state === "running") return;
+    if (loadedEventsExecs[focused.execution_id]) return;
+    void ensureExecutionEvents(focused.execution_id);
+  }, [inspector, focused, loadedEventsExecs, ensureExecutionEvents]);
+
+  const turns = useMemo(
+    () => buildConversationTurns(detail?.messages ?? [], detail?.executions ?? []),
+    [detail?.messages, detail?.executions],
+  );
   const currentError = error || loginError;
   return (
     <div className="app-shell" key={workspaceKey(user)}>
@@ -475,181 +663,71 @@ function Workspace({
                 </div>
               </section>
             )}
-            {detail?.messages.map((message) => {
-              const executionId = message.execution_id;
-              const linkedExecution = executionId
-                ? detail.executions.find(
-                    (row) => row.execution_id === executionId,
-                  )
-                : undefined;
-              const visibleArtifacts = linkedExecution?.artifacts.filter(
+            {turns.map((turn) => {
+              const linkedExecution = turn.execution;
+              const executionId = linkedExecution?.execution_id ?? null;
+              const turnEvents = executionId ? (eventsByExec[executionId] ?? []) : [];
+              const liveDraft = executionId ? (streamedAnswers[executionId] ?? "") : "";
+              const visibleArtifacts = linkedExecution?.artifacts ?? [];
+              const primaryArtifacts = visibleArtifacts.filter(
                 (artifact) =>
-                  artifact.artifact_kind ===
-                  (message.role === "user" ? "stage" : "final"),
-              ) ?? [];
-              const primaryArtifacts =
-                message.role === "user"
-                  ? visibleArtifacts
-                  : visibleArtifacts.filter(
-                      (artifact) => (artifact.role ?? "primary") === "primary",
-                    );
-              const supportingArtifacts =
-                message.role === "user"
-                  ? []
-                  : visibleArtifacts.filter(
-                      (artifact) => artifact.role === "supporting",
-                    );
+                  artifact.artifact_kind === "stage" ||
+                  (artifact.role ?? "primary") === "primary",
+              );
+              const supportingArtifacts = visibleArtifacts.filter(
+                (artifact) =>
+                  artifact.artifact_kind !== "stage" &&
+                  artifact.role === "supporting",
+              );
+              const hasAgentBlock = Boolean(linkedExecution || turn.assistantMessage);
+              const isFocusedTurn = Boolean(executionId && focused?.execution_id === executionId);
+
               return (
-                <article
-                  className={`message ${message.role}`}
-                  key={message.message_id}
+                <section
+                  className={`turn ${isFocusedTurn ? "focused" : ""}`}
+                  key={turn.turnId}
                 >
-                  <div className="message-label">
-                    {message.role === "user" ? (
-                      <>
-                        <span className="avatar small">
-                          {user[0].toUpperCase()}
-                        </span>{" "}
-                        你
-                      </>
-                    ) : (
-                      <>
-                        <span className="assistant-icon">✳</span> Agent
-                      </>
-                    )}
-                  </div>
-                  <div className="message-content">
-                    {message.role === "assistant" ? (
-                      <MarkdownView
-                        markdown={message.content}
-                        className="chat-markdown"
-                        stripFrontmatter={false}
-                        emptyText="（暂无文本结论，请查看下方交付产物）"
-                      />
-                    ) : (
-                      message.content
-                    )}
-                    {message.dispatch_state === "pending" && (
-                      <div className="dispatch-status" role="status">
-                        等待 Worker 接收
+                  {turn.userMessage && (
+                    <div className="turn-user">
+                      <div className="user-bubble">
+                        <div className="user-bubble-text">{turn.userMessage.content}</div>
+                        {turn.userMessage.attachments?.length > 0 && (
+                          <div className="attachment-list">
+                            {turn.userMessage.attachments.map((file, index) => (
+                              <span
+                                className="file-chip"
+                                key={`${file.file_id}-${index}`}
+                              >
+                                ▤ {file.filename} · {formatSize(file.size_bytes)}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                        {turn.userMessage.dispatch_state === "pending" && (
+                          <div className="dispatch-status" role="status">
+                            等待 Worker 接收…
+                          </div>
+                        )}
                       </div>
-                    )}
-                    {message.attachments?.length > 0 && (
-                      <div className="attachment-list">
-                        {message.attachments.map((file, index) => (
-                          <span
-                            className="file-chip"
-                            key={`${file.file_id}-${index}`}
-                          >
-                            ▤ {file.filename} · {formatSize(file.size_bytes)}
+                    </div>
+                  )}
+
+                  {hasAgentBlock && (
+                    <div className="turn-agent">
+                      <div className="agent-header">
+                        <span className="assistant-icon">✳</span>
+                        <span className="agent-name">Agent</span>
+                        {linkedExecution?.superseded_by_execution_id && (
+                          <span className="agent-superseded-pill">
+                            已由新指令接棒 → {linkedExecution.superseded_by_execution_id.slice(0, 10)}
                           </span>
-                        ))}
+                        )}
                       </div>
-                    )}
-                    {(primaryArtifacts.length > 0 || supportingArtifacts.length > 0) &&
-                      linkedExecution && (
-                        <div className="artifact-delivery-list">
-                          {primaryArtifacts.map((artifact) => (
-                            <div
-                              className="artifact-delivery-card"
-                              key={artifact.artifact_id}
-                            >
-                              <span className="artifact-delivery-glyph">▤</span>
-                              <div className="artifact-delivery-meta">
-                                <b>{artifact.filename}</b>
-                                <small>
-                                  {artifact.artifact_kind === "stage"
-                                    ? "阶段材料 · "
-                                    : artifact.description
-                                      ? `${artifact.description} · `
-                                      : ""}
-                                  {formatSize(artifact.size_bytes)}
-                                </small>
-                              </div>
-                              <div className="artifact-delivery-actions">
-                                <button
-                                  type="button"
-                                  className="artifact-action-btn"
-                                  onClick={() =>
-                                    setPreviewTarget({
-                                      executionId: linkedExecution.execution_id,
-                                      artifact,
-                                    })
-                                  }
-                                >
-                                  预览
-                                </button>
-                                <a
-                                  className="artifact-action-btn primary"
-                                  href={downloadUrl(
-                                    linkedExecution.execution_id,
-                                    artifact.artifact_id,
-                                  )}
-                                >
-                                  ↓ 下载
-                                </a>
-                              </div>
-                            </div>
-                          ))}
-                          {supportingArtifacts.length > 0 && (
-                            <details className="artifact-supporting-group">
-                              <summary className="artifact-supporting-summary">
-                                核验与辅助材料（{supportingArtifacts.length}）：
-                                {supportingArtifacts
-                                  .map((item) => item.filename)
-                                  .join("、")}
-                              </summary>
-                              <div className="artifact-supporting-list">
-                                {supportingArtifacts.map((artifact) => (
-                                  <div
-                                    className="artifact-supporting-row"
-                                    key={artifact.artifact_id}
-                                  >
-                                    <div className="artifact-supporting-meta">
-                                      <span>{artifact.filename}</span>
-                                      <small>
-                                        {artifact.description
-                                          ? `${artifact.description} · `
-                                          : ""}
-                                        {formatSize(artifact.size_bytes)}
-                                      </small>
-                                    </div>
-                                    <div className="artifact-delivery-actions">
-                                      <button
-                                        type="button"
-                                        className="artifact-action-btn"
-                                        onClick={() =>
-                                          setPreviewTarget({
-                                            executionId:
-                                              linkedExecution.execution_id,
-                                            artifact,
-                                          })
-                                        }
-                                      >
-                                        预览
-                                      </button>
-                                      <a
-                                        className="artifact-action-btn"
-                                        href={downloadUrl(
-                                          linkedExecution.execution_id,
-                                          artifact.artifact_id,
-                                        )}
-                                      >
-                                        ↓ 下载
-                                      </a>
-                                    </div>
-                                  </div>
-                                ))}
-                              </div>
-                            </details>
-                          )}
-                        </div>
-                      )}
-                    {message.role === "user" &&
-                      executionId &&
-                      linkedExecution && (
-                        <ExecutionBar
+
+                      {linkedExecution && (
+                        <AgentProgressReport
                           execution={linkedExecution}
+                          events={turnEvents}
                           controlPending={
                             controlPendingId === linkedExecution.execution_id
                           }
@@ -666,14 +744,152 @@ function Workspace({
                               decision,
                             )
                           }
+                          onExpandRequest={() => {
+                            if (
+                              executionId &&
+                              !loadedEventsExecs[executionId]
+                            ) {
+                              void ensureExecutionEvents(executionId);
+                            }
+                          }}
                           onInspect={() => {
-                            setFocusedId(executionId);
-                            setInspector(true);
+                            if (executionId) {
+                              setFocusedId(executionId);
+                              setInspector(true);
+                              if (!loadedEventsExecs[executionId]) {
+                                void ensureExecutionEvents(executionId);
+                              }
+                            }
                           }}
                         />
                       )}
-                  </div>
-                </article>
+
+                      {turn.assistantMessage ? (
+                        <div className="agent-answer">
+                          <MarkdownView
+                            markdown={turn.assistantMessage.content}
+                            className="chat-markdown"
+                            stripFrontmatter={false}
+                            emptyText="（暂无文本结论，请查看下方交付产物）"
+                          />
+                        </div>
+                      ) : (
+                        linkedExecution?.state === "running" &&
+                        liveDraft.trim().length > 0 && (
+                          <div className="agent-answer streaming">
+                            <MarkdownView
+                              markdown={liveDraft}
+                              className="chat-markdown"
+                              stripFrontmatter={false}
+                            />
+                            <span className="stream-cursor" aria-hidden="true" />
+                          </div>
+                        )
+                      )}
+
+                      {(primaryArtifacts.length > 0 ||
+                        supportingArtifacts.length > 0) &&
+                        linkedExecution && (
+                          <div className="artifact-delivery-list">
+                            {primaryArtifacts.map((artifact) => (
+                              <div
+                                className="artifact-delivery-card"
+                                key={artifact.artifact_id}
+                              >
+                                <span className="artifact-delivery-glyph">▤</span>
+                                <div className="artifact-delivery-meta">
+                                  <b>{artifact.filename}</b>
+                                  <small>
+                                    {artifact.artifact_kind === "stage"
+                                      ? "阶段材料 · "
+                                      : artifact.description
+                                        ? `${artifact.description} · `
+                                        : ""}
+                                    {formatSize(artifact.size_bytes)}
+                                  </small>
+                                </div>
+                                <div className="artifact-delivery-actions">
+                                  <button
+                                    type="button"
+                                    className="artifact-action-btn"
+                                    onClick={() =>
+                                      setPreviewTarget({
+                                        executionId: linkedExecution.execution_id,
+                                        artifact,
+                                      })
+                                    }
+                                  >
+                                    预览
+                                  </button>
+                                  <a
+                                    className="artifact-action-btn primary"
+                                    href={downloadUrl(
+                                      linkedExecution.execution_id,
+                                      artifact.artifact_id,
+                                    )}
+                                  >
+                                    ↓ 下载
+                                  </a>
+                                </div>
+                              </div>
+                            ))}
+                            {supportingArtifacts.length > 0 && (
+                              <details className="artifact-supporting-group">
+                                <summary className="artifact-supporting-summary">
+                                  核验与辅助材料（{supportingArtifacts.length}）：
+                                  {supportingArtifacts
+                                    .map((item) => item.filename)
+                                    .join("、")}
+                                </summary>
+                                <div className="artifact-supporting-list">
+                                  {supportingArtifacts.map((artifact) => (
+                                    <div
+                                      className="artifact-supporting-row"
+                                      key={artifact.artifact_id}
+                                    >
+                                      <div className="artifact-supporting-meta">
+                                        <span>{artifact.filename}</span>
+                                        <small>
+                                          {artifact.description
+                                            ? `${artifact.description} · `
+                                            : ""}
+                                          {formatSize(artifact.size_bytes)}
+                                        </small>
+                                      </div>
+                                      <div className="artifact-delivery-actions">
+                                        <button
+                                          type="button"
+                                          className="artifact-action-btn"
+                                          onClick={() =>
+                                            setPreviewTarget({
+                                              executionId:
+                                                linkedExecution.execution_id,
+                                              artifact,
+                                            })
+                                          }
+                                        >
+                                          预览
+                                        </button>
+                                        <a
+                                          className="artifact-action-btn"
+                                          href={downloadUrl(
+                                            linkedExecution.execution_id,
+                                            artifact.artifact_id,
+                                          )}
+                                        >
+                                          ↓ 下载
+                                        </a>
+                                      </div>
+                                    </div>
+                                  ))}
+                                </div>
+                              </details>
+                            )}
+                          </div>
+                        )}
+                    </div>
+                  )}
+                </section>
               );
             })}
             {currentError && (
@@ -846,13 +1062,20 @@ function Workspace({
           </div>
         </main>
         {inspector && (
-          <Inspector
+          <ExecutionInspector
             execution={
               focused && {
                 ...focused,
                 replayed:
                   focused.replayed || focused.execution_id === replayedId,
               }
+            }
+            events={focused ? (eventsByExec[focused.execution_id] ?? []) : []}
+            loadingEvents={Boolean(
+              focused && loadingEventsId === focused.execution_id,
+            )}
+            streamedThinking={
+              focused ? (streamedThinking[focused.execution_id] ?? "") : ""
             }
             onClose={() => setInspector(false)}
             controlPending={controlPendingId === focused?.execution_id}
@@ -878,392 +1101,6 @@ function Workspace({
   );
 }
 
-function ExecutionBar({
-  execution,
-  controlPending,
-  onControl,
-  onConfirmWrite,
-  onInspect,
-}: {
-  execution?: Execution;
-  controlPending: boolean;
-  onControl: (actionName: ExecutionControlAction) => void;
-  onConfirmWrite?: (operationId: string, decision: "approve" | "reject") => void;
-  onInspect: () => void;
-}) {
-  if (!execution) return null;
-  const status = executionDisplay(execution);
-  const dotClass =
-    status.tone === "failed"
-      ? "status-dot bad"
-      : status.tone === "running"
-        ? "status-dot running"
-        : status.tone === "paused"
-          ? "status-dot paused"
-          : "status-dot good";
-  return (
-    <>
-    <div className="execution-bar">
-      <button onClick={onInspect}>
-        <span className={dotClass} />
-        <code>{execution.execution_id.slice(0, 16)}…</code>
-        <span>{status.label}</span>
-        <span className="bar-separator">·</span>
-        <code>
-          {execution.progress.used_model_steps}/
-          {execution.progress.max_model_steps || "—"} steps
-        </code>
-        {execution.coordination_phase !== "none" && (
-          <span className="execution-tag">
-            {coordinationLabel(execution.coordination_phase)}
-          </span>
-        )}
-        <span className="execution-tag">
-          {completionScopeLabel(execution.completion_scope)}
-        </span>
-        {execution.superseded_by_execution_id && (
-          <span className="execution-tag">
-            SUPERSEDED → {execution.superseded_by_execution_id.slice(0, 12)}
-          </span>
-        )}
-      </button>
-      <ExecutionControls
-        execution={execution}
-        pending={controlPending}
-        onControl={onControl}
-      />
-      <button className="inspect-link" onClick={onInspect}>
-        查看检查台 ↗
-      </button>
-    </div>
-    {execution.pending_confirmation && (
-      <div className="confirm-banner" role="alert">
-        <div className="confirm-banner-info">
-          <b>待确认写操作：{execution.pending_confirmation.display_name}</b>
-          <code>
-            {execution.pending_confirmation.method}{" "}
-            {execution.pending_confirmation.preview_url}
-          </code>
-        </div>
-        <div className="confirm-banner-actions">
-          <button
-            type="button"
-            className="tool-hub-action"
-            disabled={controlPending}
-            onClick={() =>
-              onConfirmWrite?.(
-                execution.pending_confirmation!.operation_id,
-                "approve",
-              )
-            }
-          >
-            批准执行
-          </button>
-          <button
-            type="button"
-            className="tool-hub-action danger"
-            disabled={controlPending}
-            onClick={() =>
-              onConfirmWrite?.(
-                execution.pending_confirmation!.operation_id,
-                "reject",
-              )
-            }
-          >
-            拒绝
-          </button>
-        </div>
-      </div>
-    )}
-    </>
-  );
-}
-
-function Inspector({
-  execution,
-  controlPending,
-  onControl,
-  onClose,
-  onPreview,
-}: {
-  execution?: Execution;
-  controlPending: boolean;
-  onControl: (actionName: ExecutionControlAction) => void;
-  onClose: () => void;
-  onPreview: (artifact: Artifact) => void;
-}) {
-  return (
-    <aside className="inspector">
-      <div className="inspector-head">
-        <div>
-          <p className="eyebrow">EXECUTION TRACE</p>
-          <h2>内核检查台</h2>
-        </div>
-        <button
-          className="icon-button light"
-          onClick={onClose}
-          aria-label="收起检查台"
-        >
-          ×
-        </button>
-      </div>
-      {!execution ? (
-        <div className="inspector-empty">
-          <span>◈</span>
-          <p>执行轨迹将在这里呈现</p>
-          <small>选择一条会话消息查看生命周期、预算与核验证据。</small>
-        </div>
-      ) : (
-        <div className="inspector-scroll">
-          <section className="trace-card">
-            <div className="card-heading">
-              <span>01 / LIFECYCLE</span>
-              <StateBadge execution={execution} />
-            </div>
-            <dl>
-              <dt>execution_id</dt>
-              <dd>{execution.execution_id}</dd>
-              <dt>request_id</dt>
-              <dd>{execution.request_id}</dd>
-              <dt>state</dt>
-              <dd>
-                {execution.state}
-                {execution.outcome ? ` / ${execution.outcome}` : ""}
-              </dd>
-              <dt>coordination_phase</dt>
-              <dd>{coordinationLabel(execution.coordination_phase) || "NONE"}</dd>
-              <dt>completion_scope</dt>
-              <dd>{completionScopeLabel(execution.completion_scope)}</dd>
-              {execution.superseded_by_execution_id && (
-                <>
-                  <dt>superseded_by_execution_id</dt>
-                  <dd>{execution.superseded_by_execution_id}</dd>
-                </>
-              )}
-              <dt>replayed</dt>
-              <dd>{execution.replayed ? "是 · 幂等重放" : "否 · 新执行"}</dd>
-            </dl>
-          </section>
-          <section className="trace-card">
-            <div className="card-heading">
-              <span>02 / MODEL BUDGET</span>
-              <span className="budget-value">
-                {execution.progress.used_model_steps} <i>/</i>{" "}
-                {execution.progress.max_model_steps || "—"}
-              </span>
-            </div>
-            <div className="budget-track">
-              <i
-                style={{
-                  width: `${Math.min(100, execution.progress.max_model_steps ? (execution.progress.used_model_steps / execution.progress.max_model_steps) * 100 : 0)}%`,
-                }}
-              />
-            </div>
-            <small>MAX_MODEL_STEPS · Worker 模型调用预算</small>
-          </section>
-          <section className="trace-card">
-            <div className="card-heading">
-              <span>03 / INPUTS & ARTIFACTS</span>
-            </div>
-            <ExecutionControls
-              execution={execution}
-              pending={controlPending}
-              onControl={onControl}
-            />
-            {execution.verification?.inputs?.map((file) => (
-              <Resource
-                key={file.sha256}
-                title={file.filename}
-                subtitle={`INPUT · ${formatSize(file.size_bytes)}`}
-                digest={file.sha256}
-                href="#"
-              />
-            ))}
-            {execution.artifacts.map((artifact) => (
-              <Resource
-                key={artifact.sha256}
-                title={artifact.filename}
-                subtitle={`${artifactLabel(artifact)} · ${formatSize(artifact.size_bytes)}`}
-                digest={artifact.sha256}
-                href={downloadUrl(execution.execution_id, artifact.artifact_id)}
-                onPreview={() => onPreview(artifact)}
-              />
-            ))}
-            {!execution.artifacts.length &&
-              !execution.verification?.inputs?.length && (
-                <p className="empty-inline">暂无文件输入或交付产物</p>
-              )}
-          </section>
-          <section className="trace-card">
-            <div className="card-heading">
-              <span>04 / VERIFICATION GATE</span>
-              {execution.verification?.rule_version && (
-                <code>{execution.verification.rule_version}</code>
-              )}
-            </div>
-            {execution.verification?.checks.map((check, index) => (
-              <div className="check-row" key={`${check.name}-${index}`}>
-                <span
-                  className={
-                    check.passed ? "check-mark pass" : "check-mark fail"
-                  }
-                >
-                  {check.passed ? "✓" : "×"}
-                </span>
-                <div>
-                  <b>{check.name}</b>
-                  <small>
-                    {check.detail ||
-                      `期望 ${formatValue(check.expected)} · 实测 ${formatValue(check.actual)}`}
-                  </small>
-                </div>
-                <strong className={check.passed ? "pass-text" : "fail-text"}>
-                  {check.passed ? "PASS" : "FAIL"}
-                </strong>
-              </div>
-            ))}
-            {!execution.verification?.checks.length && (
-              <p className="empty-inline">当前执行没有文件核验项</p>
-            )}
-            {execution.verification?.artifact_version && (
-              <div className="evidence-digest">
-                <small>ARTIFACT SHA-256</small>
-                <code>{execution.verification.artifact_version}</code>
-              </div>
-            )}
-          </section>
-          {execution.pause_reason && execution.state === "paused" && (
-            <div className="pause-card">
-              <b>执行已暂停</b>
-              <p>{execution.pause_reason}</p>
-            </div>
-          )}
-          {execution.failure_reason && (
-            <div className="failure-card">
-              <b>执行未通过</b>
-              <p>{execution.failure_reason}</p>
-            </div>
-          )}
-        </div>
-      )}
-    </aside>
-  );
-}
-
-function ExecutionControls({
-  execution,
-  pending,
-  onControl,
-}: {
-  execution: Execution;
-  pending: boolean;
-  onControl: (actionName: ExecutionControlAction) => void;
-}) {
-  const actions = executionControlActions(execution);
-  if (!actions.length) return null;
-  const labels: Record<ExecutionControlAction, string> = {
-    pause: "暂停",
-    resume: "继续",
-    cancel: "取消",
-  };
-  return (
-    <div className="execution-controls" aria-label="执行控制">
-      {actions.map((actionName) => (
-        <button
-          key={actionName}
-          type="button"
-          disabled={pending}
-          onClick={() => onControl(actionName)}
-        >
-          {pending ? "处理中" : labels[actionName]}
-        </button>
-      ))}
-    </div>
-  );
-}
-
-function coordinationLabel(phase: Execution["coordination_phase"]): string {
-  const labels = {
-    none: "",
-    pending_intent: "COORDINATING",
-    waiting_handover: "WAITING HANDOVER",
-    executing: "EXECUTING",
-    completed_control: "CONTROL",
-  };
-  return labels[phase];
-}
-
-function completionScopeLabel(scope: Execution["completion_scope"]): string {
-  const labels = {
-    goal_delivery: "GOAL DELIVERY",
-    stage_delivery: "STAGE DELIVERY",
-    control_action: "CONTROL",
-  };
-  return labels[scope];
-}
-
-function artifactLabel(artifact: Artifact): string {
-  const kind = artifact.artifact_kind === "stage" ? "STAGE" : "FINAL";
-  return `${kind} · ${artifact.is_verified ? "VERIFIED" : "UNVERIFIED"}`;
-}
-
-function Resource({
-  title,
-  subtitle,
-  digest,
-  href,
-  onPreview,
-}: {
-  title: string;
-  subtitle: string;
-  digest: string;
-  href: string;
-  onPreview?: () => void;
-}) {
-  return (
-    <div className="resource">
-      <span className="resource-glyph">▤</span>
-      <div>
-        <b>{title}</b>
-        <small>{subtitle}</small>
-        <code>SHA256 · {digest.slice(0, 24)}…</code>
-      </div>
-      {href !== "#" && (
-        <div className="resource-actions">
-          {onPreview && (
-            <button
-              type="button"
-              onClick={onPreview}
-              aria-label={`预览${title}`}
-              title="在线预览"
-            >
-              预览
-            </button>
-          )}
-          <a href={href} aria-label={`下载${title}`} title="下载文件">
-            ↓
-          </a>
-        </div>
-      )}
-    </div>
-  );
-}
-function StateBadge({ execution }: { execution: Execution }) {
-  const status = executionDisplay(execution);
-  return (
-    <span className={`state-badge ${status.tone}`}>
-      <i />
-      {status.badge}
-    </span>
-  );
-}
-function formatValue(value: unknown) {
-  return typeof value === "string"
-    ? value
-    : value == null
-      ? "—"
-      : JSON.stringify(value);
-}
 function formatSize(size: number) {
   return size < 1024 ? `${size} B` : `${(size / 1024).toFixed(1)} KB`;
 }

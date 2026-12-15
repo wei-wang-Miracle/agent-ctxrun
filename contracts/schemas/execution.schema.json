@@ -259,6 +259,40 @@
         }
       }
     },
+    "current_report": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "面向用户的最新阶段性汇报摘要，用于前端实时展示当前进展。",
+      "required": [
+        "phase",
+        "title",
+        "step_index",
+        "started_at"
+      ],
+      "properties": {
+        "phase": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "detail": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "step_index": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "started_at": {
+          "type": "string"
+        }
+      }
+    },
     "replayed": {
       "type": "boolean"
     }

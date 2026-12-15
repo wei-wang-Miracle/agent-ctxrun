@@ -6,7 +6,7 @@ import tempfile
 from typing import Annotated
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, File, Request, Response, UploadFile
+from fastapi import APIRouter, Depends, File, Header, Query, Request, Response, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from api.auth import COOKIE, LIFETIME, identity, sign
@@ -135,6 +135,43 @@ async def submit(session_id: str, body: MessageBody, request: Request, user_id: 
 async def execution(execution_id: str, request: Request, user_id: User):
     """实时同步运行中执行，终态读取本地账本。"""
     return await request.app.state.service.status(user_id, execution_id)
+
+
+@router.get("/executions/{execution_id}/events")
+async def execution_events(
+    execution_id: str,
+    request: Request,
+    user_id: User,
+    after_seq: int = Query(default=0, ge=0),
+    limit: int = Query(default=500, ge=1, le=1000),
+):
+    """校验归属后代理查询 Worker 的阶段性汇报与执行轨迹事件。"""
+    return await request.app.state.service.events(
+        user_id, execution_id, after_seq=after_seq, limit=limit
+    )
+
+
+@router.get("/executions/{execution_id}/stream")
+async def execution_stream(
+    execution_id: str,
+    request: Request,
+    user_id: User,
+    after_seq: int = Query(default=0, ge=0),
+    last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
+):
+    """校验归属后透明透传 Worker SSE 实时事件流。"""
+    stream = await request.app.state.service.stream(
+        user_id, execution_id, after_seq=after_seq, last_event_id=last_event_id
+    )
+    return StreamingResponse(
+        stream.chunks,
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @router.post("/executions/{execution_id}/controls", status_code=202)
