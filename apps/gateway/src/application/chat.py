@@ -193,8 +193,36 @@ class ChatService:
                 "authorized_tools": result.get("authorized_tools") or [],
                 "skills": result.get("skills") or [],
                 "pending_confirmation": result.get("pending_confirmation"),
+                "current_report": result.get("current_report"),
             }
         return synced
+
+    async def events(
+        self, user_id: str, execution_id: str, *, after_seq: int = 0, limit: int = 500
+    ) -> dict:
+        """先校验本地归属，再从 Worker 读取该执行的持久化阶段汇报与轨迹事件。"""
+        await asyncio.to_thread(self.repository.get, user_id, execution_id)
+        events_fn = getattr(self.worker, "events", None)
+        if events_fn is None:
+            return {"execution_id": execution_id, "events": [], "last_seq": after_seq}
+        return await events_fn(user_id, execution_id, after_seq=after_seq, limit=limit)
+
+    async def stream(
+        self,
+        user_id: str,
+        execution_id: str,
+        *,
+        after_seq: int = 0,
+        last_event_id: str | None = None,
+    ):
+        """先校验本地归属，再透明代理 Worker SSE 实时事件流。"""
+        await asyncio.to_thread(self.repository.get, user_id, execution_id)
+        stream_fn = getattr(self.worker, "stream", None)
+        if stream_fn is None:
+            raise WorkerError(501, "worker_stream_unavailable")
+        return await stream_fn(
+            user_id, execution_id, after_seq=after_seq, last_event_id=last_event_id
+        )
 
     async def download(self, user_id: str, execution_id: str, artifact_id: str):
         """仅代理本地或最新同步已发布的最终或阶段产物。"""

@@ -44,6 +44,47 @@ export interface PendingConfirmation {
   side_effect: "read" | "write";
   summary: string;
 }
+export interface CurrentReport {
+  phase: string;
+  title: string;
+  detail?: string | null;
+  step_index: number;
+  started_at: string;
+}
+export interface ExecutionEvent {
+  seq: number;
+  execution_id: string;
+  step_index: number;
+  audience: "user_report" | "trace" | string;
+  event_type: string;
+  phase: string;
+  status: "running" | "succeeded" | "failed" | "paused" | "info" | string;
+  title: string;
+  detail?: string | null;
+  payload: Record<string, unknown>;
+  duration_ms?: number | null;
+  created_at: string;
+}
+export interface ExecutionEventsPage {
+  execution_id: string;
+  events: ExecutionEvent[];
+  last_seq: number;
+}
+export interface ExecutionStreamState {
+  execution_id: string;
+  state: "running" | "paused" | "ended";
+  outcome: "complete" | "incomplete" | "failed" | "canceled" | null;
+  used_model_steps: number;
+  max_model_steps: number;
+  current_report?: CurrentReport | null;
+  pause_reason?: string | null;
+  failure_reason?: string | null;
+}
+export interface StreamDeltaPayload {
+  execution_id: string;
+  step_index: number;
+  delta: string;
+}
 export interface Execution {
   execution_id: string;
   request_id: string;
@@ -62,6 +103,7 @@ export interface Execution {
   failure_reason: string | null;
   pause_reason?: string | null;
   pending_confirmation?: PendingConfirmation | null;
+  current_report?: CurrentReport | null;
   authorized_tools?: string[];
   skills?: Array<{ skill_id: string; version?: string; sha256?: string; display_name?: string }>;
   artifacts: Artifact[];
@@ -142,4 +184,101 @@ export function post<T>(path: string, body: unknown, signal?: AbortSignal) {
 
 export function downloadUrl(executionId: string, artifactId: string) {
   return `/api/executions/${encodeURIComponent(executionId)}/artifacts/${encodeURIComponent(artifactId)}/download`;
+}
+
+export function fetchExecutionEvents(
+  executionId: string,
+  afterSeq = 0,
+  limit = 500,
+  signal?: AbortSignal,
+): Promise<ExecutionEventsPage> {
+  return api<ExecutionEventsPage>(
+    `/executions/${encodeURIComponent(executionId)}/events?after_seq=${afterSeq}&limit=${limit}`,
+    { signal },
+  );
+}
+
+export interface ExecutionStreamCallbacks {
+  afterSeq?: number;
+  signal: AbortSignal;
+  onTraceEvent?: (event: ExecutionEvent) => void;
+  onAnswerDelta?: (payload: StreamDeltaPayload) => void;
+  onThinkingDelta?: (payload: StreamDeltaPayload) => void;
+  onState?: (state: ExecutionStreamState) => void;
+  onError?: (error: unknown) => void;
+}
+
+/** 消费 Gateway 透明代理的 SSE 实时事件流，按标准空行边界解析跨 chunk 分片。 */
+export async function consumeExecutionStream(
+  executionId: string,
+  callbacks: ExecutionStreamCallbacks,
+): Promise<void> {
+  const afterSeq = callbacks.afterSeq ?? 0;
+  const response = await fetch(
+    `/api/executions/${encodeURIComponent(executionId)}/stream?after_seq=${afterSeq}`,
+    {
+      method: "GET",
+      credentials: "same-origin",
+      headers: {
+        Accept: "text/event-stream",
+        ...(afterSeq > 0 ? { "Last-Event-ID": String(afterSeq) } : {}),
+      },
+      signal: callbacks.signal,
+    },
+  );
+  if (!response.ok || !response.body) {
+    throw new ApiError(response.status, `事件流连接失败（${response.status}）`);
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
+
+  const dispatchBlock = (rawBlock: string) => {
+    const lines = rawBlock.split(/\r?\n/);
+    let eventName = "message";
+    const dataLines: string[] = [];
+    for (const line of lines) {
+      if (!line || line.startsWith(":")) continue;
+      if (line.startsWith("event:")) {
+        eventName = line.slice(6).trim();
+      } else if (line.startsWith("data:")) {
+        dataLines.push(line.slice(5).trimStart());
+      }
+    }
+    if (!dataLines.length) return;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(dataLines.join("\n"));
+    } catch {
+      return;
+    }
+    if (eventName === "trace_event") {
+      callbacks.onTraceEvent?.(parsed as ExecutionEvent);
+    } else if (eventName === "answer_delta") {
+      callbacks.onAnswerDelta?.(parsed as StreamDeltaPayload);
+    } else if (eventName === "thinking_delta") {
+      callbacks.onThinkingDelta?.(parsed as StreamDeltaPayload);
+    } else if (eventName === "execution_state") {
+      callbacks.onState?.(parsed as ExecutionStreamState);
+    }
+  };
+
+  try {
+    while (!callbacks.signal.aborted) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const blocks = buffer.split(/\r?\n\r?\n/);
+      buffer = blocks.pop() ?? "";
+      for (const block of blocks) {
+        if (block.trim()) dispatchBlock(block);
+      }
+    }
+    if (buffer.trim()) {
+      dispatchBlock(buffer);
+    }
+  } finally {
+    reader.releaseLock();
+  }
 }

@@ -6,10 +6,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 
 from application.ports.model import (
     ModelFinishReason,
@@ -64,6 +64,98 @@ class LangChainOpenAICompatibleModel(ModelPort):
             tool_calls=tool_calls,
             output_tokens=_output_tokens(response),
             raw_finish_reason=str(raw_finish_reason) if raw_finish_reason is not None else None,
+            reasoning=_reasoning_content(response),
+        )
+
+    async def generate_stream(
+        self,
+        messages: Sequence[ModelMessage],
+        tools: Sequence[ToolDefinition] = (),
+        max_output_tokens: int | None = None,
+        *,
+        on_text_delta: Callable[[str], None] | None = None,
+        on_reasoning_delta: Callable[[str], None] | None = None,
+    ) -> ModelTurnResult:
+        """
+        功能：以流式方式执行一轮模型推理，边接收供应商分片边回调增量文本与思考内容。
+        作用：让前端实时呈现打字机正文与思考进度，同时在流结束时返回与 `generate()` 完全同构的权威 `ModelTurnResult`。
+        """
+        provider_messages = [_to_langchain_message(message) for message in messages]
+        call_options: dict[str, Any] = {}
+        if tools:
+            call_options["tools"] = [_to_openai_tool(tool) for tool in tools]
+        if max_output_tokens is not None:
+            call_options["max_tokens"] = max_output_tokens
+
+        runnable = self._chat_model.bind(**call_options) if call_options else self._chat_model
+        astream = getattr(runnable, "astream", None)
+        if astream is None:
+            result = await self.generate(messages, tools, max_output_tokens)
+            if on_reasoning_delta is not None and result.reasoning:
+                on_reasoning_delta(result.reasoning)
+            if on_text_delta is not None and result.content and not result.tool_calls:
+                on_text_delta(result.content)
+            return result
+
+        aggregated: AIMessageChunk | AIMessage | None = None
+        reasoning_parts: list[str] = []
+        seen_tool_chunk = False
+        try:
+            async for chunk in astream(provider_messages):
+                if not isinstance(chunk, (AIMessageChunk, AIMessage)):
+                    continue
+                chunk_reasoning = _reasoning_content(chunk)
+                if chunk_reasoning:
+                    reasoning_parts.append(chunk_reasoning)
+                    if on_reasoning_delta is not None:
+                        on_reasoning_delta(chunk_reasoning)
+                if getattr(chunk, "tool_call_chunks", None) or getattr(chunk, "tool_calls", None):
+                    seen_tool_chunk = True
+                chunk_text = _text_content(chunk.content)
+                if chunk_text and not seen_tool_chunk and on_text_delta is not None:
+                    on_text_delta(chunk_text)
+                if aggregated is None:
+                    aggregated = chunk
+                elif isinstance(aggregated, AIMessageChunk) and isinstance(chunk, AIMessageChunk):
+                    aggregated = aggregated + chunk
+                else:
+                    aggregated = chunk
+        except Exception:
+            # 部分兼容网关或本地 Mock 仅返回非流式 JSON；若尚未收到任何有效流分片则透明回退整包调用。
+            if aggregated is not None:
+                raise
+            result = await self.generate(messages, tools, max_output_tokens)
+            if on_reasoning_delta is not None and result.reasoning:
+                on_reasoning_delta(result.reasoning)
+            if on_text_delta is not None and result.content and not result.tool_calls:
+                on_text_delta(result.content)
+            return result
+
+        if aggregated is None:
+            result = await self.generate(messages, tools, max_output_tokens)
+            if on_reasoning_delta is not None and result.reasoning:
+                on_reasoning_delta(result.reasoning)
+            if on_text_delta is not None and result.content and not result.tool_calls:
+                on_text_delta(result.content)
+            return result
+
+        raw_finish_reason = aggregated.response_metadata.get("finish_reason")
+        finish_reason = _finish_reason(raw_finish_reason, aggregated)
+        tool_calls = tuple(
+            ToolCallProposal(
+                call_id=str(call.get("id") or ""),
+                tool_name=str(call["name"]),
+                arguments=call.get("args") if isinstance(call.get("args"), Mapping) else {},
+            )
+            for call in aggregated.tool_calls
+        )
+        return ModelTurnResult(
+            content=_text_content(aggregated.content),
+            finish_reason=finish_reason,
+            tool_calls=tool_calls,
+            output_tokens=_output_tokens(aggregated),
+            raw_finish_reason=str(raw_finish_reason) if raw_finish_reason is not None else None,
+            reasoning="".join(reasoning_parts) or _reasoning_content(aggregated),
         )
 
     async def close(self) -> None:
@@ -143,5 +235,23 @@ def _text_content(content: str | list[Any]) -> str:
     return "".join(
         block["text"]
         for block in content
-        if isinstance(block, Mapping) and isinstance(block.get("text"), str)
+        if isinstance(block, Mapping) and isinstance(block.get("text"), str) and block.get("type") != "thinking"
     )
+
+
+def _reasoning_content(message: AIMessage | AIMessageChunk) -> str:
+    """兼容 DeepSeek/OpenAI 兼容思考模型，从响应附加字段或 thinking 块提取推理过程。"""
+    kwargs = getattr(message, "additional_kwargs", None)
+    if isinstance(kwargs, Mapping):
+        for key in ("reasoning_content", "reasoning"):
+            value = kwargs.get(key)
+            if isinstance(value, str) and value:
+                return value
+    if isinstance(message.content, list):
+        parts = [
+            str(block.get("thinking") or block.get("text") or "")
+            for block in message.content
+            if isinstance(block, Mapping) and block.get("type") == "thinking"
+        ]
+        return "".join(parts)
+    return ""

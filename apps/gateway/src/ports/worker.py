@@ -21,12 +21,30 @@ class Download:
     content_type: str = "text/csv; charset=utf-8"
 
 
+@dataclass
+class EventStream:
+    """携带上游 Worker SSE 字节流，供 Gateway 透明流式转发。"""
+
+    chunks: AsyncIterator[bytes]
+
+
 class WorkerClientPort(Protocol):
     """业务只依赖 Worker 公共能力。"""
 
     async def status(self) -> dict: ...
     async def create(self, user_id: str, body: dict) -> dict: ...
     async def get(self, user_id: str, execution_id: str) -> dict: ...
+    async def events(
+        self, user_id: str, execution_id: str, *, after_seq: int = 0, limit: int = 500
+    ) -> dict: ...
+    async def stream(
+        self,
+        user_id: str,
+        execution_id: str,
+        *,
+        after_seq: int = 0,
+        last_event_id: str | None = None,
+    ) -> EventStream: ...
     async def control(self, user_id: str, execution_id: str, body: dict) -> dict: ...
     async def test_run_tool(self, user_id: str, tool_id: str, body: dict) -> dict: ...
     async def upload(self, user_id: str, filename: str, data: bytes | BinaryIO) -> dict: ...

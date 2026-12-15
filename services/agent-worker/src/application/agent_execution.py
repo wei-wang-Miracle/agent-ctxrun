@@ -18,6 +18,7 @@ from typing import Any
 from uuid import uuid4
 
 from application.execution import DRAIN_TIMEOUT_SECONDS, record_model_dispatch, run_with_lease
+from application.ports.execution_events import ExecutionEventBusPort, ExecutionStreamFrame
 from application.ports.execution_graph import ExecutionGraphPort, ExecutionGraphResult
 from application.ports.execution_repository import (
     CommitStepCommand,
@@ -39,6 +40,7 @@ from application.verification import (
 from core.batching import CoverageRange, merge_coverage_ranges, split_complete_records
 from core.budget import BudgetUsage, StepBudgetPolicy, evaluate_step_budget_exit
 from core.capabilities import ExternalToolPermission, SkillBinding, check_external_tool_authorization
+from core.events import ExecutionEventInput, build_current_report
 from core.http_tool_safety import (
     check_registered_tool_authorization,
     parse_registered_tool_token,
@@ -146,8 +148,9 @@ class AgentExecutionRunner:
         batch_threshold_bytes: int = 256 * 1024,
         batch_chunk_bytes: int = 64 * 1024,
         max_stage_artifact_bytes: int | None = None,
+        event_bus: ExecutionEventBusPort | None = None,
     ) -> None:
-        """注入业务账本、统一执行图、可选对象存储（无 `files` 模式可为空）、Skill 注册表与外部工具。"""
+        """注入业务账本、统一执行图、可选对象存储（无 `files` 模式可为空）、Skill 注册表、外部工具与事件总线。"""
         self.repository = repository
         self.graph = graph
         self.store = store
@@ -162,7 +165,79 @@ class AgentExecutionRunner:
         self.batch_threshold_bytes = batch_threshold_bytes
         self.batch_chunk_bytes = batch_chunk_bytes
         self.max_stage_artifact_bytes = max_stage_artifact_bytes
+        self.event_bus = event_bus
         self._holder = uuid4().hex
+
+    async def _record_event(self, event: ExecutionEventInput) -> dict[str, Any] | None:
+        """
+        功能：将执行事件写入业务账本并广播到实时事件总线。
+        作用：保证落库先于通知，断线重连后始终能通过 `seq` 从数据库完整补拉。
+        """
+        append_fn = getattr(self.repository, "append_event", None)
+        if append_fn is None:
+            return None
+        saved = await append_fn(event)
+        if self.event_bus is not None:
+            self.event_bus.publish(
+                event.execution_id,
+                ExecutionStreamFrame(
+                    event="trace_event",
+                    data=saved.to_dict(),
+                    event_id=saved.seq,
+                ),
+            )
+        return build_current_report(saved) if saved.audience == "user_report" else None
+
+    def _publish_stream_delta(self, execution_id: str, kind: str, step_index: int, delta: str) -> None:
+        """通过内存事件总线广播瞬时模型流式增量（不写数据库，避免高频写入阻塞短事务）。"""
+        if self.event_bus is None or not delta:
+            return
+        event_name = "thinking_delta" if kind == "thinking" else "answer_delta"
+        self.event_bus.publish(
+            execution_id,
+            ExecutionStreamFrame(
+                event=event_name,
+                data={
+                    "execution_id": execution_id,
+                    "step_index": step_index,
+                    "delta": delta,
+                },
+                event_id=None,
+            ),
+        )
+
+    def _publish_execution_state(
+        self,
+        *,
+        execution_id: str,
+        state: str,
+        outcome: str | None,
+        used_model_steps: int,
+        max_model_steps: int,
+        current_report: dict[str, Any] | None = None,
+        pause_reason: str | None = None,
+        failure_reason: str | None = None,
+    ) -> None:
+        """向在线 SSE 订阅者推送执行生命周期状态变更帧。"""
+        if self.event_bus is None:
+            return
+        self.event_bus.publish(
+            execution_id,
+            ExecutionStreamFrame(
+                event="execution_state",
+                data={
+                    "execution_id": execution_id,
+                    "state": state,
+                    "outcome": outcome,
+                    "used_model_steps": used_model_steps,
+                    "max_model_steps": max_model_steps,
+                    "current_report": current_report,
+                    "pause_reason": pause_reason,
+                    "failure_reason": failure_reason,
+                },
+                event_id=None,
+            ),
+        )
 
     async def run_execution(self, execution_id: str) -> None:
         """
@@ -853,6 +928,22 @@ class AgentExecutionRunner:
                     invoke_kwargs["authorize_registered_tool"] = authorize_registered_tool
                     if self.http_tool_executor is not None:
                         invoke_kwargs["execute_registered_tool"] = execute_registered_tool
+                if hasattr(self.repository, "append_event"):
+                    async def _emit_graph_event(event: ExecutionEventInput) -> None:
+                        await self._record_event(event)
+
+                    invoke_kwargs["emit_event"] = _emit_graph_event
+                if self.event_bus is not None:
+                    invoke_kwargs["emit_stream_delta"] = (
+                        lambda kind, step_idx, delta: self._publish_stream_delta(
+                            execution.execution_id, kind, step_idx, delta
+                        )
+                    )
+                    invoke_kwargs["should_stream_model"] = (
+                        lambda: self.event_bus.has_subscribers(execution.execution_id)
+                        if self.event_bus is not None
+                        else False
+                    )
 
                 result = await self.graph.invoke(
                     effective_execution, effective_inputs, plan, record_dispatch, begin_tool, finish_tool,
@@ -880,6 +971,20 @@ class AgentExecutionRunner:
                         used_model_steps=used,
                         reason=result.paused_reason,
                         pending_confirmation=getattr(result, "pending_confirmation", None),
+                    )
+                    latest_report = (
+                        await self.repository.get_latest_user_report(execution.execution_id)
+                        if hasattr(self.repository, "get_latest_user_report")
+                        else None
+                    )
+                    self._publish_execution_state(
+                        execution_id=execution.execution_id,
+                        state=ExecutionState.PAUSED.value,
+                        outcome=None,
+                        used_model_steps=used,
+                        max_model_steps=execution.max_model_steps,
+                        current_report=latest_report,
+                        pause_reason=result.paused_reason,
                     )
                     return
                 if result.candidate is not None or result.delivered_artifacts or (result.final_answer and effective_inputs and self.store is not None):
@@ -1128,7 +1233,44 @@ class AgentExecutionRunner:
                     None,
                     expected_intent_version=execution.intent_version,
                 )
-        await self.repository.commit_execution_step(
+        if evidences:
+            passed_count = sum(1 for item in evidences if item.is_passed)
+            await self._record_event(
+                ExecutionEventInput(
+                    execution_id=execution.execution_id,
+                    step_index=used,
+                    audience="trace",
+                    event_type="verification_finished",
+                    phase="verifying",
+                    status="succeeded" if passed_count == len(evidences) else "failed",
+                    title=f"独立核验完成（{passed_count}/{len(evidences)} 项通过）",
+                    payload={
+                        "passed": passed_count == len(evidences),
+                        "passed_count": passed_count,
+                        "total_count": len(evidences),
+                    },
+                )
+            )
+        if is_complete and artifact_records:
+            for item in artifact_records:
+                await self._record_event(
+                    ExecutionEventInput(
+                        execution_id=execution.execution_id,
+                        step_index=used,
+                        audience="trace",
+                        event_type="artifact_published",
+                        phase="done",
+                        status="succeeded",
+                        title=f"已发布交付产物：{item.get('filename', 'artifact')}",
+                        payload={
+                            "artifact_id": item.get("artifact_id"),
+                            "filename": item.get("filename"),
+                            "role": item.get("role", "primary"),
+                            "size_bytes": item.get("size_bytes", 0),
+                        },
+                    )
+                )
+        commit_outcome = await self.repository.commit_execution_step(
             CommitStepCommand(
                 execution.execution_id,
                 execution.epoch,
@@ -1142,6 +1284,37 @@ class AgentExecutionRunner:
                 verification=verification_record if is_complete else None,
             )
         )
+        if getattr(commit_outcome, "status", None) and commit_outcome.status.value == "committed":
+            end_title_map = {
+                ExecutionOutcome.COMPLETE: "已完成任务并整理答复",
+                ExecutionOutcome.INCOMPLETE: "已达到步数上限，保留当前阶段进展",
+                ExecutionOutcome.CANCELED: "任务已按指令取消",
+                ExecutionOutcome.FAILED: "任务未能通过核验或执行受阻",
+            }
+            end_phase = "done" if is_complete else ("failed" if transition.outcome in (ExecutionOutcome.FAILED, ExecutionOutcome.CANCELED) else "paused")
+            end_status = "succeeded" if is_complete else ("failed" if transition.outcome in (ExecutionOutcome.FAILED, ExecutionOutcome.CANCELED) else "paused")
+            end_report = await self._record_event(
+                ExecutionEventInput(
+                    execution_id=execution.execution_id,
+                    step_index=used,
+                    audience="user_report",
+                    event_type="execution_ended",
+                    phase=end_phase,
+                    status=end_status,
+                    title=end_title_map.get(transition.outcome, "执行已结束"),
+                    detail=None if is_complete else failure,
+                    payload={"outcome": transition.outcome.value if transition.outcome else None, "used_model_steps": used},
+                )
+            )
+            self._publish_execution_state(
+                execution_id=execution.execution_id,
+                state=transition.state.value,
+                outcome=transition.outcome.value if transition.outcome else None,
+                used_model_steps=used,
+                max_model_steps=execution.max_model_steps,
+                current_report=end_report,
+                failure_reason=None if is_complete else failure,
+            )
 
     async def _store_result(
         self,

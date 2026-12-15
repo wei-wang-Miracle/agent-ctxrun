@@ -1,12 +1,13 @@
 """纯内存 A 阶段替身，CSV 产物和核验均处理真实字节。"""
 
 import csv
+from datetime import datetime, timezone
 import hashlib
 import io
 import json
 from uuid import uuid4
 
-from ports.worker import Download, WorkerError
+from ports.worker import Download, EventStream, WorkerError
 
 csv.field_size_limit(2 * 1024 * 1024)
 
@@ -83,6 +84,7 @@ class MockPhaseAWorkerClient:
                 raise WorkerError(404, "not_found")
             inputs.append(self.files[user_id, file_id])
         execution_id = str(uuid4())
+        now = datetime.now(timezone.utc).isoformat()
         result = {
             "execution_id": execution_id,
             "request_id": body["request_id"],
@@ -93,6 +95,13 @@ class MockPhaseAWorkerClient:
             "failure_reason": None,
             "artifacts": [],
             "verification": None,
+            "current_report": {
+                "phase": "preparing",
+                "title": "正在理解需求并规划执行",
+                "detail": None,
+                "step_index": 0,
+                "started_at": now,
+            },
         }
         self.executions[execution_id] = {
             "user_id": user_id,
@@ -100,6 +109,22 @@ class MockPhaseAWorkerClient:
             "inputs": inputs,
             "polls": 0,
             "result": result,
+            "events": [
+                {
+                    "seq": 1,
+                    "execution_id": execution_id,
+                    "step_index": 1,
+                    "audience": "user_report",
+                    "event_type": "stage_report",
+                    "phase": "preparing",
+                    "status": "running",
+                    "title": "正在理解需求并规划执行",
+                    "detail": None,
+                    "payload": {},
+                    "duration_ms": None,
+                    "created_at": now,
+                }
+            ],
         }
         self.requests[key] = (digest, execution_id)
         return {"execution_id": execution_id, "state": "running", "replayed": False}
@@ -125,7 +150,33 @@ class MockPhaseAWorkerClient:
             state="ended",
             outcome="complete",
             final_answer="Mock A-Stage 已完成。收到目标：" + record["body"]["goal"],
+            current_report={
+                "phase": "done",
+                "title": "已完成任务并整理答复",
+                "detail": None,
+                "step_index": result["progress"]["used_model_steps"],
+                "started_at": datetime.now(timezone.utc).isoformat(),
+            },
         )
+        events = record.setdefault("events", [])
+        if not any(ev.get("event_type") == "execution_ended" for ev in events):
+            next_seq = (events[-1]["seq"] if events else 0) + 1
+            events.append(
+                {
+                    "seq": next_seq,
+                    "execution_id": execution_id,
+                    "step_index": result["progress"]["used_model_steps"],
+                    "audience": "user_report",
+                    "event_type": "execution_ended",
+                    "phase": "done",
+                    "status": "succeeded",
+                    "title": "已完成任务并整理答复",
+                    "detail": None,
+                    "payload": {"outcome": "complete"},
+                    "duration_ms": 120,
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                }
+            )
         if record["inputs"]:
             goal = record["body"]["goal"]
             if any(k in goal for k in ("追加", "合并", "模拟假核验")) and not any(
@@ -293,6 +344,56 @@ class MockPhaseAWorkerClient:
                 yield data[offset : offset + 65536]
 
         return Download(chunks())
+
+    async def events(
+        self, user_id: str, execution_id: str, *, after_seq: int = 0, limit: int = 500
+    ) -> dict:
+        """返回模拟执行的阶段汇报与轨迹事件。"""
+        record = self.owned(user_id, execution_id)
+        rows = [item for item in record.get("events", []) if item["seq"] > after_seq][:limit]
+        last_seq = rows[-1]["seq"] if rows else after_seq
+        return {"execution_id": execution_id, "events": rows, "last_seq": last_seq}
+
+    async def stream(
+        self,
+        user_id: str,
+        execution_id: str,
+        *,
+        after_seq: int = 0,
+        last_event_id: str | None = None,
+    ) -> EventStream:
+        """模拟 SSE 推送：先补发事件并推进模拟执行状态，终态后收尾。"""
+        self.owned(user_id, execution_id)
+        cursor = after_seq
+        if last_event_id and last_event_id.strip().isdigit():
+            cursor = max(cursor, int(last_event_id.strip()))
+
+        async def chunks():
+            current = await self.get(user_id, execution_id)
+            if current["state"] == "running":
+                current = await self.get(user_id, execution_id)
+            page = await self.events(user_id, execution_id, after_seq=cursor)
+            for ev in page["events"]:
+                yield (
+                    f"id: {ev['seq']}\nevent: trace_event\n"
+                    f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
+                ).encode("utf-8")
+            state_payload = {
+                "execution_id": execution_id,
+                "state": current["state"],
+                "outcome": current["outcome"],
+                "used_model_steps": current["progress"]["used_model_steps"],
+                "max_model_steps": current["progress"]["max_model_steps"],
+                "current_report": current.get("current_report"),
+                "pause_reason": current.get("pause_reason"),
+                "failure_reason": current.get("failure_reason"),
+            }
+            yield (
+                f"event: execution_state\n"
+                f"data: {json.dumps(state_payload, ensure_ascii=False)}\n\n"
+            ).encode("utf-8")
+
+        return EventStream(chunks())
 
     async def close(self):
         """替身没有外部连接。"""

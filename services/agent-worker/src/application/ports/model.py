@@ -89,6 +89,7 @@ class ModelTurnResult:
     tool_calls: tuple[ToolCallProposal, ...] = ()
     output_tokens: int = 0
     raw_finish_reason: str | None = None
+    reasoning: str = ""
 
 
 class ModelPort(Protocol):

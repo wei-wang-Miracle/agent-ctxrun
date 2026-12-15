@@ -18,6 +18,7 @@ import logging
 import mimetypes
 import posixpath
 import re
+import time
 from typing import TypedDict
 from uuid import uuid4
 
@@ -43,6 +44,12 @@ from application.ports.tool_registry import RegisteredToolSpec
 from application.verification import FileTaskPlan
 from core.budget import BudgetUsage, StepBudgetPolicy, check_step_dispatch_budget
 from core.capabilities import ExternalToolPermission, wrap_untrusted_external_text
+from core.events import (
+    ExecutionEventInput,
+    classify_tool_report,
+    sanitize_tool_arguments,
+    truncate_preview,
+)
 from core.http_tool_safety import InvalidToolRequestError, render_safe_http_request
 from core.context_budget import (
     DEFAULT_TOOL_OUTPUT_CHAR_LIMIT,
@@ -57,6 +64,12 @@ logger = logging.getLogger(__name__)
 _MAX_ARTIFACT_BYTES = 64 * 1024 * 1024
 _DEFAULT_MAX_INPUT_CHARS = 120_000
 _CONTINUATION_CHUNK_NAME = "length_continuation_chunk"
+_STAGE_REPORT_GUIDANCE = (
+    "多步调用工具时，当你取得阶段性发现、判断某材料是否核心或是否符合要求、或决定调整查证方向，"
+    "请在发出工具调用的同时附带一句简短中文阶段汇报（说清「查到了什么 / 怎么判断 / 接下来做什么」，"
+    "例如「已找到关键制度《…》，现继续核对原文条款」或「当前结果未涵盖所需细则，改查另一知识库」）；"
+    "连续重复读取或琐碎中间操作无需汇报，也不要复述工具名和参数。"
+)
 _SCRIPT_SUFFIXES = {".py", ".sh", ".bash", ".zsh"}
 _SCRATCH_SUFFIXES = {".txt", ".log", ".tmp", ".bak", ".out"}
 _REPORT_SUFFIXES = {".md", ".pdf", ".docx", ".pptx", ".html", ".htm", ".xlsx"}
@@ -331,11 +344,85 @@ class UnifiedExecutionGraph:
         registered_tools: Sequence[RegisteredToolSpec] = (),
         authorize_registered_tool: Callable[[str], Awaitable[tuple[bool, RegisteredToolSpec | None, str]]] | None = None,
         execute_registered_tool: Callable[[RegisteredToolSpec, dict, str], Awaitable[object]] | None = None,
+        emit_event: Callable[[ExecutionEventInput], Awaitable[None]] | None = None,
+        emit_stream_delta: Callable[[str, int, str], None] | None = None,
+        should_stream_model: Callable[[], bool] | None = None,
     ) -> ExecutionGraphResult:
         """
         功能：按统一执行循环推进任务并返回文本答复、可选交付字节、步数与暂停原因。
         """
         used = execution.used_model_steps
+        last_report_key: tuple[str, str] | None = None
+
+        async def _emit(
+            *,
+            step_index: int,
+            audience: str,
+            event_type: str,
+            phase: str,
+            status: str,
+            title: str,
+            detail: str | None = None,
+            payload: dict | None = None,
+            duration_ms: int | None = None,
+        ) -> None:
+            """发射脱敏执行轨迹或阶段汇报事件；非核心观测失败不影响主任务推进。"""
+            if emit_event is None:
+                return
+            try:
+                await emit_event(
+                    ExecutionEventInput(
+                        execution_id=execution.execution_id,
+                        step_index=step_index,
+                        audience=audience,
+                        event_type=event_type,
+                        phase=phase,
+                        status=status,
+                        title=title,
+                        detail=detail,
+                        payload=payload,
+                        duration_ms=duration_ms,
+                    )
+                )
+            except Exception:
+                logger.warning("写入执行轨迹事件失败，跳过以免影响主循环", exc_info=True)
+
+        async def _emit_report(
+            *,
+            step_index: int,
+            phase: str,
+            title: str,
+            status: str = "running",
+            detail: str | None = None,
+            payload: dict | None = None,
+            report_kind: str = "activity",
+            force: bool = False,
+        ) -> None:
+            """
+            面向用户的阶段汇报发射器：
+            - `report_kind="milestone"`：模型结论型阶段汇报与阻塞确认，沉淀为对话区阶段结论列表；
+            - `report_kind="activity"`：确定性兜底动作，仅用于运行中顶部实时状态提示，不污染里程碑列表。
+            """
+            nonlocal last_report_key
+            clean_title = title.strip()[:160]
+            if not clean_title:
+                return
+            key = (report_kind, phase, clean_title)
+            if not force and last_report_key == key:
+                return
+            last_report_key = key
+            merged_payload = dict(payload or {})
+            merged_payload["report_kind"] = report_kind
+            await _emit(
+                step_index=step_index,
+                audience="user_report",
+                event_type="stage_report",
+                phase=phase,
+                status=status,
+                title=clean_title,
+                detail=detail,
+                payload=merged_payload,
+            )
         verified_candidate: bytes | None = None
         candidate_filename: str | None = None
         candidate_content_type: str | None = None
@@ -574,12 +661,49 @@ class UnifiedExecutionGraph:
                             await next_step(messages, True, force_persist=True)
                             return {"messages": [asdict(message) for message in messages], "done": True}
                     used += 1
-                    if check_interrupt is None:
-                        result = await self.model.generate(model_messages, active_tools, self.max_tokens)
-                    else:
-                        model_task = asyncio.create_task(
-                            self.model.generate(model_messages, active_tools, self.max_tokens)
+                    current_step = used
+                    step_started_at = time.monotonic()
+                    if current_step == 1 and last_report_key is None:
+                        await _emit_report(
+                            step_index=current_step,
+                            phase="preparing",
+                            title="正在理解需求并规划执行",
                         )
+                    await _emit(
+                        step_index=current_step,
+                        audience="trace",
+                        event_type="model_step_started",
+                        phase="thinking",
+                        status="running",
+                        title=f"第 {current_step} 步 · 模型推理",
+                        payload={
+                            "step_index": current_step,
+                            "message_count": len(model_messages),
+                            "tool_count": len(active_tools),
+                        },
+                    )
+
+                    async def _call_model():
+                        stream_fn = getattr(self.model, "generate_stream", None)
+                        want_stream = (
+                            stream_fn is not None
+                            and emit_stream_delta is not None
+                            and (should_stream_model is None or should_stream_model())
+                        )
+                        if want_stream:
+                            return await stream_fn(
+                                model_messages,
+                                active_tools,
+                                self.max_tokens,
+                                on_text_delta=lambda delta: emit_stream_delta("answer", current_step, delta),
+                                on_reasoning_delta=lambda delta: emit_stream_delta("thinking", current_step, delta),
+                            )
+                        return await self.model.generate(model_messages, active_tools, self.max_tokens)
+
+                    if check_interrupt is None:
+                        result = await _call_model()
+                    else:
+                        model_task = asyncio.create_task(_call_model())
                         interrupted = False
                         try:
                             while not model_task.done():
@@ -607,8 +731,45 @@ class UnifiedExecutionGraph:
                                 model_task.cancel()
                                 await asyncio.gather(model_task, return_exceptions=True)
 
+                    model_duration_ms = int((time.monotonic() - step_started_at) * 1000)
+                    thinking_preview, thinking_truncated = truncate_preview(getattr(result, "reasoning", ""), limit=1200)
+                    content_preview, content_truncated = truncate_preview(result.content, limit=800)
+                    await _emit(
+                        step_index=current_step,
+                        audience="trace",
+                        event_type="model_step_finished",
+                        phase="thinking",
+                        status="succeeded" if result.finish_reason in (ModelFinishReason.STOP, ModelFinishReason.TOOL_CALLS) else "info",
+                        title=f"第 {current_step} 步 · 模型推理完成",
+                        detail=(
+                            f"提议调用 {len(result.tool_calls)} 个工具"
+                            if result.finish_reason == ModelFinishReason.TOOL_CALLS
+                            else ("生成答复正文" if result.finish_reason == ModelFinishReason.STOP else f"结束原因：{result.finish_reason.value}")
+                        ),
+                        payload={
+                            "step_index": current_step,
+                            "finish_reason": result.finish_reason.value,
+                            "output_tokens": result.output_tokens,
+                            "tool_call_count": len(result.tool_calls),
+                            "thinking_summary": thinking_preview or None,
+                            "thinking_truncated": thinking_truncated,
+                            "content_preview": content_preview or None,
+                            "content_truncated": content_truncated,
+                        },
+                        duration_ms=model_duration_ms,
+                    )
+
                     # 1. 模型输出因达到最大长度被截断（finish_reason == length）
                     if result.finish_reason == ModelFinishReason.LENGTH:
+                        await _emit(
+                            step_index=current_step,
+                            audience="trace",
+                            event_type="guard_notice",
+                            phase="working",
+                            status="info",
+                            title="输出达到单轮长度上限，自动续写中",
+                            payload={"kind": "max_tokens_continuation", "had_tool_calls": bool(result.tool_calls)},
+                        )
                         if result.tool_calls:
                             messages.append(
                                 ModelMessage(
@@ -644,9 +805,46 @@ class UnifiedExecutionGraph:
                         messages.append(
                             ModelMessage(ModelRole.ASSISTANT, result.content, calls)
                         )
+                        model_narrated = False
+                        narration = " ".join(result.content.strip().split())
+                        if narration:
+                            # 模型主动说出的阶段说明最贴近业务语义，优先作为面向用户的阶段性汇报
+                            first_tool = calls[0].tool_name if calls else ""
+                            first_kind = (
+                                "registered_http"
+                                if first_tool in registered_tool_map
+                                else ("external" if first_tool in _EXTERNAL_TOOL_PERMISSIONS else "builtin")
+                            )
+                            first_display = (
+                                registered_tool_map[first_tool].display_name
+                                if first_tool in registered_tool_map
+                                else None
+                            )
+                            inferred_phase, _ = classify_tool_report(
+                                first_tool,
+                                tool_kind=first_kind,
+                                display_name=first_display,
+                            )
+                            await _emit_report(
+                                step_index=current_step,
+                                phase=inferred_phase,
+                                title=narration[:160],
+                                report_kind="milestone",
+                                force=True,
+                            )
+                            model_narrated = True
                         for idx, c in enumerate(calls):
                             action_id = uuid4().hex
+                            tool_started_at = time.monotonic()
+                            tool_display_name: str | None = None
+                            tool_kind = "builtin"
+                            tool_ok = True
+                            tool_exit_code: int | None = None
+                            tool_status_code: int | None = None
+                            sanitized_args = sanitize_tool_arguments(c.arguments)
                             if c.tool_name in _EXTERNAL_TOOL_PERMISSIONS:
+                                tool_kind = "external"
+                                tool_phase, fallback_title = classify_tool_report(c.tool_name, tool_kind=tool_kind)
                                 perm = _EXTERNAL_TOOL_PERMISSIONS[c.tool_name]
                                 has_perm = (
                                     await authorize_external_tool(perm)
@@ -655,6 +853,14 @@ class UnifiedExecutionGraph:
                                 )
                                 if not has_perm:
                                     paused_reason = f"缺少外部工具权限：{perm.value}"
+                                    await _emit_report(
+                                        step_index=current_step,
+                                        phase="paused",
+                                        status="paused",
+                                        title=paused_reason,
+                                        report_kind="milestone",
+                                        force=True,
+                                    )
                                     _pad_unanswered_tool_calls(
                                         messages,
                                         calls,
@@ -670,6 +876,23 @@ class UnifiedExecutionGraph:
                                         "1: 工具调用因并发抢占或控制指令终止",
                                     )
                                     return await next_step(messages, True, force_persist=True)
+                                if not model_narrated:
+                                    await _emit_report(step_index=current_step, phase=tool_phase, title=fallback_title)
+                                await _emit(
+                                    step_index=current_step,
+                                    audience="trace",
+                                    event_type="tool_started",
+                                    phase=tool_phase,
+                                    status="running",
+                                    title=f"调用外部工具 · {c.tool_name}",
+                                    payload={
+                                        "action_id": action_id,
+                                        "tool_name": c.tool_name,
+                                        "display_name": c.tool_name,
+                                        "tool_kind": tool_kind,
+                                        "arguments": sanitized_args,
+                                    },
+                                )
                                 ext_res = await external_tools.invoke(
                                     ExternalToolRequest(
                                         tool_name=c.tool_name,
@@ -678,7 +901,9 @@ class UnifiedExecutionGraph:
                                         operation_id=action_id,
                                     )
                                 )
-                                await finish_tool(action_id, 0 if ext_res.ok else 1)
+                                tool_ok = bool(ext_res.ok)
+                                tool_exit_code = 0 if tool_ok else 1
+                                await finish_tool(action_id, tool_exit_code)
                                 if ext_res.ok and ext_res.file_bytes is not None:
                                     if self.session is None:
                                         raw_tool_text = (
@@ -705,7 +930,9 @@ class UnifiedExecutionGraph:
                                         ext_payload = wrap_untrusted_external_text(c.tool_name, ext_payload)
                                     raw_tool_text = f"{0 if ext_res.ok else 1}: {ext_payload}"
                             elif c.tool_name in registered_tool_map:
+                                tool_kind = "registered_http"
                                 reg_spec = registered_tool_map[c.tool_name]
+                                tool_display_name = reg_spec.display_name
                                 if authorize_registered_tool is not None:
                                     is_allowed, latest_spec, deny_reason = await authorize_registered_tool(reg_spec.tool_id)
                                 else:
@@ -716,6 +943,14 @@ class UnifiedExecutionGraph:
                                     )
                                 if not is_allowed or latest_spec is None:
                                     paused_reason = deny_reason or f"缺少注册工具权限：{reg_spec.tool_id}"
+                                    await _emit_report(
+                                        step_index=current_step,
+                                        phase="paused",
+                                        status="paused",
+                                        title=paused_reason,
+                                        report_kind="milestone",
+                                        force=True,
+                                    )
                                     _pad_unanswered_tool_calls(
                                         messages,
                                         calls,
@@ -723,6 +958,13 @@ class UnifiedExecutionGraph:
                                         f"1: 执行已暂停，{paused_reason}",
                                     )
                                     return await next_step(messages, True, force_persist=True)
+                                tool_display_name = latest_spec.display_name
+                                tool_phase, fallback_title = classify_tool_report(
+                                    c.tool_name,
+                                    tool_kind=tool_kind,
+                                    display_name=tool_display_name,
+                                    side_effect=latest_spec.side_effect,
+                                )
                                 if latest_spec.require_confirmation:
                                     try:
                                         preview_req = render_safe_http_request(
@@ -736,6 +978,7 @@ class UnifiedExecutionGraph:
                                             auth_query=latest_spec.auth_query,
                                         )
                                     except InvalidToolRequestError as req_err:
+                                        tool_ok = False
                                         raw_tool_text = f"1: 参数校验失败（{req_err}），请修正参数后重试。"
                                     else:
                                         op_id = f"op_{uuid4().hex}"
@@ -752,6 +995,24 @@ class UnifiedExecutionGraph:
                                             "summary": f"{preview_req.method} {preview_req.preview_url}",
                                         }
                                         paused_reason = f"等待确认写操作：{latest_spec.display_name}（{preview_req.method} {preview_req.preview_url}）"
+                                        await _emit(
+                                            step_index=current_step,
+                                            audience="user_report",
+                                            event_type="confirmation_requested",
+                                            phase="waiting_confirmation",
+                                            status="paused",
+                                            title=f"需要你确认写操作：{latest_spec.display_name}",
+                                            detail=f"{preview_req.method} {preview_req.preview_url}",
+                                            payload={
+                                                "operation_id": op_id,
+                                                "tool_id": latest_spec.tool_id,
+                                                "tool_name": c.tool_name,
+                                                "display_name": latest_spec.display_name,
+                                                "method": preview_req.method,
+                                                "preview_url": preview_req.preview_url,
+                                                "arguments": sanitized_args,
+                                            },
+                                        )
                                         _pad_unanswered_tool_calls(
                                             messages,
                                             calls,
@@ -760,6 +1021,7 @@ class UnifiedExecutionGraph:
                                         )
                                         return await next_step(messages, True, force_persist=True)
                                 elif execute_registered_tool is None:
+                                    tool_ok = False
                                     raw_tool_text = "1: 当前 Worker 未启用 HTTP Tool 执行器。"
                                 else:
                                     if not await begin_tool(action_id, c.tool_name):
@@ -770,9 +1032,31 @@ class UnifiedExecutionGraph:
                                             "1: 工具调用因并发抢占或控制指令终止",
                                         )
                                         return await next_step(messages, True, force_persist=True)
+                                    if not model_narrated:
+                                        await _emit_report(step_index=current_step, phase=tool_phase, title=fallback_title)
+                                    await _emit(
+                                        step_index=current_step,
+                                        audience="trace",
+                                        event_type="tool_started",
+                                        phase=tool_phase,
+                                        status="running",
+                                        title=f"调用工具 · {tool_display_name}",
+                                        payload={
+                                            "action_id": action_id,
+                                            "tool_id": latest_spec.tool_id,
+                                            "tool_name": c.tool_name,
+                                            "display_name": tool_display_name,
+                                            "tool_kind": tool_kind,
+                                            "method": latest_spec.http_method,
+                                            "arguments": sanitized_args,
+                                        },
+                                    )
                                     reg_res = await execute_registered_tool(latest_spec, dict(c.arguments), action_id)
-                                    await finish_tool(action_id, 0 if getattr(reg_res, "ok", False) else 1)
-                                    if getattr(reg_res, "ok", False):
+                                    tool_ok = bool(getattr(reg_res, "ok", False))
+                                    tool_exit_code = 0 if tool_ok else 1
+                                    tool_status_code = getattr(reg_res, "status_code", None)
+                                    await finish_tool(action_id, tool_exit_code)
+                                    if tool_ok:
                                         raw_tool_text = f"0: {getattr(reg_res, 'payload', '')}"
                                     else:
                                         err_msg = getattr(reg_res, "error_message", "") or "调用失败"
@@ -781,6 +1065,8 @@ class UnifiedExecutionGraph:
                                         prefix = f"[{err_kind.value}] " if err_kind is not None else ""
                                         raw_tool_text = f"1: {prefix}{err_msg}\n{err_payload}".strip()
                             elif c.tool_name == "publish_artifacts":
+                                tool_kind = "builtin"
+                                tool_phase, fallback_title = classify_tool_report(c.tool_name, tool_kind=tool_kind)
                                 if not await begin_tool(action_id, c.tool_name):
                                     _pad_unanswered_tool_calls(
                                         messages,
@@ -789,6 +1075,23 @@ class UnifiedExecutionGraph:
                                         "1: 工具调用因并发抢占或控制指令终止",
                                     )
                                     return await next_step(messages, True, force_persist=True)
+                                if not model_narrated:
+                                    await _emit_report(step_index=current_step, phase=tool_phase, title=fallback_title)
+                                await _emit(
+                                    step_index=current_step,
+                                    audience="trace",
+                                    event_type="tool_started",
+                                    phase=tool_phase,
+                                    status="running",
+                                    title="登记交付产物清单",
+                                    payload={
+                                        "action_id": action_id,
+                                        "tool_name": c.tool_name,
+                                        "display_name": "登记交付产物",
+                                        "tool_kind": tool_kind,
+                                        "arguments": sanitized_args,
+                                    },
+                                )
                                 raw_items = list(c.arguments.get("artifacts") or ())
                                 normalized_decl: list[dict[str, str]] = []
                                 invalid_reason: str | None = None
@@ -831,15 +1134,21 @@ class UnifiedExecutionGraph:
                                                 invalid_reason = f"文件超过单文件大小上限：/work/{item['path']}"
                                                 break
                                 if invalid_reason is not None:
+                                    tool_ok = False
+                                    tool_exit_code = 1
                                     await finish_tool(action_id, 1)
                                     raw_tool_text = f"1: 交付声明失败：{invalid_reason}"
                                 else:
+                                    tool_ok = True
+                                    tool_exit_code = 0
                                     declared_artifacts = normalized_decl
                                     await finish_tool(action_id, 0)
                                     p_cnt = sum(1 for i in normalized_decl if i["role"] == "primary")
                                     s_cnt = sum(1 for i in normalized_decl if i["role"] == "supporting")
                                     raw_tool_text = f"0: 已登记交付清单（主产物 {p_cnt} 个，辅助材料 {s_cnt} 个）。"
                             else:
+                                tool_kind = "builtin"
+                                tool_phase, fallback_title = classify_tool_report(c.tool_name, tool_kind=tool_kind)
                                 tool_started = False
 
                                 async def authorize():
@@ -850,10 +1159,29 @@ class UnifiedExecutionGraph:
                                         tool_started = True
                                     return allowed
 
+                                if not model_narrated:
+                                    await _emit_report(step_index=current_step, phase=tool_phase, title=fallback_title)
+                                await _emit(
+                                    step_index=current_step,
+                                    audience="trace",
+                                    event_type="tool_started",
+                                    phase=tool_phase,
+                                    status="running",
+                                    title=f"沙箱工具 · {c.tool_name}",
+                                    payload={
+                                        "action_id": action_id,
+                                        "tool_name": c.tool_name,
+                                        "display_name": c.tool_name,
+                                        "tool_kind": tool_kind,
+                                        "arguments": sanitized_args,
+                                    },
+                                )
                                 sandbox = await lazy_sandbox.ensure()
                                 try:
                                     reply = await run_builtin_sandbox_tool(sandbox, c, authorize=authorize)
                                 except ValueError as tool_error:
+                                    tool_ok = False
+                                    tool_exit_code = 1
                                     if tool_started:
                                         await finish_tool(action_id, 1)
                                     raw_tool_text = (
@@ -870,8 +1198,34 @@ class UnifiedExecutionGraph:
                                         )
                                         return await next_step(messages, True, force_persist=True)
                                     rc, out = reply
+                                    tool_ok = rc == 0
+                                    tool_exit_code = rc
                                     await finish_tool(action_id, rc)
                                     raw_tool_text = f"{rc}: " + out.decode(errors="replace")
+
+                            tool_duration_ms = int((time.monotonic() - tool_started_at) * 1000)
+                            res_preview, res_truncated = truncate_preview(raw_tool_text)
+                            await _emit(
+                                step_index=current_step,
+                                audience="trace",
+                                event_type="tool_finished",
+                                phase=tool_phase,
+                                status="succeeded" if tool_ok else "failed",
+                                title=f"{tool_display_name or c.tool_name} {'完成' if tool_ok else '失败'}",
+                                payload={
+                                    "action_id": action_id,
+                                    "tool_name": c.tool_name,
+                                    "display_name": tool_display_name or c.tool_name,
+                                    "tool_kind": tool_kind,
+                                    "arguments": sanitized_args,
+                                    "ok": tool_ok,
+                                    "exit_code": tool_exit_code,
+                                    "status_code": tool_status_code,
+                                    "result_preview": res_preview,
+                                    "truncated": res_truncated,
+                                },
+                                duration_ms=tool_duration_ms,
+                            )
 
                             external_ref: str | None = None
                             is_reading_externalized = (
@@ -910,8 +1264,28 @@ class UnifiedExecutionGraph:
                                 )
                             )
                             if loop_decision.action is LoopAction.WARN:
+                                await _emit(
+                                    step_index=current_step,
+                                    audience="trace",
+                                    event_type="guard_notice",
+                                    phase="working",
+                                    status="info",
+                                    title="循环守卫告警",
+                                    detail=loop_decision.reason,
+                                    payload={"kind": "loop_warn", "reason": loop_decision.reason},
+                                )
                                 messages.append(ModelMessage(ModelRole.USER, loop_decision.reason))
                             elif loop_decision.action is LoopAction.HARD_STOP:
+                                await _emit(
+                                    step_index=current_step,
+                                    audience="trace",
+                                    event_type="guard_notice",
+                                    phase="failed",
+                                    status="failed",
+                                    title="触发无进展熔断",
+                                    detail=loop_decision.reason,
+                                    payload={"kind": "loop_hard_stop", "reason": loop_decision.reason},
+                                )
                                 failure = loop_decision.reason
                                 return await next_step(messages, True, force_persist=True)
                     elif result.finish_reason != ModelFinishReason.STOP:
@@ -1079,7 +1453,7 @@ class UnifiedExecutionGraph:
                         "请根据用户目标实际读取并处理文件：若仅需问答无需交付文件，可直接答复（或调用 publish_artifacts(artifacts=[])）；"
                         "若生成了报告或数据文件，请在结束前调用 publish_artifacts 明确区分 primary（主交付产物）与 supporting（可选核验/辅助材料）。\n"
                         "面向用户的最终答复请直接用清晰的业务语言呈现结论，不要暴露 `/work/`、`/inputs/`、`/skills/`、`is_verified`、MD5/SHA256 等内部路径或技术实现细节；"
-                        f"交付文件会由系统自动渲染下载卡片，无需在正文中罗列路径。{skill_section}"
+                        f"交付文件会由系统自动渲染下载卡片，无需在正文中罗列路径。{_STAGE_REPORT_GUIDANCE}{skill_section}"
                     )
                 elif self.session is not None:
                     work_hint = (
@@ -1093,6 +1467,7 @@ class UnifiedExecutionGraph:
                         f"{work_hint}"
                         "（`ls`、`glob`、`grep`、`read`、`write`、`str_replace`、`bash`、`publish_artifacts`）。\n"
                         "面向用户的最终答复请直接用清晰的业务语言呈现结论，不要暴露 `/work/`、`/inputs/`、`/skills/`、`is_verified`、MD5/SHA256 等内部路径或技术实现细节。"
+                        f"{_STAGE_REPORT_GUIDANCE}"
                         f"{skill_section}"
                     )
                 else:
@@ -1105,6 +1480,7 @@ class UnifiedExecutionGraph:
                     prompt = (
                         f"{execution.goal}\n\n"
                         f"请直接给出准确完整的回复。{ext_hint}"
+                        f"{_STAGE_REPORT_GUIDANCE}"
                         f"{skill_section}"
                     )
 

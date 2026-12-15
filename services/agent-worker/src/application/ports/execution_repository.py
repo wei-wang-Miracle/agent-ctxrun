@@ -12,6 +12,7 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Any, Literal, Protocol
 
+from core.events import ExecutionEvent, ExecutionEventInput
 from core.execution import ExecutionOutcome, ExecutionState, RequestReceipt
 
 
@@ -384,4 +385,22 @@ class ExecutionRepositoryPort(Protocol):
 
     async def list_artifacts(self, execution_id: str) -> list[dict]:
         """按展示顺序读取某次执行已登记的全部产物元数据。"""
+        ...
+
+    async def append_event(self, event: ExecutionEventInput) -> ExecutionEvent:
+        """在短事务内追加一条执行阶段汇报或细粒度轨迹事件，并分配单调递增序号。"""
+        ...
+
+    async def list_events(
+        self,
+        execution_id: str,
+        *,
+        after_seq: int = 0,
+        limit: int = 500,
+    ) -> tuple[ExecutionEvent, ...]:
+        """按序号升序读取某次执行在 `after_seq` 之后的持久化事件，供回放与断线续传。"""
+        ...
+
+    async def get_latest_user_report(self, execution_id: str) -> dict[str, Any] | None:
+        """读取某次执行最近一条面向用户的阶段性汇报摘要，用于状态快照快速展示。"""
         ...
