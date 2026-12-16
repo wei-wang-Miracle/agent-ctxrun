@@ -81,7 +81,7 @@ class ModelMessage:
 class ModelTurnResult:
     """
     功能：表示单次模型调用返回的标准化结果。
-    作用：同时保留可见正文、工具调用提议、结构化结束原因与输出 Token 消耗，供预算和内核裁决使用。
+    作用：同时保留可见正文、工具调用提议、结构化结束原因与输入/输出/缓存命中 Token 消耗，供预算、真实基线校准和内核裁决使用。
     """
 
     content: str
@@ -90,6 +90,8 @@ class ModelTurnResult:
     output_tokens: int = 0
     raw_finish_reason: str | None = None
     reasoning: str = ""
+    input_tokens: int | None = None
+    cached_input_tokens: int | None = None
 
 
 class ModelPort(Protocol):

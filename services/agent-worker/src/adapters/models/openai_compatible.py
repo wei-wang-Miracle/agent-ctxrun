@@ -58,6 +58,7 @@ class LangChainOpenAICompatibleModel(ModelPort):
             )
             for call in response.tool_calls
         )
+        input_tokens, cached_input_tokens = _input_tokens(response)
         return ModelTurnResult(
             content=_text_content(response.content),
             finish_reason=finish_reason,
@@ -65,6 +66,8 @@ class LangChainOpenAICompatibleModel(ModelPort):
             output_tokens=_output_tokens(response),
             raw_finish_reason=str(raw_finish_reason) if raw_finish_reason is not None else None,
             reasoning=_reasoning_content(response),
+            input_tokens=input_tokens,
+            cached_input_tokens=cached_input_tokens,
         )
 
     async def generate_stream(
@@ -149,6 +152,7 @@ class LangChainOpenAICompatibleModel(ModelPort):
             )
             for call in aggregated.tool_calls
         )
+        input_tokens, cached_input_tokens = _input_tokens(aggregated)
         return ModelTurnResult(
             content=_text_content(aggregated.content),
             finish_reason=finish_reason,
@@ -156,6 +160,8 @@ class LangChainOpenAICompatibleModel(ModelPort):
             output_tokens=_output_tokens(aggregated),
             raw_finish_reason=str(raw_finish_reason) if raw_finish_reason is not None else None,
             reasoning="".join(reasoning_parts) or _reasoning_content(aggregated),
+            input_tokens=input_tokens,
+            cached_input_tokens=cached_input_tokens,
         )
 
     async def close(self) -> None:
@@ -226,6 +232,49 @@ def _output_tokens(response: AIMessage) -> int:
     if isinstance(token_usage, Mapping) and isinstance(token_usage.get("completion_tokens"), int):
         return token_usage["completion_tokens"]
     return 0
+
+
+def _input_tokens(response: AIMessage | AIMessageChunk) -> tuple[int | None, int | None]:
+    """
+    功能：读取上游响应携带的真实输入 Token 数与前缀缓存命中 Token 数。
+    作用：供预算模块对齐真实模型上下文开销（含工具 Schema）并量化观测 Prompt Cache 命中率；
+          若兼容网关未回传 usage，则返回 None 交由上层平滑退回无依赖估算。
+    """
+    input_tokens: int | None = None
+    cached_tokens: int | None = None
+
+    usage = getattr(response, "usage_metadata", None)
+    if isinstance(usage, Mapping):
+        raw_in = usage.get("input_tokens")
+        if isinstance(raw_in, int) and not isinstance(raw_in, bool):
+            input_tokens = raw_in
+        details = usage.get("input_token_details")
+        if isinstance(details, Mapping):
+            raw_cached = details.get("cache_read")
+            if isinstance(raw_cached, int) and not isinstance(raw_cached, bool):
+                cached_tokens = raw_cached
+
+    meta = getattr(response, "response_metadata", None)
+    if isinstance(meta, Mapping):
+        raw_usage = meta.get("token_usage") or meta.get("usage")
+        if isinstance(raw_usage, Mapping):
+            if input_tokens is None:
+                raw_prompt = raw_usage.get("prompt_tokens")
+                if isinstance(raw_prompt, int) and not isinstance(raw_prompt, bool):
+                    input_tokens = raw_prompt
+            if cached_tokens is None:
+                # 兼容 DeepSeek (`prompt_cache_hit_tokens`) 与 OpenAI (`prompt_tokens_details.cached_tokens`)
+                raw_ds_cached = raw_usage.get("prompt_cache_hit_tokens")
+                if isinstance(raw_ds_cached, int) and not isinstance(raw_ds_cached, bool):
+                    cached_tokens = raw_ds_cached
+                else:
+                    prompt_details = raw_usage.get("prompt_tokens_details")
+                    if isinstance(prompt_details, Mapping):
+                        raw_oai_cached = prompt_details.get("cached_tokens")
+                        if isinstance(raw_oai_cached, int) and not isinstance(raw_oai_cached, bool):
+                            cached_tokens = raw_oai_cached
+
+    return input_tokens, cached_tokens
 
 
 def _text_content(content: str | list[Any]) -> str:

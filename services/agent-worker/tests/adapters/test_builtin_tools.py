@@ -443,3 +443,141 @@ def test_pick_work_artifact_prefers_fresh_report_over_inherited_csv() -> None:
         fresh_paths={"阶段性结论.md", "dashboard.png"},
     )
     assert chosen == "阶段性结论.md"
+
+
+def test_unified_graph_hides_publish_artifacts_when_persist_artifacts_disabled() -> None:
+    """`persist_artifacts=False` 时不向模型暴露 `publish_artifacts`，避免纯文本任务误调。"""
+    seen_tools: list[list[str]] = []
+    seen_prompts: list[str] = []
+
+    class DummySandbox:
+        def __init__(self, inputs, **kw) -> None:
+            self.named_inputs = []
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return None
+
+        async def run(self, *args, **kw):
+            return 0, b""
+
+    class CaptureModel:
+        async def generate(self, messages, tools, max_output_tokens):
+            seen_tools.append([t.name for t in tools])
+            seen_prompts.append(messages[-1].content)
+            return ModelTurnResult(finish_reason=ModelFinishReason.STOP, content="直接答复完成。")
+
+    async def ok_dispatch(used):
+        return True
+
+    async def ok_begin(aid, name):
+        return True
+
+    async def ok_finish(aid, rc):
+        return None
+
+    async def scenario() -> None:
+        snap = ExecutionSnapshot("exec-no-persist", "alice", ExecutionState.RUNNING, None, 1, 0, 0, 5, "纯文本问答")
+        plan = prepare_file_task([], None)
+        graph = UnifiedExecutionGraph(DummySandbox, CaptureModel(), 500)
+        res = await graph.invoke(
+            snap, [], plan, ok_dispatch, ok_begin, ok_finish, persist_artifacts=False
+        )
+        assert res.final_answer == "直接答复完成。"
+        assert seen_tools and "publish_artifacts" not in seen_tools[0]
+        assert "publish_artifacts" not in seen_prompts[0]
+
+    asyncio.run(scenario())
+
+
+def test_unified_graph_publish_artifacts_receipt_and_clean_stage_report() -> None:
+    """`publish_artifacts` 成功回执须无条件告知通道边界，且工具轮 Markdown 正文不得污染阶段汇报。"""
+    recorded_tool_receipts: list[str] = []
+    emitted_events: list = []
+
+    class DummySandbox:
+        def __init__(self, inputs, **kw) -> None:
+            self.named_inputs = []
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return None
+
+        async def run(self, *args, **kw):
+            return 0, b""
+
+    class EarlyBodyModel:
+        def __init__(self, first_content: str) -> None:
+            self.first_content = first_content
+            self.turn = 0
+
+        async def generate(self, messages, tools, max_output_tokens):
+            self.turn += 1
+            if self.turn == 1:
+                return ModelTurnResult(
+                    finish_reason=ModelFinishReason.TOOL_CALLS,
+                    content=self.first_content,
+                    tool_calls=(ToolCallProposal("pub1", "publish_artifacts", {"artifacts": []}, True),),
+                )
+            recorded_tool_receipts.append(messages[-1].content)
+            return ModelTurnResult(finish_reason=ModelFinishReason.STOP, content="最终完整结论：Q3 营收同比增速为 18.4%。")
+
+    async def ok_dispatch(used):
+        return True
+
+    async def ok_begin(aid, name):
+        return True
+
+    async def ok_finish(aid, rc):
+        return None
+
+    async def record_event(ev):
+        emitted_events.append(ev)
+
+    async def scenario() -> None:
+        snap = ExecutionSnapshot("exec-early-body", "alice", ExecutionState.RUNNING, None, 1, 0, 0, 5, "结论输出测试")
+        plan = prepare_file_task([], None)
+
+        # 场景 A：首句汇报 + 分隔线 + Markdown 标题长正文
+        emitted_events.clear()
+        recorded_tool_receipts.clear()
+        g1 = UnifiedExecutionGraph(
+            DummySandbox,
+            EarlyBodyModel("已核对完毕，下面直接给出结论。\n\n---\n\n## 一、一句话结论\n1. 核心结论内容"),
+            500,
+        )
+        r1 = await g1.invoke(snap, [], plan, ok_dispatch, ok_begin, ok_finish, emit_event=record_event)
+        assert r1.final_answer == "最终完整结论：Q3 营收同比增速为 18.4%。"
+        assert recorded_tool_receipts and "不会展示在最终答复正文中" in recorded_tool_receipts[0]
+        milestones = [
+            e for e in emitted_events
+            if e.event_type == "stage_report" and (e.payload or {}).get("report_kind") == "milestone"
+        ]
+        assert len(milestones) == 1
+        assert milestones[0].title == "已核对完毕，下面直接给出结论。"
+        assert "##" not in milestones[0].title and "---" not in milestones[0].title
+
+        # 场景 B：首行直接为 Markdown 标题，不应发射污染性 milestone；哪怕只有 20 字短结论也必须收到通道提醒
+        emitted_events.clear()
+        recorded_tool_receipts.clear()
+        g2 = UnifiedExecutionGraph(DummySandbox, EarlyBodyModel("## 一句话结论\n同比增速 18.4%"), 500)
+        r2 = await g2.invoke(snap, [], plan, ok_dispatch, ok_begin, ok_finish, emit_event=record_event)
+        assert r2.final_answer == "最终完整结论：Q3 营收同比增速为 18.4%。"
+        assert recorded_tool_receipts and "不会展示在最终答复正文中" in recorded_tool_receipts[0]
+        milestones2 = [
+            e for e in emitted_events
+            if e.event_type == "stage_report" and (e.payload or {}).get("report_kind") == "milestone"
+        ]
+        assert milestones2 == []
+
+        # 场景 C：纯 24 字简短结论（无 Markdown 标记），回执依然无条件提示通道边界
+        recorded_tool_receipts.clear()
+        g3 = UnifiedExecutionGraph(DummySandbox, EarlyBodyModel("Q3 营收同比增速为 18.4%，已核对完毕。"), 500)
+        await g3.invoke(snap, [], plan, ok_dispatch, ok_begin, ok_finish)
+        assert recorded_tool_receipts and "不会展示在最终答复正文中" in recorded_tool_receipts[0]
+
+    asyncio.run(scenario())

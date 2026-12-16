@@ -142,6 +142,11 @@ def create_application(
         model,
         settings.budget.max_output_tokens,
         max_input_chars=settings.budget.max_input_chars,
+        max_input_tokens=settings.budget.max_input_tokens,
+        compaction_enabled=settings.budget.compaction_enabled,
+        compaction_trigger_ratio=settings.budget.compaction_trigger_ratio,
+        compaction_keep_recent_ratio=settings.budget.compaction_keep_recent_ratio,
+        hard_limit_ratio=settings.budget.hard_limit_ratio,
         max_stage_artifact_bytes=(
             settings.files.max_stage_artifact_bytes if settings.files else None
         ),

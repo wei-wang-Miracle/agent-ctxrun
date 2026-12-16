@@ -30,6 +30,7 @@ from adapters.graph.builtin_tools import (
     run_builtin_sandbox_tool,
     validate_tool_batch,
 )
+from adapters.graph.context_compactor import compact_context_slice
 from adapters.graph.tool_output_pipeline import apply_tool_output_pipeline
 from application.ports.execution_graph import ExecutionGraphResult
 from application.ports.external_tools import ExternalToolRequest, ExternalToolsPort
@@ -53,8 +54,18 @@ from core.events import (
 )
 from core.http_tool_safety import InvalidToolRequestError, render_safe_http_request
 from core.context_budget import (
-    ContextItem,
-    fit_context_items,
+    BudgetMessage,
+    BudgetToolCall,
+    CONTINUATION_CHUNK_NAME,
+    CompactionState,
+    ContextBudgetPolicy,
+    ContextProjectionPlan,
+    DEFAULT_COMPACTION_KEEP_RECENT_RATIO,
+    DEFAULT_COMPACTION_TRIGGER_RATIO,
+    DEFAULT_HARD_LIMIT_RATIO,
+    estimate_tools_schema_tokens,
+    plan_context_projection,
+    resolve_max_input_tokens,
 )
 from core.tool_output_budget import (
     DEFAULT_LEAF_EXTERNALIZE_CHARS,
@@ -66,88 +77,93 @@ logger = logging.getLogger(__name__)
 
 _MAX_ARTIFACT_BYTES = 64 * 1024 * 1024
 _DEFAULT_MAX_INPUT_CHARS = 120_000
-_CONTINUATION_CHUNK_NAME = "length_continuation_chunk"
+_CONTINUATION_CHUNK_NAME = CONTINUATION_CHUNK_NAME
 _STAGE_REPORT_GUIDANCE = (
     "多步调用工具时，仅在取得阶段性发现、判断材料是否核心/有效或调整查证方向时，"
     "在调用工具同时附带一句面向业务用户的简短中文阶段汇报（说清「查到了什么 / 怎么判断 / 下一步做什么」，"
     "例如「已找到关键制度《…》，接着核对原文条款」或「当前结果未涵盖所需细则，改查另一知识库」）；"
     "严禁出现工具名、参数、内部字段或技术标识（如 `file_id`、`kind=pdf`、`kind=md`、节点编号、URL 参数或内部路径），"
     "应统一转为自然业务表达（如「PDF 原件」「原文链接」）；翻页核对链接或连续重复读取等琐碎过程无需汇报。"
+    "调用工具同轮附带的文字仅作过程进度提示，不会展示在最终答复正文中；"
+    "真正面向用户的完整结论（无论长短）必须在不再调用工具的最后一轮直接输出，勿使用「见上方」「已在上方给出」等指代。"
 )
 _SCRIPT_SUFFIXES = {".py", ".sh", ".bash", ".zsh"}
 _SCRATCH_SUFFIXES = {".txt", ".log", ".tmp", ".bak", ".out"}
 _REPORT_SUFFIXES = {".md", ".pdf", ".docx", ".pptx", ".html", ".htm", ".xlsx"}
+_STAGE_BODY_MARKER_RE = re.compile(r"^(?:#{1,6}\s|[-*_]{3,}\s*$|```|\|)")
 
 
-def _apply_context_window_budget(
-    messages: list[ModelMessage],
-    *,
-    max_input_chars: int,
-    can_user_narrow_scope: bool,
-) -> tuple[list[ModelMessage], str | None, str | None]:
+def _extract_stage_narration(content: str) -> str:
     """
-    功能：在每次调模型前将消息按“工具调用-结果原子组”交由 `fit_context_items` 执行预算裁剪。
-    作用：
-        1. 始终保护系统提示、原始用户目标/要求、已续写正文段及最近一组动作-回执；
-        2. 淘汰旧历史时整组保留或整组移除 `ASSISTANT(tool_calls) + TOOL`，避免破坏 API 配对契约；
-        3. 若必保内容本身超限，按策略返回 `pause_reason` 或 `failure_reason`。
+    功能：从工具调用同轮的模型文本中提取干净的首句阶段汇报。
+    作用：防止模型在带 `tool_calls` 的同轮提前输出完整 Markdown 报告时，
+          将正文标题或分隔线残片截断写入用户可见的阶段汇报里程碑。
     """
-    groups: list[list[ModelMessage]] = []
-    i = 0
-    while i < len(messages):
-        msg = messages[i]
-        if msg.role is ModelRole.ASSISTANT and msg.tool_calls:
-            group = [msg]
-            i += 1
-            while i < len(messages) and messages[i].role is ModelRole.TOOL:
-                group.append(messages[i])
-                i += 1
-            groups.append(group)
+    if not content:
+        return ""
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if not line:
             continue
-        groups.append([msg])
-        i += 1
+        if _STAGE_BODY_MARKER_RE.match(line):
+            return ""
+        # 同行内若拼接了 Markdown 分隔线或二级以上标题，截断在正文边界前
+        head = re.split(r"\s+(?:---+|\*\*\*+|#{2,6}\s)", line, maxsplit=1)[0].strip()
+        return " ".join(head.split())[:160]
+    return ""
 
-    first_user_idx = next((idx for idx, g in enumerate(groups) if g[0].role is ModelRole.USER), None)
-    last_group_idx = len(groups) - 1 if groups else -1
 
-    items: list[ContextItem] = []
-    index_by_label: dict[str, int] = {}
-    for idx, grp in enumerate(groups):
-        combined_text = "\n".join(
-            f"{m.role.value}:{m.content}" + (str([c.arguments for c in m.tool_calls]) if m.tool_calls else "")
-            for m in grp
+def _to_budget_messages(messages: Sequence[ModelMessage]) -> list[BudgetMessage]:
+    """将执行图消息序列转换为 `core/context_budget.py` 所需的零框架标准值对象。"""
+    budget_messages: list[BudgetMessage] = []
+    for idx, msg in enumerate(messages):
+        calls = tuple(
+            BudgetToolCall(
+                call_id=c.call_id,
+                tool_name=c.tool_name,
+                arguments_json=json.dumps(dict(c.arguments), ensure_ascii=False, sort_keys=True),
+            )
+            for c in msg.tool_calls
         )
-        is_pinned = (
-            grp[0].role is ModelRole.SYSTEM
-            or idx == first_user_idx
-            or idx == last_group_idx
-            or grp[0].name == _CONTINUATION_CHUNK_NAME
-        )
-        label = f"g{idx}"
-        index_by_label[label] = idx
-        items.append(
-            ContextItem(
-                role=grp[0].role.value,
-                content=combined_text,
-                pinned=is_pinned,
-                label=label,
+        budget_messages.append(
+            BudgetMessage(
+                index=idx,
+                role=msg.role.value,
+                content=msg.content,
+                tool_calls=calls,
+                tool_call_id=msg.tool_call_id,
+                name=msg.name,
             )
         )
+    return budget_messages
 
-    plan = fit_context_items(
-        items,
-        max_input_chars=max_input_chars,
-        can_user_narrow_scope=can_user_narrow_scope,
-    )
-    if plan.overflow_action == "pause":
-        return messages, plan.reason, None
-    if plan.overflow_action == "fail":
-        return messages, None, plan.reason
 
-    kept_messages: list[ModelMessage] = []
-    for kept in plan.items:
-        kept_messages.extend(groups[index_by_label[kept.label]])
-    return kept_messages, None, None
+def _estimate_active_tools_tokens(tools: Sequence[ToolDefinition]) -> int:
+    """估算当前轮随模型请求下发的工具 Schema 固定开销。"""
+    payloads = [
+        (
+            t.name,
+            t.description,
+            json.dumps(dict(t.parameters_schema), ensure_ascii=False, sort_keys=True),
+        )
+        for t in tools
+    ]
+    return estimate_tools_schema_tokens(payloads)
+
+
+def _materialize_projected_messages(
+    messages: Sequence[ModelMessage],
+    plan: ContextProjectionPlan,
+) -> list[ModelMessage]:
+    """
+    功能：按只读投影计划装配实际送模消息列表（绝不修改原始账本）。
+    作用：确保契约锚点与稳定工作记忆/持久句柄块位于前缀，活跃工作区保持连续且末尾消息始终为真实会话轮次。
+    """
+    projected: list[ModelMessage] = [messages[idx] for idx in plan.anchor_indices]
+    if plan.summary_text:
+        projected.append(ModelMessage(ModelRole.USER, plan.summary_text))
+    projected.extend(messages[idx] for idx in plan.active_indices)
+    return projected
 
 
 def validate_calls(calls, allowed_tools=None):
@@ -191,9 +207,10 @@ _EXTERNAL_TOOL_PERMISSIONS = {
 
 
 class State(TypedDict, total=False):
-    """LangGraph 内部状态：仅保存消息历史与循环收敛标志。"""
+    """LangGraph 内部状态：保存消息历史、上下文压缩工作记忆快照与循环收敛标志。"""
 
     messages: list
+    compaction_state: dict
     done: bool
 
 
@@ -317,6 +334,11 @@ class UnifiedExecutionGraph:
         max_tokens: int,
         *,
         max_input_chars: int = _DEFAULT_MAX_INPUT_CHARS,
+        max_input_tokens: int | None = None,
+        compaction_enabled: bool = True,
+        compaction_trigger_ratio: float = DEFAULT_COMPACTION_TRIGGER_RATIO,
+        compaction_keep_recent_ratio: float = DEFAULT_COMPACTION_KEEP_RECENT_RATIO,
+        hard_limit_ratio: float = DEFAULT_HARD_LIMIT_RATIO,
         max_stage_artifact_bytes: int = _MAX_ARTIFACT_BYTES,
         tool_output_char_limit: int | None = None,
         leaf_externalize_chars: int = DEFAULT_LEAF_EXTERNALIZE_CHARS,
@@ -328,6 +350,14 @@ class UnifiedExecutionGraph:
         self.model = model
         self.max_tokens = max_tokens
         self.max_input_chars = max_input_chars
+        self.max_input_tokens = resolve_max_input_tokens(max_input_chars, max_input_tokens)
+        self.budget_policy = ContextBudgetPolicy(
+            max_input_tokens=self.max_input_tokens,
+            compaction_enabled=compaction_enabled,
+            compaction_trigger_ratio=compaction_trigger_ratio,
+            compaction_keep_recent_ratio=compaction_keep_recent_ratio,
+            hard_limit_ratio=hard_limit_ratio,
+        )
         self.max_stage_artifact_bytes = max_stage_artifact_bytes
         self.tool_output_char_limit = compute_tool_output_char_limit(
             max_input_chars,
@@ -358,6 +388,7 @@ class UnifiedExecutionGraph:
         emit_event: Callable[[ExecutionEventInput], Awaitable[None]] | None = None,
         emit_stream_delta: Callable[[str, int, str], None] | None = None,
         should_stream_model: Callable[[], bool] | None = None,
+        resume_compaction_state: dict | None = None,
     ) -> ExecutionGraphResult:
         """
         功能：按统一执行循环推进任务并返回文本答复、可选交付字节、步数与暂停原因。
@@ -449,6 +480,7 @@ class UnifiedExecutionGraph:
         handover_requested = False
         failure = "模型预算用尽，尚未完成任务"
         loop_guard = LoopProgressGuard()
+        compaction_state = CompactionState.from_dict(resume_compaction_state)
 
         skill_files: dict[str, bytes] = {}
         for pkg in skill_packages:
@@ -461,7 +493,12 @@ class UnifiedExecutionGraph:
             if external_tools is not None
             else ()
         )
-        sandbox_tools = TOOLS if self.session is not None else ()
+        if self.session is None:
+            sandbox_tools = ()
+        elif persist_artifacts:
+            sandbox_tools = TOOLS
+        else:
+            sandbox_tools = tuple(t for t in TOOLS if t.name != "publish_artifacts")
         active_tools = sandbox_tools + authorized_external_tools
         registered_tool_map: dict[str, RegisteredToolSpec] = {}
         if registered_tools:
@@ -587,7 +624,11 @@ class UnifiedExecutionGraph:
                                 archive = b""
                         saved = await save_step([asdict(message) for message in messages], archive)
                         done = done or (not saved)
-                    return {"messages": [asdict(message) for message in messages], "done": done}
+                    return {
+                        "messages": [asdict(message) for message in messages],
+                        "compaction_state": compaction_state.to_dict(),
+                        "done": done,
+                    }
 
                 async def collect_handover_payload() -> tuple[bytes | None, tuple[dict, ...], bool]:
                     """在热沙箱内导出工作区归档与阶段产物；归档超限时降级跳过归档并标记缺口。"""
@@ -651,32 +692,123 @@ class UnifiedExecutionGraph:
                     """消费一次模型预算，整批校验并执行工具，再按任务模式检查收尾条件。"""
                     nonlocal used, verified_candidate, candidate_filename, candidate_content_type, final_answer, paused_reason, pending_confirmation, failure
                     nonlocal handover_messages, handover_archive, handover_artifacts, handover_overflow, handover_requested
-                    nonlocal delivered_artifacts, declared_artifacts
+                    nonlocal delivered_artifacts, declared_artifacts, compaction_state
                     messages = _decode_messages(state["messages"])
-                    model_messages, overflow_pause, overflow_fail = _apply_context_window_budget(
-                        messages,
-                        max_input_chars=self.max_input_chars,
-                        can_user_narrow_scope=(plan.verify_candidate is None),
-                    )
-                    if overflow_pause is not None:
-                        paused_reason = overflow_pause
-                        return await next_step(messages, True, force_persist=True)
-                    if overflow_fail is not None:
-                        failure = overflow_fail
-                        return {"messages": [asdict(message) for message in messages], "done": True}
                     if await wait_for_barrier_or_handover(messages):
-                        return {"messages": [asdict(message) for message in messages], "done": True}
+                        return {
+                            "messages": [asdict(message) for message in messages],
+                            "compaction_state": compaction_state.to_dict(),
+                            "done": True,
+                        }
                     if not check_step_dispatch_budget(policy, BudgetUsage(used)).is_allowed:
                         return await next_step(messages, True, force_persist=True)
+
+                    tools_schema_tokens = _estimate_active_tools_tokens(active_tools)
+                    budget_messages = _to_budget_messages(messages)
+                    projection_plan = plan_context_projection(
+                        budget_messages,
+                        state=compaction_state,
+                        policy=self.budget_policy,
+                        current_step=used + 1,
+                        tools_schema_tokens=tools_schema_tokens,
+                        can_user_narrow_scope=(plan.verify_candidate is None),
+                        continuation_name=_CONTINUATION_CHUNK_NAME,
+                    )
+                    if projection_plan.compaction_slice is not None:
+                        before_compact_total = projection_plan.estimated_total_tokens
+                        compact_outcome = await compact_context_slice(
+                            model=self.model,
+                            state=compaction_state,
+                            compaction_slice=projection_plan.compaction_slice,
+                            current_step=used + 1,
+                            goal=execution.goal,
+                            max_output_tokens=self.max_tokens,
+                        )
+                        compaction_state = compact_outcome.state
+                        projection_plan = plan_context_projection(
+                            budget_messages,
+                            state=compaction_state,
+                            policy=self.budget_policy,
+                            current_step=used + 1,
+                            tools_schema_tokens=tools_schema_tokens,
+                            can_user_narrow_scope=(plan.verify_candidate is None),
+                            continuation_name=_CONTINUATION_CHUNK_NAME,
+                        )
+                        await _emit(
+                            step_index=used + 1,
+                            audience="trace",
+                            event_type="context_compacted",
+                            phase="working",
+                            status="succeeded" if compact_outcome.status == "succeeded" else "info",
+                            title=(
+                                "触发高水位上下文滚动压缩"
+                                if compact_outcome.status == "succeeded"
+                                else "上下文压缩失败已降级连续安全阀"
+                            ),
+                            detail=compact_outcome.error_reason or None,
+                            payload={
+                                "trigger_reason": "high_watermark",
+                                "status": compact_outcome.status,
+                                "before_tokens": before_compact_total,
+                                "after_tokens": projection_plan.estimated_total_tokens,
+                                "slice_before_tokens": compact_outcome.before_tokens,
+                                "slice_after_tokens": compact_outcome.after_tokens,
+                                "compacted_group_range": list(compact_outcome.compacted_group_range),
+                                "kept_recent_groups": max(
+                                    0, projection_plan.total_groups - projection_plan.active_group_start
+                                ),
+                                "summary_chars": len(compaction_state.summary_text),
+                                "compaction_input_tokens": compact_outcome.input_tokens,
+                                "compaction_output_tokens": compact_outcome.output_tokens,
+                            },
+                        )
+
+                    if projection_plan.overflow_action == "pause":
+                        paused_reason = projection_plan.overflow_reason
+                        return await next_step(messages, True, force_persist=True)
+                    if projection_plan.overflow_action == "fail":
+                        failure = projection_plan.overflow_reason
+                        return {
+                            "messages": [asdict(message) for message in messages],
+                            "compaction_state": compaction_state.to_dict(),
+                            "done": True,
+                        }
+                    if projection_plan.hard_trimmed_messages > 0:
+                        await _emit(
+                            step_index=used + 1,
+                            audience="trace",
+                            event_type="context_budget_trimmed",
+                            phase="working",
+                            status="info",
+                            title="触发硬安全阀连续裁剪旧历史",
+                            payload={
+                                "before_tokens": projection_plan.pre_trim_estimated_tokens,
+                                "after_tokens": projection_plan.estimated_total_tokens,
+                                "budget_limit_tokens": projection_plan.budget_limit_tokens,
+                                "dropped_groups": list(projection_plan.hard_trimmed_groups),
+                                "dropped_messages": projection_plan.hard_trimmed_messages,
+                                "reason": "hard_limit_safety_trim",
+                            },
+                        )
+                    model_messages = _materialize_projected_messages(messages, projection_plan)
+
                     if not await record_dispatch(used + 1):
                         if await wait_for_barrier_or_handover(messages):
-                            return {"messages": [asdict(message) for message in messages], "done": True}
+                            return {
+                                "messages": [asdict(message) for message in messages],
+                                "compaction_state": compaction_state.to_dict(),
+                                "done": True,
+                            }
                         if not await record_dispatch(used + 1):
                             handover_requested = True
                             handover_messages = tuple(asdict(message) for message in messages)
                             handover_archive, handover_artifacts, handover_overflow = await collect_handover_payload()
                             await next_step(messages, True, force_persist=True)
-                            return {"messages": [asdict(message) for message in messages], "done": True}
+                            return {
+                                "messages": [asdict(message) for message in messages],
+                                "compaction_state": compaction_state.to_dict(),
+                                "done": True,
+                            }
                     used += 1
                     current_step = used
                     step_started_at = time.monotonic()
@@ -696,6 +828,11 @@ class UnifiedExecutionGraph:
                         payload={
                             "step_index": current_step,
                             "message_count": len(model_messages),
+                            "raw_message_count": len(messages),
+                            "projected_message_count": len(model_messages),
+                            "estimated_input_tokens": projection_plan.estimated_total_tokens,
+                            "budget_limit_tokens": projection_plan.budget_limit_tokens,
+                            "compaction_count": compaction_state.compaction_count,
                             "tool_count": len(active_tools),
                         },
                     )
@@ -741,7 +878,11 @@ class UnifiedExecutionGraph:
                                     handover_messages = tuple(asdict(message) for message in messages)
                                     handover_archive, handover_artifacts, handover_overflow = await collect_handover_payload()
                                     await next_step(messages, True, force_persist=True)
-                                    return {"messages": [asdict(message) for message in messages], "done": True}
+                                    return {
+                                        "messages": [asdict(message) for message in messages],
+                                        "compaction_state": compaction_state.to_dict(),
+                                        "done": True,
+                                    }
                             result = await model_task
                         finally:
                             if not model_task.done() and not interrupted:
@@ -749,6 +890,19 @@ class UnifiedExecutionGraph:
                                 await asyncio.gather(model_task, return_exceptions=True)
 
                     model_duration_ms = int((time.monotonic() - step_started_at) * 1000)
+                    real_in_tokens = getattr(result, "input_tokens", None)
+                    cached_in_tokens = getattr(result, "cached_input_tokens", None)
+                    cache_hit_ratio = (
+                        round(cached_in_tokens / real_in_tokens, 4)
+                        if isinstance(real_in_tokens, int)
+                        and real_in_tokens > 0
+                        and isinstance(cached_in_tokens, int)
+                        else None
+                    )
+                    compaction_state = compaction_state.with_usage_baseline(
+                        real_input_tokens=real_in_tokens,
+                        raw_estimated_tokens=projection_plan.raw_estimated_tokens,
+                    )
                     thinking_preview, thinking_truncated = truncate_preview(getattr(result, "reasoning", ""), limit=1200)
                     content_preview, content_truncated = truncate_preview(result.content, limit=800)
                     await _emit(
@@ -766,6 +920,9 @@ class UnifiedExecutionGraph:
                         payload={
                             "step_index": current_step,
                             "finish_reason": result.finish_reason.value,
+                            "input_tokens": real_in_tokens,
+                            "cached_input_tokens": cached_in_tokens,
+                            "cache_hit_ratio": cache_hit_ratio,
                             "output_tokens": result.output_tokens,
                             "tool_call_count": len(result.tool_calls),
                             "thinking_summary": thinking_preview or None,
@@ -823,7 +980,7 @@ class UnifiedExecutionGraph:
                             ModelMessage(ModelRole.ASSISTANT, result.content, calls)
                         )
                         model_narrated = False
-                        narration = " ".join(result.content.strip().split())
+                        narration = _extract_stage_narration(result.content)
                         if narration:
                             # 模型主动说出的阶段说明最贴近业务语义，优先作为面向用户的阶段性汇报
                             first_tool = calls[0].tool_name if calls else ""
@@ -1182,7 +1339,11 @@ class UnifiedExecutionGraph:
                                     await finish_tool(action_id, 0)
                                     p_cnt = sum(1 for i in normalized_decl if i["role"] == "primary")
                                     s_cnt = sum(1 for i in normalized_decl if i["role"] == "supporting")
-                                    raw_payload = f"已登记交付清单（主产物 {p_cnt} 个，辅助材料 {s_cnt} 个）。"
+                                    raw_payload = (
+                                        f"已登记交付清单（主产物 {p_cnt} 个，辅助材料 {s_cnt} 个）。"
+                                        "注意：调用工具同轮附带的文字仅作过程进度记录，不会展示在最终答复正文中；"
+                                        "请在下一轮无工具调用时直接向用户输出完整结论（无论长短），勿使用「已在上方给出」等指代。"
+                                    )
                             else:
                                 tool_kind = "builtin"
                                 tool_phase, fallback_title = classify_tool_report(c.tool_name, tool_kind=tool_kind)
@@ -1287,6 +1448,21 @@ class UnifiedExecutionGraph:
                                 ensure_sandbox=lazy_sandbox.ensure,
                                 skip_externalize=is_reading_externalized,
                             )
+                            if pipeline_result.written_files:
+                                hint_parts = []
+                                if pipeline_result.plan.stages_applied:
+                                    hint_parts.append("stages=" + ",".join(pipeline_result.plan.stages_applied))
+                                summary_hint = ", ".join(hint_parts)
+                                for ext_file in pipeline_result.written_files:
+                                    compaction_state = compaction_state.with_external_record(
+                                        step_index=current_step,
+                                        tool_name=c.tool_name,
+                                        path=ext_file.path,
+                                        fmt=ext_file.fmt,
+                                        chars=ext_file.chars,
+                                        lines=ext_file.lines,
+                                        summary_hint=summary_hint,
+                                    )
                             if pipeline_result.plan.was_budgeted:
                                 await _emit(
                                     step_index=current_step,
@@ -1461,7 +1637,11 @@ class UnifiedExecutionGraph:
 
                         if text or verified_candidate is not None:
                             final_answer = text or None
-                            return {"messages": [asdict(message) for message in messages], "done": True}
+                            return {
+                                "messages": [asdict(message) for message in messages],
+                                "compaction_state": compaction_state.to_dict(),
+                                "done": True,
+                            }
 
                         messages.append(
                             ModelMessage(
@@ -1511,22 +1691,24 @@ class UnifiedExecutionGraph:
                         "可用内置工具：ls（列目录）、glob（查文件）、grep（搜文本）、read（读取/按行分段读）、"
                         "write（写入/append追加）、str_replace（精准局部替换）、bash（仅 /work 目录可读写，/inputs 与 /skills 只读，沙箱禁网）、"
                         "publish_artifacts（声明正式交付给用户的文件，区分 primary 主产物与 supporting 辅助材料）。\n"
-                        "请根据用户目标实际读取并处理文件：若仅需问答无需交付文件，可直接答复（或调用 publish_artifacts(artifacts=[])）；"
-                        "若生成了报告或数据文件，请在结束前调用 publish_artifacts 明确区分 primary（主交付产物）与 supporting（可选核验/辅助材料）。\n"
+                        "请根据用户目标实际读取并处理文件：若仅需问答且未在 /work/ 创建新文件，直接输出最终答复即可，无需调用 publish_artifacts；"
+                        "若在 /work/ 写入了临时文件但不交付任何文件，可调用 publish_artifacts(artifacts=[]) 清空交付清单；"
+                        "若生成了报告或数据文件，请在结束前调用 publish_artifacts 明确区分 primary（主交付产物）与 supporting（可选核验/辅助材料），并在登记成功后的下一轮输出最终答复。\n"
                         "面向用户的最终答复请直接用清晰的业务语言呈现结论，不要暴露 `/work/`、`/inputs/`、`/skills/`、`is_verified`、MD5/SHA256 等内部路径或技术实现细节；"
                         f"交付文件会由系统自动渲染下载卡片，无需在正文中罗列路径。{_STAGE_REPORT_GUIDANCE}{skill_section}"
                     )
                 elif self.session is not None:
-                    work_hint = (
-                        "计算脚本或生成交付文件（写入 `/work/` 并调用 `publish_artifacts` 声明 primary/supporting），可按需调用内置工具"
-                        if persist_artifacts
-                        else "计算脚本或执行 Skill 脚本（`/work/` 仅作临时运行目录，请直接以文本答复交付完整结论），可按需调用内置工具"
-                    )
+                    if persist_artifacts:
+                        work_hint = "计算脚本或生成交付文件（仅在生成需交付的 `/work/` 文件或需清空临时文件时调用 `publish_artifacts`），可按需调用内置工具"
+                        builtin_names = "（`ls`、`glob`、`grep`、`read`、`write`、`str_replace`、`bash`、`publish_artifacts`）。\n"
+                    else:
+                        work_hint = "计算脚本或执行 Skill 脚本（`/work/` 仅作临时运行目录，请直接以文本答复交付完整结论），可按需调用内置工具"
+                        builtin_names = "（`ls`、`glob`、`grep`、`read`、`write`、`str_replace`、`bash`）。\n"
                     prompt = (
                         f"{execution.goal}\n\n"
                         f"如问题可直接作答，请直接给出准确完整的文本回复；如需查询只读 Skill（`/skills/`）、"
                         f"{work_hint}"
-                        "（`ls`、`glob`、`grep`、`read`、`write`、`str_replace`、`bash`、`publish_artifacts`）。\n"
+                        f"{builtin_names}"
                         "面向用户的最终答复请直接用清晰的业务语言呈现结论，不要暴露 `/work/`、`/inputs/`、`/skills/`、`is_verified`、MD5/SHA256 等内部路径或技术实现细节。"
                         f"{_STAGE_REPORT_GUIDANCE}"
                         f"{skill_section}"
@@ -1555,7 +1737,13 @@ class UnifiedExecutionGraph:
                 if persist_checkpoint is not None:
                     saver = GraphCheckpointSaver(persist_checkpoint, execution.intent_version)
                     config["configurable"] = {"thread_id": execution.execution_id}
-                await graph.compile(checkpointer=saver).ainvoke({"messages": initial}, config)
+                await graph.compile(checkpointer=saver).ainvoke(
+                    {
+                        "messages": initial,
+                        "compaction_state": compaction_state.to_dict(),
+                    },
+                    config,
+                )
             finally:
                 await lazy_sandbox.close()
         except Exception as error:
@@ -1584,6 +1772,11 @@ class UnifiedExecutionGraph:
             workspace_overflow=handover_overflow,
             stage_artifacts=handover_artifacts,
             delivered_artifacts=delivered_artifacts,
+            handover_compaction_state=(
+                compaction_state.to_dict()
+                if (handover_requested and (compaction_state.summary_text or compaction_state.external_registry))
+                else None
+            ),
             can_continue_via_dependencies=(
                 verified_candidate is None
                 and final_answer is None

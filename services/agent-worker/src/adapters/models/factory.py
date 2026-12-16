@@ -73,6 +73,7 @@ def create_model_adapter(
             model=config.name,
             base_url=config.base_url,
             api_key=config.api_key.get_secret_value(),
+            stream_usage=True,
             **options,
         )
     except ImportError as error:
@@ -96,6 +97,7 @@ def create_model_adapter(
             model=config.name,
             base_url=config.base_url,
             api_key=config.api_key.get_secret_value(),
+            stream_usage=True,
             **fallback_options,
         )
     return LangChainOpenAICompatibleModel(client)

@@ -258,7 +258,7 @@ def test_p1_5_context_window_budget_trims_old_history_before_model_call() -> Non
                 return ModelTurnResult(
                     finish_reason=ModelFinishReason.TOOL_CALLS,
                     content="",
-                    tool_calls=(ToolCallProposal(f"c{self.turn}", "write", {"path": f"/work/f{self.turn}.txt", "content": "A" * 180}, True),),
+                    tool_calls=(ToolCallProposal(f"c{self.turn}", "write", {"path": f"/work/f{self.turn}.txt", "content": "A" * 1000}, True),),
                 )
             return ModelTurnResult(finish_reason=ModelFinishReason.STOP, content="ok")
 
@@ -283,8 +283,15 @@ def test_p1_5_context_window_budget_trims_old_history_before_model_call() -> Non
             return 0, b""
 
     async def scenario() -> None:
-        # 限制输入预算为 700 字符，不足以塞下全部 3 轮大历史，但足够保留首条要求 + 最近一轮组
-        graph = UnifiedExecutionGraph(FakeSandbox, ChattyModel(), 100, max_input_chars=700)
+        # 限制输入预算（按 0.8 推导为 3200 Tokens，硬安全阀 2944 Tokens），
+        # 足够保留内置工具 Schema + 首条提示 + 最近 1 轮，但不足以塞下全部 3 轮大历史
+        graph = UnifiedExecutionGraph(
+            FakeSandbox,
+            ChattyModel(),
+            100,
+            max_input_chars=4000,
+            compaction_enabled=False,
+        )
         snap = ExecutionSnapshot("exec-win", "alice", ExecutionState.RUNNING, None, 1, 0, 0, 6, "短要求")
         plan = prepare_file_task([], None)
 

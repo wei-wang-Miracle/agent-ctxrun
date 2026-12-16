@@ -60,8 +60,18 @@ budget:
   max_model_steps: 8
   # 单轮模型调用允许生成的最大输出 Token 数（正整数 >= 1，默认 16000）
   max_output_tokens: 16000
-  # 单轮送入模型的输入字符预算（>= 256，默认 120000；超出时按重要性裁剪普通历史或暂停缩小范围；同时联动推导默认 tool_output_char_limit）
+  # 单轮送入模型的输入字符参考上限（>= 256，默认 120000）；未显式配置 max_input_tokens 时推导默认 Token 上限，并联动推导 tool_output_char_limit
   max_input_chars: 120000
+  # 单轮可用输入 Token 上限（可选，>= 256；建议设为 模型总上下文窗口 - max_output_tokens；留空/null 时按 int(max_input_chars * 0.8) 推导，如 120000 → 96000）
+  # max_input_tokens: 96000
+  # 是否启用高水位语义滚动压缩（true=撞高水位时合并重写早期轮次并保护持久句柄，false=仅使用严格连续时间序硬安全阀）
+  compaction_enabled: true
+  # 滚动压缩高水位比例（0~1，默认 0.72；估算输入 Token 超过 max_input_tokens * 本比例时触发一次滚动压缩）
+  compaction_trigger_ratio: 0.72
+  # 压缩后保留的活跃尾段目标比例（0~1，默认 0.28，须小于 compaction_trigger_ratio；中间差值留给后续步骤稳定命中 Prompt Cache）
+  compaction_keep_recent_ratio: 0.28
+  # 连续硬安全阀上限比例（0~1，默认 0.92，须大于 compaction_trigger_ratio；用于未开压缩或压缩失败时的连续时间序兜底裁剪）
+  hard_limit_ratio: 0.92
   # 单次工具返回允许一步直达的最大字符上限（可选，>= 256；留空/null 时按 max_input_chars * 0.08 自动计算并夹逼在 4000~12000；显式配置会覆盖自动联动，且 Step 3 外置预览始终受 min(本值, 4500) 约束）
   # tool_output_char_limit: 9600
   # JSON 单字段字符串叶子触发内容嗅探并独立剥离为 .md/.txt 的字符阈值（可选，>= 128，默认 2000；仅在单次总返回超过 tool_output_char_limit 时触发）
