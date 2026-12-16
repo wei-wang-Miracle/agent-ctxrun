@@ -41,6 +41,8 @@ class ExternalToolResult:
     file_bytes: bytes | None = None
     filename: str | None = None
     content_type: str | None = None
+    # 未包裹安全围栏的纯净外部返回原文，供执行图按结构外置或瘦身，避免安全标签污染落盘文件。
+    raw_payload: str | None = None
 
 
 class ExternalToolsPort(Protocol):

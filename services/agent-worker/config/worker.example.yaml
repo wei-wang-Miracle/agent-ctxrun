@@ -45,13 +45,27 @@ model:
   api_key_env: DEEPSEEK_API_KEY
 
 # 【可选】执行预算默认值（任务创建时固化到该次执行账本，不填则使用下方默认值）
+# ⚠️ 联动说明（调参必读）：
+#   本段各项并非孤立开关，而是共同决定“单次工具直达体积”与“多步任务真实上下文占用”：
+#   1. max_input_chars 是主锚点：既控制每轮送模的历史总字符裁剪上限（阶段一），也会在未显式配置
+#      tool_output_char_limit 时自动推导单次直达上限 = min(12000, max(4000, int(max_input_chars * 0.08)))
+#      （例：120000 → 9600；64000 → 5120；32000 → 下限 4000；200000 → 上限 12000）；
+#   2. 一旦单次返回经 Step 1/2 仍超 tool_output_char_limit 而触发 Step 3 整包外置，送模预览预算会被自动
+#      收紧到 min(tool_output_char_limit, 4500)，防止高频检索任务在多步内把 max_input_chars 撑爆；
+#   3. 若显式调大 tool_output_char_limit（例如相对 max_input_chars 占比 > 15%），会减少外置次数但显著加快
+#      上下文累积，配合较大的 max_model_steps 时将提前触发阶段一历史裁剪；
+#   4. max_output_tokens 不计入 max_input_chars 字符裁剪，但实际模型上下文窗口须同时容纳输入与本项输出。
 budget:
-  # 单次执行允许消耗的最大模型推理步数（正整数 >= 1，默认 8）
+  # 单次执行允许消耗的最大模型推理步数（正整数 >= 1，默认 8；多步检索调大时请同步评估 max_input_chars）
   max_model_steps: 8
   # 单轮模型调用允许生成的最大输出 Token 数（正整数 >= 1，默认 16000）
   max_output_tokens: 16000
-  # 单轮送入模型的输入字符预算（>= 256，默认 120000；超出时按重要性裁剪普通历史或暂停缩小范围）
+  # 单轮送入模型的输入字符预算（>= 256，默认 120000；超出时按重要性裁剪普通历史或暂停缩小范围；同时联动推导默认 tool_output_char_limit）
   max_input_chars: 120000
+  # 单次工具返回允许一步直达的最大字符上限（可选，>= 256；留空/null 时按 max_input_chars * 0.08 自动计算并夹逼在 4000~12000；显式配置会覆盖自动联动，且 Step 3 外置预览始终受 min(本值, 4500) 约束）
+  # tool_output_char_limit: 9600
+  # JSON 单字段字符串叶子触发内容嗅探并独立剥离为 .md/.txt 的字符阈值（可选，>= 128，默认 2000；仅在单次总返回超过 tool_output_char_limit 时触发）
+  leaf_externalize_chars: 2000
 
 # 【可选】隔离沙箱运行时配置（sandbox，可与 MinIO files 解耦单独开启）
 # 说明：
