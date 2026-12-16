@@ -68,20 +68,36 @@ class WorkerConfig(_StrictModel):
 
 class BudgetConfig(_StrictModel):
     """
-    承载创建时使用的模型步数、输入字符窗口、输出长度与工具长输出治理阈值。
+    承载创建时使用的模型步数、输入预算、Token 双水位压缩阈值、输出长度与工具长输出治理阈值。
     联动说明：
-        1. `max_input_chars` 同时控制阶段一历史消息裁剪上限，并作为未显式配置 `tool_output_char_limit`
-           时的动态锚点：`min(12000, max(4000, int(max_input_chars * 0.08)))`；
-        2. 显式配置 `tool_output_char_limit` 会覆盖上述 8% 联动公式，同时决定允许一步直达的单次最大返回体积；
-           一旦落入 Step 3 整包外置，送模预览预算会被自动收紧至 `min(tool_output_char_limit, 4500)`；
-        3. `leaf_externalize_chars` 仅在单次返回总长超过 `tool_output_char_limit` 后参与 JSON 纵向叶子剥离；
-        4. `max_model_steps` 与上下文累积体积直接相关，步数越高越需与 `max_input_chars` 匹配以避免后半程频繁裁剪。
+        1. `max_input_tokens` 为阶段一输入 Token 上限；未显式配置时按 `max(256, int(max_input_chars * 0.8))`
+           从 `max_input_chars` 平滑推导（默认 `120000` → `96000` Tokens）；
+        2. 双水位控制：`compaction_trigger_ratio`（默认 0.72）触发一次滚动压缩并将活跃尾段回落到
+           `compaction_keep_recent_ratio`（默认 0.28），`hard_limit_ratio`（默认 0.92）作为连续硬淘汰安全阀；
+        3. `max_input_chars` 同时作为未显式配置 `tool_output_char_limit` 时的动态锚点：
+           `min(12000, max(4000, int(max_input_chars * 0.08)))`；
+        4. `leaf_externalize_chars` 仅在单次返回总长超过 `tool_output_char_limit` 后参与 JSON 纵向叶子剥离；
+        5. `max_model_steps` 与上下文累积体积直接相关，长步数任务建议开启 `compaction_enabled: true`。
     """
     max_model_steps: Annotated[int, Field(ge=1)] = 8
     max_output_tokens: Annotated[int, Field(ge=1)] = 16000
     max_input_chars: Annotated[int, Field(ge=256)] = 120000
+    max_input_tokens: Annotated[int, Field(ge=256)] | None = None
+    compaction_enabled: bool = True
+    compaction_trigger_ratio: Annotated[float, Field(gt=0.0, lt=1.0)] = 0.72
+    compaction_keep_recent_ratio: Annotated[float, Field(gt=0.0, lt=1.0)] = 0.28
+    hard_limit_ratio: Annotated[float, Field(gt=0.0, le=1.0)] = 0.92
     tool_output_char_limit: Annotated[int, Field(ge=256)] | None = None
     leaf_externalize_chars: Annotated[int, Field(ge=128)] = 2000
+
+    @model_validator(mode="after")
+    def validate_watermarks(self) -> BudgetConfig:
+        """校验双水位与硬安全阀比例严格递增，避免压缩立即反复震荡或安全阀低于高水位。"""
+        if not (self.compaction_keep_recent_ratio < self.compaction_trigger_ratio < self.hard_limit_ratio):
+            raise ValueError(
+                "budget 水位比例必须严格满足 compaction_keep_recent_ratio < compaction_trigger_ratio < hard_limit_ratio"
+            )
+        return self
 
 
 class DatabaseConfig(_StrictModel):

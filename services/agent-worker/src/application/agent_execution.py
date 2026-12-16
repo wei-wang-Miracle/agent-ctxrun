@@ -61,12 +61,25 @@ class RecoveryError(Exception):
 
 
 def _format_handover_progress(progress: dict[str, Any] | None, *, max_chars: int = 12000) -> str:
-    """将阶段快照里的 handover_messages 格式化为紧凑、按最新优先裁剪的前序分析轨迹。"""
+    """将阶段快照里的工作记忆摘要与 handover_messages 格式化为紧凑、按最新优先裁剪的前序分析轨迹。"""
     if not isinstance(progress, dict):
         return ""
+    summary_parts: list[str] = []
+    compaction_summary = str(progress.get("compaction_summary") or "").strip()
+    if compaction_summary:
+        summary_parts.append(f"[前序工作记忆摘要]\n{compaction_summary}")
+    raw_registry = progress.get("compaction_external_registry")
+    if isinstance(raw_registry, list) and raw_registry:
+        reg_lines = [
+            f"- {item.get('handle', 'out')}: tool={item.get('tool_name', '')}, path={item.get('path', '')}"
+            for item in raw_registry
+            if isinstance(item, dict) and item.get("path")
+        ]
+        if reg_lines:
+            summary_parts.append("[前序外置文件注册表]\n" + "\n".join(reg_lines))
     raw_messages = progress.get("handover_messages")
     if not isinstance(raw_messages, list) or not raw_messages:
-        return ""
+        return "\n\n".join(summary_parts)
 
     entries: list[str] = []
     for idx, msg in enumerate(raw_messages):
@@ -106,14 +119,15 @@ def _format_handover_progress(progress: dict[str, Any] | None, *, max_chars: int
             entries.append(f"[补充指令] {content[:600]}")
 
     if not entries:
-        return ""
+        return "\n\n".join(summary_parts)
 
+    summary_prefix = "\n\n".join(summary_parts)
+    remaining = max(0, max_chars - (len(summary_prefix) + 2 if summary_prefix else 0))
     selected_reversed: list[str] = []
-    remaining = max_chars
     omitted_older = False
     for entry in reversed(entries):
         cost = len(entry) + 2
-        if cost <= remaining or not selected_reversed:
+        if cost <= remaining or (not selected_reversed and remaining > 0):
             selected_reversed.append(entry[:remaining] if cost > remaining else entry)
             remaining = max(0, remaining - cost)
         else:
@@ -123,6 +137,8 @@ def _format_handover_progress(progress: dict[str, Any] | None, *, max_chars: int
     lines = list(reversed(selected_reversed))
     if omitted_older:
         lines.insert(0, "（前序更早步骤已省略，以下保留最近关键进展）")
+    if summary_prefix:
+        lines.insert(0, summary_prefix)
     if progress.get("has_unconfirmed_gap"):
         lines.append("注意：前序工作区快照超限未完整保存，引用中间结论前须核验。")
     return "\n\n".join(lines)
@@ -650,6 +666,7 @@ class AgentExecutionRunner:
                 result = await self._restore_result(recovery, input_version, used)
             else:
                 resume = None
+                resume_compaction_state: dict[str, Any] | None = None
                 if recovery is not None:
                     if recovery["input_version"] != input_version:
                         raise RecoveryError("工作目录快照与当前输入不一致")
@@ -666,10 +683,21 @@ class AgentExecutionRunner:
                             raise RecoveryError("工作目录快照哈希校验失败")
                     checkpoint = await self.repository.get_file_graph_checkpoint(execution.execution_id)
                     messages = recovery["messages"]
-                    if checkpoint and checkpoint.get("version") == 2 and checkpoint.get("intent_version") == execution.intent_version:
+                    # 原因：PAUSE -> RESUME 或写确认恢复会递增 intent_version 但保留 recovery_record；
+                    # 凡改变目标/规则的 CORRECT/SUPPLEMENT 已通过 _clear_file_recovery 清空 recovery，
+                    # 因此在 recovery 有效且消息列表完全一致时，允许沿用 <= intent_version 的同脉络检查点。
+                    cp_intent = checkpoint.get("intent_version") if isinstance(checkpoint, dict) else None
+                    if (
+                        checkpoint
+                        and checkpoint.get("version") == 2
+                        and isinstance(cp_intent, int)
+                        and cp_intent <= execution.intent_version
+                    ):
                         channels = checkpoint["checkpoint"].get("channel_values", {})
                         if channels.get("messages") == messages:
                             messages = channels["messages"]
+                            if isinstance(channels.get("compaction_state"), dict):
+                                resume_compaction_state = channels["compaction_state"]
                     resume = (messages, archive)
 
                 # 处理已消费但尚未执行的写操作确认（批准前必须实时二次复核；拒绝则零请求注入回执）
@@ -900,6 +928,8 @@ class AgentExecutionRunner:
                     "persist_checkpoint": persist_checkpoint,
                     "persist_artifacts": self.store is not None,
                 }
+                if resume_compaction_state is not None:
+                    invoke_kwargs["resume_compaction_state"] = resume_compaction_state
                 if hasattr(self.repository, "get_execution_for_worker"):
                     invoke_kwargs["check_interrupt"] = check_interrupt
                     invoke_kwargs["on_keep_running_snapshot"] = on_keep_running_snapshot
@@ -1710,6 +1740,7 @@ class AgentExecutionRunner:
             workspace_overflow=getattr(result, "workspace_overflow", False),
             used_model_steps=result.used_model_steps,
             force_keep_running=False,
+            handover_compaction_state=getattr(result, "handover_compaction_state", None),
         )
 
     async def _persist_snapshot_payload(
@@ -1722,6 +1753,7 @@ class AgentExecutionRunner:
         workspace_overflow: bool,
         used_model_steps: int,
         force_keep_running: bool,
+        handover_compaction_state: dict[str, Any] | None = None,
     ) -> None:
         latest = await self.repository.get_execution_for_worker(execution.execution_id)
         if latest is None:
@@ -1772,6 +1804,18 @@ class AgentExecutionRunner:
             if command is not None
             else f"button_{pending_control.value}"
         )
+        progress_payload: dict[str, Any] = {
+            "handover_messages": list(handover_messages),
+            "used_model_steps": used_model_steps,
+            "has_unconfirmed_gap": bool(workspace_overflow),
+        }
+        if isinstance(handover_compaction_state, dict):
+            summary_text = str(handover_compaction_state.get("summary_text") or "").strip()
+            if summary_text:
+                progress_payload["compaction_summary"] = summary_text
+            registry = handover_compaction_state.get("external_registry")
+            if isinstance(registry, list) and registry:
+                progress_payload["compaction_external_registry"] = list(registry)
         snapshot = StageSnapshot(
             snapshot_id=f"snap_{uuid4().hex}",
             execution_id=execution.execution_id,
@@ -1783,11 +1827,7 @@ class AgentExecutionRunner:
             workspace_sha256=workspace_sha,
             workspace_size_bytes=workspace_size,
             stage_artifacts=tuple(artifacts),
-            progress={
-                "handover_messages": list(handover_messages),
-                "used_model_steps": used_model_steps,
-                "has_unconfirmed_gap": bool(workspace_overflow),
-            },
+            progress=progress_payload,
             created_at=datetime.now(timezone.utc),
         )
 

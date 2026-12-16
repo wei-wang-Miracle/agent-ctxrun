@@ -117,11 +117,14 @@ BUILTIN_TOOLS: tuple[ToolDefinition, ...] = (
     ),
     _build_tool(
         "publish_artifacts",
-        "声明本次要正式交付给用户的 /work/ 文件清单：primary 为直接回答诉求的主交付产物（如分析报告、最终结果表），supporting 为供按需核对的辅助材料（如清洗后底表、提取图片）；纯问答无需交付文件时可传空数组。",
+        "声明本次要正式交付给用户的 /work/ 文件清单：primary 为直接回答诉求的主交付产物（如分析报告、最终结果表），"
+        "supporting 为供按需核对的辅助材料（如清洗后底表、提取图片）；"
+        "仅当你生成了需要交付的 /work/ 文件，或在 /work/ 中写入了不希望交付的临时文件需传 [] 清空时才调用；"
+        "未在 /work/ 创建任何文件时无需调用，直接输出最终答复。调用本工具同轮勿输出最终结论，请在登记成功后的下一轮输出。",
         {
             "artifacts": {
                 "type": "array",
-                "description": "拟交付的文件列表；无需交付文件时传 []",
+                "description": "拟交付的文件列表；仅在 /work/ 创建了临时文件但不交付任何文件时传 []",
                 "items": {
                     "type": "object",
                     "properties": {

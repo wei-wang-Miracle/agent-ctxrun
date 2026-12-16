@@ -138,3 +138,45 @@ async def test_incomplete_tool_responses_are_never_dispatchable(response):
     """截断响应与不完整 JSON 均返回错误事实，避免执行半截参数。"""
     result = await LangChainOpenAICompatibleModel(RecordingChatModel(response)).generate([])
     assert result.finish_reason is ModelFinishReason.ERROR
+
+
+@pytest.mark.anyio
+async def test_extracts_input_and_cached_tokens_for_generate_and_stream():
+    """验证非流式与流式响应均准确提取 input_tokens 与 cached_input_tokens（兼容 DeepSeek/OpenAI 字段）。"""
+    ds_msg = AIMessage(
+        content="ok",
+        response_metadata={
+            "finish_reason": "stop",
+            "token_usage": {
+                "prompt_tokens": 1200,
+                "completion_tokens": 35,
+                "prompt_cache_hit_tokens": 960,
+            },
+        },
+    )
+    ds_res = await LangChainOpenAICompatibleModel(RecordingChatModel(ds_msg)).generate([])
+    assert ds_res.input_tokens == 1200
+    assert ds_res.cached_input_tokens == 960
+    assert ds_res.output_tokens == 35
+
+    class StreamUsageChatModel:
+        async def astream(self, messages):
+            from langchain_core.messages import AIMessageChunk
+
+            yield AIMessageChunk(content="你")
+            yield AIMessageChunk(
+                content="好",
+                usage_metadata={
+                    "input_tokens": 800,
+                    "output_tokens": 12,
+                    "total_tokens": 812,
+                    "input_token_details": {"cache_read": 640},
+                },
+                response_metadata={"finish_reason": "stop"},
+            )
+
+    stream_res = await LangChainOpenAICompatibleModel(StreamUsageChatModel()).generate_stream([])
+    assert stream_res.content == "你好"
+    assert stream_res.input_tokens == 800
+    assert stream_res.cached_input_tokens == 640
+    assert stream_res.output_tokens == 12

@@ -358,3 +358,50 @@ skill_hub: {base_url: http://127.0.0.1:8012, token_env: SKILL_HUB_TOKEN}
     assert direct.capability_hub.token.get_secret_value() == "direct-tok"
     assert direct.skill_hub is direct.capability_hub
 
+
+def test_budget_config_supports_token_watermarks_and_rejects_inverted_ratios(tmp_path) -> None:
+    """验证 BudgetConfig 支持 Token 双水位配置且拦截倒置的水位比例。"""
+    from bootstrap.config import BudgetConfig
+
+    cfg_path = tmp_path / "budget_watermarks.yaml"
+    cfg_path.write_text(
+        """version: 1
+worker: {max_concurrent_executions: 1}
+database: {dsn_env: DB_DSN, sqlite_user_id: local-u}
+model: {adapter: openai_compatible, provider: deepseek, name: deepseek-chat, api_key_env: KEY}
+budget:
+  max_model_steps: 20
+  max_input_tokens: 96000
+  compaction_enabled: true
+  compaction_trigger_ratio: 0.72
+  compaction_keep_recent_ratio: 0.28
+  hard_limit_ratio: 0.92
+""",
+        encoding="utf-8",
+    )
+    loaded = load_config(cfg_path, environ={"DB_DSN": "sqlite:///b.db", "KEY": "secret"})
+    assert loaded.budget.max_input_tokens == 96000
+    assert loaded.budget.compaction_trigger_ratio == 0.72
+
+    bad_path = tmp_path / "bad_budget.yaml"
+    bad_path.write_text(
+        """version: 1
+worker: {max_concurrent_executions: 1}
+database: {dsn_env: DB_DSN, sqlite_user_id: local-u}
+model: {adapter: openai_compatible, provider: deepseek, name: deepseek-chat, api_key_env: KEY}
+budget:
+  compaction_keep_recent_ratio: 0.80
+  compaction_trigger_ratio: 0.72
+  hard_limit_ratio: 0.92
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="budget"):
+        load_config(bad_path, environ={"DB_DSN": "postgres://db", "KEY": "secret"})
+
+    with pytest.raises(ValueError, match="水位比例"):
+        BudgetConfig(
+            compaction_keep_recent_ratio=0.80,
+            compaction_trigger_ratio=0.72,
+            hard_limit_ratio=0.92,
+        )
