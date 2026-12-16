@@ -145,6 +145,8 @@ def create_application(
         max_stage_artifact_bytes=(
             settings.files.max_stage_artifact_bytes if settings.files else None
         ),
+        tool_output_char_limit=settings.budget.tool_output_char_limit,
+        leaf_externalize_chars=settings.budget.leaf_externalize_chars,
     )
     event_bus = InProcessExecutionEventBus()
     runner = AgentExecutionRunner(

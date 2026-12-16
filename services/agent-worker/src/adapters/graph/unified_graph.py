@@ -30,6 +30,7 @@ from adapters.graph.builtin_tools import (
     run_builtin_sandbox_tool,
     validate_tool_batch,
 )
+from adapters.graph.tool_output_pipeline import apply_tool_output_pipeline
 from application.ports.execution_graph import ExecutionGraphResult
 from application.ports.external_tools import ExternalToolRequest, ExternalToolsPort
 from application.ports.model import (
@@ -43,7 +44,7 @@ from application.ports.skill_registry import LoadedSkillPackage
 from application.ports.tool_registry import RegisteredToolSpec
 from application.verification import FileTaskPlan
 from core.budget import BudgetUsage, StepBudgetPolicy, check_step_dispatch_budget
-from core.capabilities import ExternalToolPermission, wrap_untrusted_external_text
+from core.capabilities import ExternalToolPermission
 from core.events import (
     ExecutionEventInput,
     classify_tool_report,
@@ -52,10 +53,12 @@ from core.events import (
 )
 from core.http_tool_safety import InvalidToolRequestError, render_safe_http_request
 from core.context_budget import (
-    DEFAULT_TOOL_OUTPUT_CHAR_LIMIT,
     ContextItem,
     fit_context_items,
-    format_tool_output_with_external_ref,
+)
+from core.tool_output_budget import (
+    DEFAULT_LEAF_EXTERNALIZE_CHARS,
+    compute_tool_output_char_limit,
 )
 from core.loop_guard import LoopAction, LoopProgressGuard
 
@@ -315,6 +318,8 @@ class UnifiedExecutionGraph:
         *,
         max_input_chars: int = _DEFAULT_MAX_INPUT_CHARS,
         max_stage_artifact_bytes: int = _MAX_ARTIFACT_BYTES,
+        tool_output_char_limit: int | None = None,
+        leaf_externalize_chars: int = DEFAULT_LEAF_EXTERNALIZE_CHARS,
     ):
         """
         功能：注入可选沙箱工厂（无 `files` 配置时可为 `None`）、模型端口、输出上限与输入上下文预算。
@@ -324,6 +329,11 @@ class UnifiedExecutionGraph:
         self.max_tokens = max_tokens
         self.max_input_chars = max_input_chars
         self.max_stage_artifact_bytes = max_stage_artifact_bytes
+        self.tool_output_char_limit = compute_tool_output_char_limit(
+            max_input_chars,
+            configured_limit=tool_output_char_limit,
+        )
+        self.leaf_externalize_chars = leaf_externalize_chars
 
     async def invoke(
         self,
@@ -846,8 +856,13 @@ class UnifiedExecutionGraph:
                             tool_display_name: str | None = None
                             tool_kind = "builtin"
                             tool_ok = True
-                            tool_exit_code: int | None = None
+                            tool_exit_code: int = 0
                             tool_status_code: int | None = None
+                            raw_payload = ""
+                            leading_notice = ""
+                            tool_source = c.tool_name
+                            is_untrusted = False
+                            tool_content_type: str | None = None
                             sanitized_args = sanitize_tool_arguments(c.arguments)
                             if c.tool_name in _EXTERNAL_TOOL_PERMISSIONS:
                                 tool_kind = "external"
@@ -861,8 +876,8 @@ class UnifiedExecutionGraph:
                                 if not has_perm:
                                     tool_ok = False
                                     tool_exit_code = 1
-                                    raw_tool_text = (
-                                        f"1: 外部工具 {c.tool_name} 未获授权或已被撤回，本次未执行；"
+                                    raw_payload = (
+                                        f"外部工具 {c.tool_name} 未获授权或已被撤回，本次未执行；"
                                         "请改用其他已授权工具，或直接基于已有信息完成回答并向用户说明受限点。"
                                     )
                                 elif not await begin_tool(action_id, c.tool_name):
@@ -904,6 +919,8 @@ class UnifiedExecutionGraph:
                                     await finish_tool(action_id, tool_exit_code)
                                     if ext_res.ok and ext_res.file_bytes is not None:
                                         if self.session is None:
+                                            tool_ok = False
+                                            tool_exit_code = 1
                                             alt_names = [
                                                 name for name in ("web_read", "api_request")
                                                 if name in authorized_external_names
@@ -913,8 +930,8 @@ class UnifiedExecutionGraph:
                                                 if alt_names
                                                 else "请改用其他已授权工具或直接向用户说明无法保存。"
                                             )
-                                            raw_tool_text = (
-                                                "1: 当前 Worker 未启用沙箱与文件存储，无法落地保存二进制下载文件；"
+                                            raw_payload = (
+                                                "当前 Worker 未启用沙箱与文件存储，无法落地保存二进制下载文件；"
                                                 + alt_hint
                                             )
                                         else:
@@ -930,12 +947,16 @@ class UnifiedExecutionGraph:
                                                 safe_name,
                                                 data=ext_res.file_bytes,
                                             )
-                                            raw_tool_text = f"0: 已下载文件并保存到 /work/{safe_name}（{len(ext_res.file_bytes)} 字节）"
+                                            raw_payload = f"已下载文件并保存到 /work/{safe_name}（{len(ext_res.file_bytes)} 字节）"
                                     else:
-                                        ext_payload = ext_res.payload or ""
-                                        if ext_payload and "[不可信外部数据开始" not in ext_payload:
-                                            ext_payload = wrap_untrusted_external_text(c.tool_name, ext_payload)
-                                        raw_tool_text = f"{0 if ext_res.ok else 1}: {ext_payload}"
+                                        # 优先取适配器剥离后的纯净原文，未提供时兼容仅返回 payload 的测试替身。
+                                        raw_payload = (
+                                            ext_res.raw_payload
+                                            if getattr(ext_res, "raw_payload", None) is not None
+                                            else (ext_res.payload or "")
+                                        )
+                                        tool_content_type = getattr(ext_res, "content_type", None)
+                                        is_untrusted = bool(raw_payload)
                             elif c.tool_name in registered_tool_map:
                                 tool_kind = "registered_http"
                                 reg_spec = registered_tool_map[c.tool_name]
@@ -986,7 +1007,8 @@ class UnifiedExecutionGraph:
                                         )
                                     except InvalidToolRequestError as req_err:
                                         tool_ok = False
-                                        raw_tool_text = f"1: 参数校验失败（{req_err}），请修正参数后重试。"
+                                        tool_exit_code = 1
+                                        raw_payload = f"参数校验失败（{req_err}），请修正参数后重试。"
                                     else:
                                         op_id = f"op_{uuid4().hex}"
                                         pending_confirmation = {
@@ -1029,7 +1051,8 @@ class UnifiedExecutionGraph:
                                         return await next_step(messages, True, force_persist=True)
                                 elif execute_registered_tool is None:
                                     tool_ok = False
-                                    raw_tool_text = "1: 当前 Worker 未启用 HTTP Tool 执行器。"
+                                    tool_exit_code = 1
+                                    raw_payload = "当前 Worker 未启用 HTTP Tool 执行器。"
                                 else:
                                     if not await begin_tool(action_id, c.tool_name):
                                         _pad_unanswered_tool_calls(
@@ -1062,15 +1085,22 @@ class UnifiedExecutionGraph:
                                     tool_ok = bool(getattr(reg_res, "ok", False))
                                     tool_exit_code = 0 if tool_ok else 1
                                     tool_status_code = getattr(reg_res, "status_code", None)
+                                    tool_source = f"tool:{latest_spec.name}"
+                                    tool_content_type = getattr(reg_res, "content_type", None)
                                     await finish_tool(action_id, tool_exit_code)
+                                    raw_body = getattr(reg_res, "raw_payload", None)
+                                    if raw_body is None:
+                                        raw_body = getattr(reg_res, "payload", "") or ""
                                     if tool_ok:
-                                        raw_tool_text = f"0: {getattr(reg_res, 'payload', '')}"
+                                        raw_payload = raw_body
+                                        is_untrusted = bool(raw_payload)
                                     else:
                                         err_msg = getattr(reg_res, "error_message", "") or "调用失败"
-                                        err_payload = getattr(reg_res, "payload", "") or ""
                                         err_kind = getattr(reg_res, "error_kind", None)
                                         prefix = f"[{err_kind.value}] " if err_kind is not None else ""
-                                        raw_tool_text = f"1: {prefix}{err_msg}\n{err_payload}".strip()
+                                        leading_notice = f"{prefix}{err_msg}"
+                                        raw_payload = raw_body
+                                        is_untrusted = bool(raw_payload)
                             elif c.tool_name == "publish_artifacts":
                                 tool_kind = "builtin"
                                 tool_phase, fallback_title = classify_tool_report(c.tool_name, tool_kind=tool_kind)
@@ -1144,7 +1174,7 @@ class UnifiedExecutionGraph:
                                     tool_ok = False
                                     tool_exit_code = 1
                                     await finish_tool(action_id, 1)
-                                    raw_tool_text = f"1: 交付声明失败：{invalid_reason}"
+                                    raw_payload = f"交付声明失败：{invalid_reason}"
                                 else:
                                     tool_ok = True
                                     tool_exit_code = 0
@@ -1152,7 +1182,7 @@ class UnifiedExecutionGraph:
                                     await finish_tool(action_id, 0)
                                     p_cnt = sum(1 for i in normalized_decl if i["role"] == "primary")
                                     s_cnt = sum(1 for i in normalized_decl if i["role"] == "supporting")
-                                    raw_tool_text = f"0: 已登记交付清单（主产物 {p_cnt} 个，辅助材料 {s_cnt} 个）。"
+                                    raw_payload = f"已登记交付清单（主产物 {p_cnt} 个，辅助材料 {s_cnt} 个）。"
                             else:
                                 tool_kind = "builtin"
                                 tool_phase, fallback_title = classify_tool_report(c.tool_name, tool_kind=tool_kind)
@@ -1191,8 +1221,8 @@ class UnifiedExecutionGraph:
                                     tool_exit_code = 1
                                     if tool_started:
                                         await finish_tool(action_id, 1)
-                                    raw_tool_text = (
-                                        f"1: 工具执行受限（{tool_error}）。"
+                                    raw_payload = (
+                                        f"工具执行受限（{tool_error}）。"
                                         "请缩小单次输出范围或将完整结果写入 /work/ 后分段读取。"
                                     )
                                 else:
@@ -1208,10 +1238,15 @@ class UnifiedExecutionGraph:
                                     tool_ok = rc == 0
                                     tool_exit_code = rc
                                     await finish_tool(action_id, rc)
-                                    raw_tool_text = f"{rc}: " + out.decode(errors="replace")
+                                    raw_payload = out.decode(errors="replace")
 
                             tool_duration_ms = int((time.monotonic() - tool_started_at) * 1000)
-                            res_preview, res_truncated = truncate_preview(raw_tool_text)
+                            raw_trace_text = (
+                                f"{tool_exit_code}: {leading_notice}\n{raw_payload}".strip()
+                                if leading_notice
+                                else f"{tool_exit_code}: {raw_payload}"
+                            )
+                            res_preview, res_truncated = truncate_preview(raw_trace_text)
                             await _emit(
                                 step_index=current_step,
                                 audience="trace",
@@ -1234,39 +1269,58 @@ class UnifiedExecutionGraph:
                                 duration_ms=tool_duration_ms,
                             )
 
-                            external_ref: str | None = None
                             is_reading_externalized = (
                                 c.tool_name == "read"
                                 and str(c.arguments.get("path", "")).strip().startswith("/work/.tool_outputs/")
                             )
-                            if (
-                                not is_reading_externalized
-                                and len(raw_tool_text) > DEFAULT_TOOL_OUTPUT_CHAR_LIMIT
-                                and self.session is not None
-                            ):
-                                candidate_ext_path = f"/work/.tool_outputs/{action_id}.txt"
-                                ext_sandbox = await lazy_sandbox.ensure()
-                                ext_rc, _ = await ext_sandbox.run(
-                                    "/bin/bash",
-                                    "-c",
-                                    'mkdir -p /work/.tool_outputs && cat > "$1"',
-                                    "ext",
-                                    candidate_ext_path,
-                                    data=raw_tool_text.encode("utf-8"),
-                                )
-                                if ext_rc == 0:
-                                    external_ref = candidate_ext_path
-                            budgeted_output = format_tool_output_with_external_ref(
-                                raw_tool_text,
-                                char_limit=DEFAULT_TOOL_OUTPUT_CHAR_LIMIT,
-                                external_path=external_ref,
+                            pipeline_result = await apply_tool_output_pipeline(
+                                raw_payload,
+                                exit_code=tool_exit_code,
+                                action_id=action_id,
+                                source=tool_source,
+                                is_untrusted=is_untrusted,
+                                tool_output_char_limit=self.tool_output_char_limit,
+                                leaf_externalize_chars=self.leaf_externalize_chars,
+                                content_type=tool_content_type,
+                                leading_notice=leading_notice,
+                                has_sandbox=(self.session is not None),
+                                ensure_sandbox=lazy_sandbox.ensure,
+                                skip_externalize=is_reading_externalized,
                             )
+                            if pipeline_result.plan.was_budgeted:
+                                await _emit(
+                                    step_index=current_step,
+                                    audience="trace",
+                                    event_type="tool_output_budgeted",
+                                    phase=tool_phase,
+                                    status="info",
+                                    title=f"工具输出治理 · {tool_display_name or c.tool_name}",
+                                    payload={
+                                        "action_id": action_id,
+                                        "tool_name": c.tool_name,
+                                        "detected_format": pipeline_result.plan.detected_format,
+                                        "original_chars": pipeline_result.plan.original_chars,
+                                        "final_chars": pipeline_result.final_chars,
+                                        "compression_ratio": pipeline_result.compression_ratio,
+                                        "stages_applied": list(pipeline_result.plan.stages_applied),
+                                        "write_fallback": pipeline_result.write_fallback,
+                                        "external_files": [
+                                            {
+                                                "path": f.path,
+                                                "format": f.fmt,
+                                                "chars": f.chars,
+                                                "lines": f.lines,
+                                            }
+                                            for f in pipeline_result.written_files
+                                        ],
+                                    },
+                                )
 
-                            loop_decision = loop_guard.record(c.tool_name, dict(c.arguments), raw_tool_text)
+                            loop_decision = loop_guard.record(c.tool_name, dict(c.arguments), raw_trace_text)
                             messages.append(
                                 ModelMessage(
                                     ModelRole.TOOL,
-                                    budgeted_output.text,
+                                    pipeline_result.message_text,
                                     tool_call_id=c.call_id,
                                 )
                             )

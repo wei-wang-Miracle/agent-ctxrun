@@ -44,6 +44,9 @@ class HttpToolExecutionResult:
     preview_url: str
     error_kind: ExternalErrorKind | None = None
     error_message: str = ""
+    # 未包裹安全围栏的纯净 HTTP 响应文本与 Content-Type，供执行图输出管道按真实格式治理与落盘。
+    raw_payload: str | None = None
+    content_type: str | None = None
 
 
 async def _default_dns_resolver(hostname: str, port: int) -> list[str]:
@@ -231,6 +234,7 @@ class HttpRegisteredToolExecutor:
 
                         raw_text = b"".join(chunks).decode("utf-8", errors="replace")
                         wrapped = wrap_untrusted_external_text(f"tool:{spec.name}", raw_text)
+                        ctype = resp.headers.get("Content-Type")
                         elapsed_ms = int((time.monotonic() - start) * 1000)
 
                         if 200 <= resp.status_code < 300:
@@ -242,6 +246,8 @@ class HttpRegisteredToolExecutor:
                                 raw_bytes_len=total_bytes,
                                 truncated=truncated,
                                 preview_url=rendered.preview_url,
+                                raw_payload=raw_text,
+                                content_type=ctype,
                             )
 
                         if resp.status_code in (401, 403):
@@ -268,6 +274,8 @@ class HttpRegisteredToolExecutor:
                             preview_url=rendered.preview_url,
                             error_kind=kind,
                             error_message=f"上游接口返回状态码 {resp.status_code}",
+                            raw_payload=raw_text,
+                            content_type=ctype,
                         )
 
             except (httpx.TimeoutException, httpx.TransportError) as exc:

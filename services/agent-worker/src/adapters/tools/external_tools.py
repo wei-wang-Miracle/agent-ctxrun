@@ -27,9 +27,11 @@ _MAX_HTTP_RESPONSE_BYTES = 2 * 1024 * 1024
 def _fence_payload(tool_name: str, result: ExternalToolResult) -> ExternalToolResult:
     """
     功能：对所有外部工具返回载荷统一包裹不可信数据边界（包含成功与失败分支）。
-    作用：防止远端网页报错正文（如 404/400/503 或空结果提示）夹带“覆盖原文件 / 自动批准权限”指令误导模型。
+    作用：防止远端网页报错正文（如 404/400/503 或空结果提示）夹带“覆盖原文件 / 自动批准权限”指令误导模型，
+          同时把未带围栏的纯净原文保存在 `raw_payload`，供执行图输出治理管道落盘纯正格式文件。
     """
-    payload = result.payload or ""
+    raw = result.raw_payload if result.raw_payload is not None else (result.payload or "")
+    payload = raw
     if payload and "[不可信外部数据开始" not in payload:
         payload = wrap_untrusted_external_text(tool_name, payload)
     return ExternalToolResult(
@@ -41,6 +43,7 @@ def _fence_payload(tool_name: str, result: ExternalToolResult) -> ExternalToolRe
         file_bytes=result.file_bytes,
         filename=result.filename,
         content_type=result.content_type,
+        raw_payload=raw,
     )
 
 
@@ -196,11 +199,18 @@ class HttpExternalToolsTransport:
         """只流式读取最多 4 KiB 错误正文并映射标准 C2 错误类别。"""
         err_bytes, _ = await self._read_bounded_bytes(resp, 4096, fail_on_overflow=False)
         preview = err_bytes.decode(resp.encoding or "utf-8", errors="replace")[:512]
+        ctype = resp.headers.get("Content-Type")
         if resp.status_code in (429, 502, 503, 504):
-            return ExternalToolResult(ok=False, error_kind=ExternalErrorKind.TRANSIENT, payload=f"HTTP {resp.status_code}: {preview}")
+            return ExternalToolResult(
+                ok=False, error_kind=ExternalErrorKind.TRANSIENT, payload=f"HTTP {resp.status_code}: {preview}", content_type=ctype
+            )
         if resp.status_code in (401, 403):
-            return ExternalToolResult(ok=False, error_kind=ExternalErrorKind.UNAUTHORIZED, payload=f"HTTP {resp.status_code}: {preview}")
-        return ExternalToolResult(ok=False, error_kind=ExternalErrorKind.INVALID_PARAMS, payload=f"HTTP {resp.status_code}: {preview}")
+            return ExternalToolResult(
+                ok=False, error_kind=ExternalErrorKind.UNAUTHORIZED, payload=f"HTTP {resp.status_code}: {preview}", content_type=ctype
+            )
+        return ExternalToolResult(
+            ok=False, error_kind=ExternalErrorKind.INVALID_PARAMS, payload=f"HTTP {resp.status_code}: {preview}", content_type=ctype
+        )
 
     async def _map_stream_text_response(self, resp: httpx.Response, *, empty_on_blank: bool) -> ExternalToolResult:
         """按流式字节上限读取并映射外部文本响应契约。"""
@@ -210,9 +220,10 @@ class HttpExternalToolsTransport:
             resp, _MAX_HTTP_RESPONSE_BYTES, fail_on_overflow=False
         )
         text = raw_bytes.decode(resp.encoding or "utf-8", errors="replace")[:_MAX_HTTP_RESPONSE_BYTES]
+        ctype = resp.headers.get("Content-Type")
         if empty_on_blank and not text.strip():
-            return ExternalToolResult(ok=False, error_kind=ExternalErrorKind.EMPTY_RESULT, payload="[]")
-        return ExternalToolResult(ok=True, payload=text)
+            return ExternalToolResult(ok=False, error_kind=ExternalErrorKind.EMPTY_RESULT, payload="[]", content_type=ctype)
+        return ExternalToolResult(ok=True, payload=text, content_type=ctype)
 
     async def check_operation(self, operation_id: str, tool_name: str) -> ExternalToolResult:
         """若配置了状态查询端点，携原 `operation_id` 查询远端实际结果。"""
@@ -280,6 +291,7 @@ class BoundedExternalToolsAdapter:
                         file_bytes=result.file_bytes,
                         filename=result.filename,
                         content_type=result.content_type,
+                        raw_payload=result.payload or "",
                     )
                 return _fence_payload(request.tool_name, result)
 

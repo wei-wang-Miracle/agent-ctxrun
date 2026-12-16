@@ -67,10 +67,21 @@ class WorkerConfig(_StrictModel):
 
 
 class BudgetConfig(_StrictModel):
-    """承载创建时使用的模型步数、输入字符窗口与输出长度上限。"""
+    """
+    承载创建时使用的模型步数、输入字符窗口、输出长度与工具长输出治理阈值。
+    联动说明：
+        1. `max_input_chars` 同时控制阶段一历史消息裁剪上限，并作为未显式配置 `tool_output_char_limit`
+           时的动态锚点：`min(12000, max(4000, int(max_input_chars * 0.08)))`；
+        2. 显式配置 `tool_output_char_limit` 会覆盖上述 8% 联动公式，同时决定允许一步直达的单次最大返回体积；
+           一旦落入 Step 3 整包外置，送模预览预算会被自动收紧至 `min(tool_output_char_limit, 4500)`；
+        3. `leaf_externalize_chars` 仅在单次返回总长超过 `tool_output_char_limit` 后参与 JSON 纵向叶子剥离；
+        4. `max_model_steps` 与上下文累积体积直接相关，步数越高越需与 `max_input_chars` 匹配以避免后半程频繁裁剪。
+    """
     max_model_steps: Annotated[int, Field(ge=1)] = 8
     max_output_tokens: Annotated[int, Field(ge=1)] = 16000
     max_input_chars: Annotated[int, Field(ge=256)] = 120000
+    tool_output_char_limit: Annotated[int, Field(ge=256)] | None = None
+    leaf_externalize_chars: Annotated[int, Field(ge=128)] = 2000
 
 
 class DatabaseConfig(_StrictModel):

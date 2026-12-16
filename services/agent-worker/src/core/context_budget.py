@@ -1,11 +1,11 @@
 """
-模块定位：洋葱架构 core 层 —— 模型上下文窗口管理、长工具返回摘要策略与截断保护规则。
+模块定位：洋葱架构 core 层 —— 模型上下文窗口管理、纯文本工具输出兜底截断与续写保护规则。
 核心职责：
     1. 估算单轮请求载荷大小并按优先级保护必保项（最新要求、逐字保留原文、已发动作回执、产物引用）；
-    2. 对超长工具返回执行“外置持久化引用 + 紧凑摘要”或“保留尾部退出码的首尾截断”（参考 DeerFlow `ToolOutputBudgetMiddleware`）；
-    3. 在 `finish_reason == "length"` 时阻断半截工具调用派发，区分长正文续写与截断失败（参考 DeerFlow `ModelLengthFinishReasonMiddleware`）。
+    2. 为非 JSON/非 Markdown 纯文本工具输出提供“外置持久化引用 + 头尾预览”或“首尾截断”规则；
+    3. 在 `finish_reason == "length"` 时阻断半截工具调用派发，区分长正文续写与截断失败。
 设计边界：纯文本、字符与数据模型计算，不调用具体分词器 SDK、网络或磁盘 I/O。
-协作关系：被 `adapters/graph/` 与 `application/` 调用，把预算裁剪策略落实到模型入参与工具回传。
+协作关系：与 `core/tool_output_budget.py` 协同（后者在其上承担格式感知三步结构化治理），被 `adapters/graph/` 与 `application/` 调用。
 """
 
 from __future__ import annotations
